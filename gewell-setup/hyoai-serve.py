@@ -24,6 +24,12 @@ not even inside config.json, because a credential that reaches every visitor
 protects nothing. Each owner enters theirs once in the UI (Settings -> Models
 -> API key); HYOAI keeps it in that browser's localStorage and sends it as
 Authorization: Bearer.
+
+The global system prompt (config.json key "systemPrompt") is handed to the
+browser the same way rather than bolted onto every request: the served HTML
+seeds it into lc:settings, where HYOAI shows and edits it under Settings ->
+Behaviour. A prompt nobody can read in the interface is a prompt nobody can
+correct, so server-side injection is left to --system-prompt.
 """
 
 import argparse
@@ -242,10 +248,10 @@ CHAT_WIDTH_IDS = ("medium", "large", "xlarge")
 def system_prompt(config_path, cli_default, _cache={}):
     """Read the global system prompt from config.json (key "systemPrompt").
 
-    The file wins over the command line so the prompt can be edited without a
-    restart; an empty string in the file turns injection off even when the
-    command line set a prompt, and a missing key falls back to cli_default.
-    HyoAI ignores unknown root keys, so this lives next to uiDefaults."""
+    This value seeds the browser (see ui_defaults); it is no longer injected
+    into requests, so the user can read and change it in the interface. The
+    file is re-read when its mtime changes, and an empty string means no seed.
+    HYOAI ignores unknown root keys, so this lives next to uiDefaults."""
     try:
         stamp = os.path.getmtime(config_path)
     except OSError:
@@ -315,18 +321,22 @@ def ui_defaults(config_path, _cache={}) :
         return ""
     raw = raw.get("uiDefaults") if isinstance(raw, dict) else None
     raw = raw if isinstance(raw, dict) else {}
+    # The system prompt is a settings value in HYOAI, so it rides along here
+    # although config.json keeps it as a root key.
+    prompt = system_prompt(config_path, "")
     skin = raw.get("skin") if raw.get("skin") in SKIN_IDS else None
     lang = raw.get("lang") if raw.get("lang") in LANG_IDS else None
     theme = raw.get("theme") if raw.get("theme") in THEME_IDS else None
     width = raw.get("chatWidth") if raw.get("chatWidth") in CHAT_WIDTH_IDS else None
-    if not (skin or lang or theme or width):
+    if not (skin or lang or theme or width or prompt):
         _cache["entry"] = (stamp, "")
         return ""
     # chatWidth is a member of the display group of the settings object, so the
     # partial written to lc:settings has to nest it, matching withDefaults().
     patch = {"display": {"chatWidth": width}} if width else {}
     payload = json.dumps(json.dumps({
-        "skin": skin, "lang": lang, "theme": theme, "settings": patch,
+        "skin": skin, "lang": lang, "theme": theme, "prompt": prompt,
+        "settings": patch,
         # A stored "soft" or "medium" usually came from HyoAI's own defaults
         # rather than from a deliberate choice, so the configured value wins by
         # default. "enforce": false in uiDefaults keeps a browser's own choice.
@@ -355,6 +365,22 @@ def ui_defaults(config_path, _cache={}) :
         "if(d.theme&&T.indexOf(d.theme)>=0&&(d.enforce||raw('theme')==null))"
         "put('theme',d.theme);"
         "if(d.settings&&Object.keys(d.settings).length)merge(d.settings);"
+        # Seed the system prompt once, then leave it to its owner. The marker
+        # records the value deployed last, so a prompt edited here is followed
+        # by browsers that never touched it, while a browser whose prompt
+        # differs from the marker changed it by hand and keeps it.
+        "if(d.prompt){"
+        "var mark='lc:buddy-prompt',flag=raw(mark),st=null,w=false;"
+        "try{var t=raw('lc:settings');if(t)st=JSON.parse(t)}catch(e){}"
+        "if(flag!=='manual'){"
+        "st=st||{};"
+        "var has=Object.prototype.hasOwnProperty.call(st,'systemPrompt'),cur=st.systemPrompt||'';"
+        "if(flag==null){if(!has||cur===''||cur===d.prompt){st.systemPrompt=d.prompt;w=true;}}"
+        "else if(cur===flag&&flag!==d.prompt){st.systemPrompt=d.prompt;w=true;}"
+        "else if(!has){st.systemPrompt=d.prompt;w=true;}"
+        "if(w){put(mark,d.prompt);put('lc:settings',JSON.stringify(st));}"
+        "else if(flag==null&&has&&cur!==''){put(mark,'manual');}"
+        "}}"
         "}catch(e){}})();</script>"
         % (payload, json.dumps(list(SKIN_IDS)), json.dumps(list(LANG_IDS)),
            json.dumps(list(THEME_IDS)))
@@ -487,7 +513,9 @@ def make_handler(site, config_path, upstream, max_tokens_default, props, stream_
             system_action = "none"
             # Resolved per request: config.json is mtime-cached, so editing the
             # prompt takes effect on the next request without a restart.
-            prompt_text = system_prompt(config_path, cli_prompt)
+            # Only what the operator asked for on the command line: the config
+            # prompt belongs to the browser, where its owner can edit it.
+            prompt_text = cli_prompt
             if self.command == "POST" and "/chat/completions" in rest and prompt_text:
                 body, system_action = inject_system_prompt(body, prompt_text, prompt_if_absent)
             try:
@@ -693,8 +721,9 @@ def main():
     parser.add_argument("--tools", action="store_true", default=True, help="tool calling supported")
     parser.add_argument("--no-tools", dest="tools", action="store_false")
     parser.add_argument("--system-prompt", default="",
-                        help="global system prompt, inline or @file; config.json "
-                             "systemPrompt overrides it")
+                        help="inject this prompt server-side, inline or @file "
+                             "(config.json systemPrompt seeds the browser instead, "
+                             "which is the copy users can edit)")
     parser.add_argument("--system-prompt-if-absent", action="store_true",
                         help="leave a conversation's own system prompt alone")
     parser.add_argument("--stream-pace-ms", type=int, default=0,

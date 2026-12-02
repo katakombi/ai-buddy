@@ -32,6 +32,15 @@ def record(name, ok, detail, hard=True):
     print(f"[{flag}] {name}: {detail}", flush=True)
 
 
+def raw_text(url):
+    """GET a body as text (html, config.json) without any api key."""
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url), timeout=20) as resp:
+            return resp.read().decode("utf-8", "replace")
+    except (urllib.error.URLError, OSError) as exc:
+        return "error %s" % exc
+
+
 def _anonymous(url):
     """GET without the AUTH headers, to prove the gate really turns requests away."""
     try:
@@ -180,7 +189,23 @@ def main():
     cap = headers.get("x-gewell-max-tokens")
     prompt_hdr = headers.get("x-gewell-system-prompt")
     record("proxy injects output cap", bool(cap), f"x-gewell-max-tokens={cap}")
-    record("proxy system prompt", prompt_hdr is not None, f"x-gewell-system-prompt={prompt_hdr}")
+    # The system prompt belongs to the browser now, so a request without one
+    # must reach the model untouched, or a user's edited prompt would be useless.
+    record("no hidden system prompt on the wire", prompt_hdr is None,
+           "x-gewell-system-prompt=%s" % prompt_hdr)
+
+    # ---- system prompt seeded into the UI ----------------------------------
+    served = raw_text(f"{args.ui}/")
+    cfg = json.loads(raw_text(f"{args.ui}/config.json"))
+    seeded_prompt = (cfg.get("systemPrompt") or "").strip()
+    if seeded_prompt:
+        esc = json.dumps(seeded_prompt)          # as it appears inside the payload
+        record("system prompt is seeded to the UI",
+               "lc:buddy-prompt" in served and esc[1:-1][:40] in served,
+               "seed script in html, prompt %d chars" % len(seeded_prompt))
+    else:
+        record("system prompt is seeded to the UI", "lc:buddy-prompt" not in served,
+               "config.json declares no prompt, so no seed script is expected")
 
     # ---- capabilities the UI reads ----------------------------------------
     body, _, status = http_json(f"{args.ui}/llm/props", timeout=15)

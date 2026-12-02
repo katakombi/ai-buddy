@@ -1,5 +1,12 @@
 # Handoff: gewell (Gemma 4 31B G32) + HyoAI auf einer RTX 4090 / 5090 setzen
 
+> **Stand im Repo `katakombi/ai-buddy`:** dieses Dokument entstand als Zip-Export
+> und redet deshalb stellenweise von `files/gewell-setup/` und
+> `files/hyoai/`. Im Repo liegen dieselben Dateien unter `gewell-setup/` und
+> `hyoai/`; `handoff/` enthält nur diese Anleitung, `restore.sh`, die Proben und
+> das Upstream-Issue. Nicht mehr existent ist `handoff/files/` — wer einem Pfad
+> mit `files/`-Präfix begegnet, lässt das Präfix weg.
+
 Dieses Archiv bündelt eine laufende Produktion: **gewell** (eigener CUDA-Inference-
 Server, OpenAI-kompatible HTTP-API) mit dem **Gemma 4 31B G32**-Bundle, davor ein
 selbstgeschriebener Same-Origin-Proxy **hyoai-serve.py**, der die statische
@@ -253,7 +260,7 @@ Was der Proxy kompensiert, und warum es sonst nicht geht:
 | Zu große Anfrage → `400 KV capacity` | Wiederholungsleiter mit demselben Körper: 4096 → 1024 → 256 (Prefix-Cache macht das zweite Prefill billig) |
 | HyoAI kann die Kontextgröße nirgends abfragen (`/tokenize` fehlt, `/get_model_info` fehlt) | `/llm/props` wird aus den gewell-Metriken berechnet (Beispiel: `samples/props-from-proxy.json`), inklusive `n_ctx`, `total_slots`, `modalities.vision`, `chat_template_caps.supports_tool_calls`. Der Bundler-Token-Katalog enthält **keinen** `chat_template`, deshalb läuft die Werkzeug-Erkennung über `chat_template_caps` |
 | Browser-Defaults (Sprache, Stil, Theme, Chat-Breite) | `uiDefaults` in `config.json`; der Proxy fügt ein Skript direkt nach `<head>` ein, das `lc:skin`, `lc:locale`, `theme` und eine zusammengeführte `lc:settings`-Teilmenge schreibt. Es gilt gegen gespeicherte Werte (sonst gewinnt HyoAIs eigener Default `"soft"`); `"enforce": false` in `uiDefaults` kehrt das um |
-| Globaler System-Prompt | Root-Schlüssel `systemPrompt` in `config.json` (ohne Neustart wirksam, leer = aus), Modus `HYOA_SYSTEM_PROMPT_IF_ABSENT=1` stellt eigene Unterhaltungs-Prompts vorn an |
+| Globaler System-Prompt | Root-Schlüssel `systemPrompt` in `config.json`, beim ersten Laden als Seed in `lc:settings` (Nutzer editiert ihn unter Einstellungen -> Verhalten); serverseitige Injection nur noch explizit mit `--system-prompt` |
 
 Außerdem im Proxy behoben und **nicht nochmal suchen**: SSE wurde mit
 `resp.read(4096)` durchgereicht — bei chunked Coding sammelt CPython bis 4096

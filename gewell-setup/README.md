@@ -1,3 +1,4 @@
+<!-- pi-language: de -->
 # gewell auf GPU1 — Gemma 4 31B G32 (ConvRot + GPTQ)
 
 Engine: **gewell** aus `github.com/leDissolution/gewell` (Stand `main`,
@@ -109,7 +110,8 @@ Geraeten neu eintragen.
 ```
 
 Prueft: Erreichbarkeit beider Dienste, Chat direkt und stromend durch den Proxy,
-die zwei Injektionen (`x-gewell-max-tokens`, `x-gewell-system-prompt`), `/llm/props`
+das Ausgabe-Limit (`x-gewell-max-tokens`), dass kein versteckter System-Prompt
+auf der Leitung liegt, dass der System-Prompt als Seed im HTML steckt, `/llm/props`
 inkl. Abgleich der gemeldeten Kontextlaenge mit den KV-Metriken, `reasoning_effort`,
 Tool-Aufrufe, Bildanfragen und ein langes Prefill. Exit-Code 0 nur wenn alles
 harte bestanden ist — nach jedem Neustart und nach jedem Skript-Pull laufen lassen.
@@ -362,118 +364,52 @@ was HyoAI beim Laden mit den Defaults zusammenführt
 anderen Einstellungen unberührt lässt. Änderungen an `uiDefaults` wirken ohne Neustart
 (mtime-Cache), die Datei wird ohnehin `no-store` ausgeliefert.
 
-### Globaler System-Prompt (config.json, ohne HyoAI-Änderung)
+### Globaler System-Prompt: im Browser, nicht im Proxy
 
-HyoAI kennt nur den System-Prompt je Unterhaltung. Der Proxy stellt daher jedem
-`POST /v1/chat/completions` eine System-Nachricht voran:
+HyoAI **hat** ein globales System-Prompt-Feld — Einstellungen → Verhalten →
+„System-Prompt", geschrieben in `lc:settings` (Schlüssel `systemPrompt`,
+`types/settings.ts`, Editor `components/settings/tabs/BehaviorTab.tsx`). Die erste
+Fassung des Proxy hat den Prompt stattdessen in jede Anfrage reingebogen; das ist
+bewusst wieder raus, denn einen Prompt, den niemand in der Oberfläche lesen kann,
+kann auch niemand korrigieren.
+
+`config.json` bleibt die Quelle; ausgeliefert wird er als Seed:
 
 ```json
 // /home/holu/hyoai/public/config.json  (Root-Schlüssel, von HyoAI ignoriert)
-"systemPrompt": "Antworte immer auf Deutsch, auch wenn die Frage englisch ist."
+"systemPrompt": "Antworte auf Deutsch, auch wenn die Frage auf Englisch ist. …"
 ```
 
-- **Ohne Neustart wirksam:** die Datei wird über den mtime-Cache gelesen, die
-  nächste Anfrage nutzt den neuen Text. Leerer String schaltet die Injection ab.
-- **Vorrang:** `config.json` schlägt `--system-prompt TEXT|@datei` auf der
-  Kommandozeile.
-- **Modus:** Standard stellt den globalen Prompt **vor** den Unterhaltungs-Prompt
-  (gewell akzeptiert beide; im Test gewinnt der globale). Mit
-  `HYOA_SYSTEM_PROMPT_IF_ABSENT=1` bleibt ein eigener Prompt der Unterhaltung
-  unangetastet — dieser Schalter braucht einen vollen Neustart.
-- **Keine Duplikate:** trägt die Historie den Prompt schon, wird nichts eingefügt
-  (Header antwortet dann `kept`).
-- **Sichtbar im Response-Header** `x-gewell-system-prompt: injected|kept (N Zeichen)`.
-- Der führende Prompt bleibt identisch, damit er in den Prefix-Cache fällt: bei
-  drei verschiedenen Fragen mit gleichem globalen Prompt stieg `cached_tokens`
-  von 29 auf 34.
+Das Seed-Skript im ausgelieferten HTML schreibt den Text beim ersten Laden in
+`lc:settings` und merkt sich den Wert, den es zuletzt gesetzt hat
+(`lc:buddy-prompt`). Daraus ergibt sich:
 
-Nachgemessen:
-
-| Anfrage | Header | Ergebnis |
-|---|---|---|
-| ohne eigenen Prompt | `injected (108 chars)` | globaler Prompt befolgt (englische Frage, deutsche Antwort) |
-| eigener Prompt `Antworte mit genau ZWEI.` (Standard-Modus) | `injected` | globaler Prompt führt, Antwort folgt ihm |
-| eigener Prompt, Modus `if-absent` | `kept` | Unterhaltungs-Prompt gewinnt (`ZWEI`) |
-| Historie enthält den Prompt bereits | `kept` | nichts dupliziert |
-
-Randnotiz: `POST /v1/completions` mit `prompt`-Feld lehnt gewell grundsätzlich ab
-(`400 unsupported_parameter: prompt is not supported yet`) — Injection betrifft
-nur Chat-Anfragen.
-
-### Ruckelndes Token-Streaming: der echte Fehler war der Proxy
-
-gewell streamt **pro Token** (260 Token = 260 SSE-Frames). MTP bestaetigt pro
-Verifikationsrunde mehrere Token, gemessen median **2 Token pro Schub** (max 6),
-danach ~57 ms Pause - das ist die gesamte "Holkerei" vonseiten des Servers.
-
-Der eigentliche Fehler sass in unserem Proxy: der SSE-Durchreicher rief
-`resp.read(4096)` auf, und `HTTPResponse.read(n)` sammelt bei chunked Coding,
-bis `n` Bytes zusammen sind. Daraus wurden **Loecher bis 624 ms**. Behoben durch
-zeilenweises Durchreichen; damit ist der Proxy genauso schnell wie der
-Direktzugriff:
-
-| Messung (260 Token, t=0.6, top_k 40) | tok/s | max Luecke | Schuebe med/max |
-|---|---:|---:|---|
-| gewell direkt | 43.5 | 61 ms | 2 / 6 |
-| Proxy nach dem Fix | 48-49 | 61-64 ms | 2-3 / 6 |
-| Proxy vorher (read(4096)) | ~45 | **624 ms** | 2 / 6 |
-
-Optionaler Takt: `--stream-pace-ms N` (`HYOA_STREAM_PACE_MS`) legt die Frames auf
-ein gleichmaessiges Intervall (erstes Frame sofort, Backlog max. 6 Frames).
-**Standard 0 = aus**, weil 20 ms gegenueber dem ~52-tok/s-Takt zu langsam ist und
-eine 5.5-s-Antwort um ~0.5 s streckt; die Schuebe sind nur ~2 Token gross.
-`HYOA_STREAM_PACE_MS=20 ./start-hyoai.sh` holt ihn zurueck (Vollstandiger
-Neustart noetig, der Restart-Loop liest keine neuen Argumente).
-
-### Deutsche Oberfläche für HyoAI
-
-HyoAI bringt nur `fr` und `en`. Der deutsche Katalog wurde von **gewell selbst
-übersetzt** (Gemma 4 31B G32, temperatur 0) — 876 Schlüssel, ~4.300 Wörter,
-32.9 KB, in 44 Batches zu je ~1.300 Zeichen in rund 4,5 Minuten.
-
-Werkzeuge dazu (in diesem Ordner):
-
-| Datei | Zweck |
+| Browser | was passiert |
 |---|---|
-| `translate-catalog.py` | übersetzt Schlüsselkataloge Batch-für-Batch als `schluessel<TAB>Text`, prüft jede Zeile hart (Platzhalter, ICU-Form `{count, plural, …}`, `#`-Zahl, Klammerzahl), wiederholt fehlerhafte Zeilen mit Fehlermeldung, akzeptiert Teilergebnisse, setzt Originale als Fallback und speichert jeden Batch in einen Resume-Cache |
-| `translate-instructions.de.txt` | die (bewusst deutschen) Übersetzungsregeln plus Glossar, getrennt vom Code; erste Zeile `pi-language: de` |
+| frisch, oder Feld fehlte/leer | Prompt wird gesetzt |
+| hat vorher schon selbst einen Prompt geschrieben | bleibt unangetastet, Marker steht auf `manual` |
+| unangetastet, und `config.json` wird geändert | folgt der neuen Fassung |
+| hat nach dem ersten Setzen selbst editiert oder gelöscht | behält die eigene Fassung für immer |
 
-```bash
-./translate-catalog.py --source /home/holu/hyoai/messages/en.json \
-    --out /home/holu/hyoai/messages/de.json \
-    --cache /home/holu/logs/de-cache.json
-```
+`enforce` aus `uiDefaults` gilt hierfür nicht: ein Seed ist per Definition etwas,
+das der Nutzer überstimmt. Nachgemessen mit einem simulierten localStorage
+(sieben Fälle), und das ausgelieferte HTML enthält das Skript nachweislich.
 
-Nach einem HyoAI-Update einfach neu laufen lassen: der Cache hält die
-bestehenden Übersetzungen, nur neue Schlüssel gehen ans Modell. Einzelne
-Namensräume: `--only settings.config`, Kontrolle ohne Modell: `--dry-run`.
+Der Nutzer editiert ihn unter **Einstellungen → Verhalten → System-Prompt**
+(deutsch: „Wird am Anfang jeder Unterhaltung gesendet. Leer: kein System-Prompt.").
+Der Prompt je Unterhaltung (Bubble über dem Eingabefeld) und der je Projekt
+überstimmen ihn in dieser Reihenfolge (`effectiveSystemPrompt` in
+`lib/projects.ts`: Unterhaltung → Projekt → global).
 
-Notwendige Quelltextänderungen an HyoAI — **4 Dateien, 7 Zeilen**, danach
-`npm run build` (TypeScript-Prüfung besteht):
+Serverseitige Injection gibt es weiter, jetzt aber ausdrücklich und nur auf
+Wunsch: `--system-prompt TEXT|@datei` (resp. `HYOA_SYSTEM_PROMPT_IF_ABSENT=1` für
+den Schon-Modus) setzt sie pro Anfrage, sichtbar am Header
+`x-gewell-system-prompt: injected|kept (N Zeichen)`. Für Nicht-Browser-Clients
+gedacht, die kein localStorage haben — und für alle, die den Prompt wirklich
+unveränderlich vorschreiben wollen. Achtung: beides gleichzeitig schickt den
+Prompt zweimal.
 
-| Datei | Änderung |
-|---|---|
-| `types/settings.ts` | `{ id: "de", label: "Deutsch" }` in `LOCALES` (der `Locale`-Typ folgt daraus) |
-| `lib/i18n.ts` | `import de`, `type Locale`, `CORE_MESSAGES`, `MESSAGES` je eine Ergänzung |
-| `types/plugin.ts` | `Record<"en" \| "fr" \| "de">`, sonst läuft der Katalog-Zugriff in `catalogFor` weg |
-| `lib/url.ts` | `?lang=` im Embed-Modus |
-
-Absichtlich englisch geblieben sind 52 Schlüssel, weil es Fachbegriffe, Marken
-oder Platzhalter sind — `Top K`, `Top P`, `Min P`, `Sampling`, `Streaming`,
-`MCP`, `Markdown`, `Map-reduce`, `llama.cpp webui`, `config.json`, `sk-...`,
-`https://collector.example.com/feedback`. Das deckt sich mit dem französischen
-Katalog, der an denselben Stellen nichts übersetzt. Per Hand korrigiert wurden
-13 Werte, vor allem die Stil-Namen (`Weich, Flach, Warm, Wald, Gedämpft`) und
-`Laufzeit`, `Kennung`, `Endpunkt`, `Temperatur`, `Strafen`, `Fortlaufend`.
-
-Sprache umschalten: Kopf-Menü (Überlauf) → **Deutsch / English / Français**.
-Achtung: `uiDefaults.lang` wird erzwungen, ein Wechsel im UI hält daher nur bis
-zum nächsten Neuladen — `"enforce": false` in `uiDefaults` lässt die Wahl des
-Browsers dauerhaft gelten.
-
-Qualität: Maschinell, aber platzhalter- und icu-sicher; unübliche Formulierungen
-bitte melden, einzelne Schlüssel lassen sich direkt in `messages/de.json` nach
-dem Vorbild von `fr` korrigieren (danach neu bauen).
+Der führende Prompt bleibt byte-identisch, damit er in den Prefix-Cache fällt.
 
 ## Tuning-Hebel
 

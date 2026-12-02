@@ -189,6 +189,16 @@ der dazugehörige Server-Proxy nach `/home/holu/gewell-setup/`.
       des Repos (auth/keys.json, gitignoret), gewell jetzt auf 127.0.0.1.
       smoke-test.py prueft 401/200/Injektion: 15 Pruefungen, 0 Fehler.
 
+- [x] **Globaler System-Prompt in die UI statt in die Leitung:** der
+      config.json-Wert wird beim ersten Laden in `lc:settings` (Schluessel
+      `systemPrompt`) gesedet, Hybrid-Marker `lc:buddy-prompt` entscheidet:
+      frischer Browser wird gesetzt, eine eigene Fassung bleibt stehen
+      (Marker `manual`), eine unangetastete folgt einer Aenderung in
+      config.json. Serverseitige Injection laeuft nur noch ueber
+      `--system-prompt`. war vorher falsch dokumentiert: HyoAI hat laengst ein
+      globales Feld (Einstellungen -> Verhalten). smoke-test.py: 16 Pruefungen,
+      0 Fehler.
+
 ## Discovered Tasks (gefunden und behoben)
 
 - [x] **`/props` im Proxy implementiert** statt Faehigkeiten in `config.json` zu
