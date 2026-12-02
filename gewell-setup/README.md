@@ -372,7 +372,8 @@ Zwei Arten, damit umzugehen — und der Unterschied ist Absicht:
   gesetzt, wo der Browser noch nichts Eigenes hat, danach nie wieder angefasst.
   Alles Felder, die der Nutzer in der Oberfläche sieht und ändern kann — auch
   ein bewusst **geleertes** Feld bleibt leer, es kommt nicht beim nächsten Laden
-  zurück (der Marker weiß, was er einmal abgelegt hat).
+  zurück (der Marker weiß, was er einmal abgelegt hat). Einzige Ausnahme: eine
+  neue `uiDefaults.version` (unten) setzt ein einziges Mal über alles hinweg.
 
 ### Wie der Marker arbeitet
 
@@ -413,6 +414,59 @@ Zwei Dinge, die daraus folgen und die man wissen sollte:
 Keiner der Schlüssel verlässt den Rechner; ausgeliefert wird nur das eine
 Skript, das sie liest und schreibt. Ansehen und löschen lassen sie sich in den
 DevTools unter Application → Local Storage → `http://<host>:8888`.
+
+### Bereitstellungs-Generation (`uiDefaults.version`)
+
+Die Seed-Regel „was der Nutzer geändert hat, bleibt sein" ist richtig, solange
+der Betreiber nichts ändern will. Für den anderen Fall gibt es eine Zahl:
+
+```json
+// hyoai/config.json
+"uiDefaults": { "version": 1, ... }
+```
+
+Der Proxy legt sie ins Seed-Skript, das Skript speichert sie im Browser unter
+`lc:buddy-version`. Beim nächsten Laden gilt:
+
+| Fall | verhalten |
+|---|---|
+| Marker fehlt (erster Besuch) | ganz normal geseedet, Generation gemerkt — **kein** Zwang, ein leerer Browser bekommt ohnehin alles |
+| Marker == deklarierte Generation | normale Seed-Regel, nichts wird übergangen |
+| Marker != deklarierte Generation | **einmaliger Zwangsdurchlauf**: jedes deklarierte Feld wird gesetzt, egal was der Browser hält; danach gilt wieder die normale Regel |
+| `version` fehlt in config.json | kein Zwang, der vorhandene Marker bleibt unangetastet |
+
+Verglichen wird auf **Ungleichheit**, nicht auf „größer": auch ein Zurücksetzen
+auf einen früheren Wert wird ausgerollt. Akzeptiert ist eine Ganzzahl oder ein
+kurzes Label (`2026-12-03-sampling`), weil man in der Datei aus der Zahl
+herausliest, *was* geändert wurde. `true`, `1.5`, leer oder Werte mit
+Leerzeichen/41+ Zeichen lehnt der Proxy mit einer Meldung im Log ab —
+stillschweigend eine Generation zu ignorieren wäre die schlechtere Hälfte.
+
+Was ein Bump trifft und was nicht:
+
+| einmal überschrieben | nie angefasst |
+|---|---|
+| Haut, Sprache, Theme, Chatbreite | Unterhaltungen, Projekte, Dokumente |
+| System-Prompt (auch ein als `manual` gemerkter) | API-Key in `lc:config` |
+| die deklarierten Werkzeug-Richtlinien (auch eine gelöschte) | eigene Richtlinien anderer Anbieter, z. B. `search/web` |
+| die deklarierten Sampling- und Straffelder | Felder, die er nie deklariert hat, z. B. `maxTokens` |
+
+`"enforce": false` wird beim Bump bewusst übergangen — eine geänderte Generation
+ist eine ausdrückliche Bereitstellung, und wer sie ausrollt, will dass sie
+ankommt. Für alle übrigen Ladevorgänge gilt `enforce` weiterhin.
+
+Benutzung: Wert in `config.json` erhöhen, nichts neu starten (der Proxy liest
+die Datei bei mtime-Änderung neu), jeder Browser nimmt sie beim nächsten Laden
+mit. Die Prüfung im Selbsttest vergleicht deklarierte und ausgelieferte
+Generation; das Verhalten selbst liegt in der `localStorage`-Simulation
+(`G1`…`G8` plus der zwei `enforce`-Fälle) — unter anderem: Nutzerwert 0.2 bleibt
+bei gleicher Generation, wird beim Bump auf 0.6 ersetzt, die eigene
+`maxTokens: 4000` und die fremde Richtlinie `search/web` überleben beides, und
+eine Änderung *nach* dem Bump überlebt den nächsten Laden.
+
+Ein versehentliches Dauer-Reseed, wie es ein URL-Schalter ausgelöst hätte, ist
+dadurch ausgeschlossen: Die Generation steht nur in der Datei, und ein Laden mit
+bereits richtiger Generation tut nichts.
 
 ### Sampling-Defaults (config.json, ohne HyoAI-Quelltext)
 

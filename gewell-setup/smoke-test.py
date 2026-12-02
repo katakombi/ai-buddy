@@ -237,6 +237,15 @@ def main():
     enabled = (cfg.get("tools") or {}).get("enabledByDefault")
     record("tools default to on", enabled is True, "config.json tools.enabledByDefault=%s" % enabled)
 
+    declared_version = (ui or {}).get("version")
+    if declared_version is not None:
+        got_version = (seed or {}).get("version")
+        record("seed generation is published", got_version == str(declared_version),
+               "config.json %s, payload %s" % (declared_version, got_version))
+    else:
+        record("seed generation is published", (seed or {}).get("version") is None,
+               "config.json declares no generation")
+
     want_sampling = (ui or {}).get("sampling") or {}
     want_penalties = (ui or {}).get("penalties") or {}
     if want_sampling or want_penalties:

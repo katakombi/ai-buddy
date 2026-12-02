@@ -228,6 +228,19 @@ der dazugehörige Server-Proxy nach `/home/holu/gewell-setup/`.
       Snapshot gemacht. Fall B der Simulation ist damit korrekt, alle 14
       Einzelfaelle unveraendert.
 
+- [x] **Bereitstellungs-Generation `uiDefaults.version`:** Zahl oder Label in
+      config.json, Marker `lc:buddy-version` im Browser, bei Ungleichheit ein
+      einmaliger Zwangsdurchlauf ueber alle deklarierten Felder (auch
+      `manual`-Prompt und geloeschte Richtlinien), `enforce:false` wird dabei
+      uebergangen. Verglichen wird auf Ungleichheit, nicht auf groesser, damit
+      ein Ruecksetzen auf einen frueheren Wert ebenfalls ausrollt. Zwei eigene
+      Fehler beim Bauen: `import re` existierte nur innerhalb einer Funktion,
+      das Modul-Level-`re.compile` waere beim Import hochgegangen (py_compile
+      merkt das nicht), und `re.match` verankert nicht am Ende, wodurch
+      `version="mit leerzeichen x"` durchgewinkt wurde — jetzt `fullmatch`.
+      Acht Faelle plus zwei enforce-Faelle simuliert, smoke-test.py prueft die
+      ausgelieferte Generation: 21 Pruefungen, 0 Fehler.
+
 ## Discovered Tasks (gefunden und behoben)
 
 - [x] **`/props` im Proxy implementiert** statt Faehigkeiten in `config.json` zu

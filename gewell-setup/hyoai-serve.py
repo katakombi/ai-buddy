@@ -39,6 +39,7 @@ import http.client
 import json
 import mimetypes
 import os
+import re
 import signal
 import sys
 import threading
@@ -49,6 +50,9 @@ HOP_BY_HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authoriza
               "te", "trailers", "transfer-encoding", "upgrade"}
 
 TOOL_POLICIES = ("ask", "allow", "deny")
+
+# A generation label: digits, or a short human label such as 2026-12-03-sampling.
+GENERATION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,39}")
 
 # Sampling and penalty fields as HYOAI stores them (lc:settings groups, camelCase;
 # the transport renames them to the wire names top_k, min_p, repeat_penalty...).
@@ -194,7 +198,6 @@ CAPACITY_METRIC = "gewell:kv_cache_capacity_bytes"
 
 def fetch_capacity(upstream, timeout=3.0):
     """Read the GPU KV pool size from gewell's own /metrics output."""
-    import re
 
     conn, resp = upstream.exchange("GET", "/metrics", {"accept": "text/plain"}, None)
     try:
@@ -394,6 +397,26 @@ def ui_defaults(config_path, _cache={}) :
         elif declared_group:
             sys.stderr.write("uiDefaults %s: nothing usable in %r\n" % (group, declared_group))
 
+    # A deployment generation: bump it in config.json and the next load of every
+    # browser sets everything declared here once, over what it holds. Compared by
+    # inequality rather than order, so reverting to an older value still deploys.
+    version = raw.get("version")
+    if isinstance(version, bool):
+        version = None
+        sys.stderr.write("uiDefaults: ignoring version=true, use a number or a label\n")
+    elif isinstance(version, int):
+        version = str(version)
+    elif isinstance(version, str):
+        version = version.strip()
+        if not GENERATION.fullmatch(version):
+            sys.stderr.write("uiDefaults: ignoring version=%r (needs %s)\n"
+                             % (version, GENERATION.pattern))
+            version = None
+    elif version is not None:
+        sys.stderr.write("uiDefaults: ignoring version=%r (needs a number or a label)\n"
+                         % (version,))
+        version = None
+
     declared = raw.get("tools")
     declared = declared.get("policies") if isinstance(declared, dict) else None
     policies = {}
@@ -407,7 +430,7 @@ def ui_defaults(config_path, _cache={}) :
     lang = raw.get("lang") if raw.get("lang") in LANG_IDS else None
     theme = raw.get("theme") if raw.get("theme") in THEME_IDS else None
     width = raw.get("chatWidth") if raw.get("chatWidth") in CHAT_WIDTH_IDS else None
-    if not (skin or lang or theme or width or prompt or policies or seed):
+    if not (skin or lang or theme or width or prompt or policies or seed or version):
         _cache["entry"] = (stamp, "")
         return ""
     # chatWidth is a member of the display group of the settings object, so the
@@ -415,7 +438,7 @@ def ui_defaults(config_path, _cache={}) :
     patch = {"display": {"chatWidth": width}} if width else {}
     payload = json.dumps(json.dumps({
         "skin": skin, "lang": lang, "theme": theme, "prompt": prompt,
-        "toolPolicies": policies, "seedSettings": seed,
+        "toolPolicies": policies, "seedSettings": seed, "version": version,
         "settings": patch,
         # A stored "soft" or "medium" usually came from HyoAI's own defaults
         # rather than from a deliberate choice, so the configured value wins by
@@ -430,20 +453,27 @@ def ui_defaults(config_path, _cache={}) :
         "function raw(k){try{return ls.getItem(k)}catch(e){return null}}"
         "function put(k,v){try{ls.setItem(k,v)}catch(e){}}"
         "var HADSET=raw('lc:settings')!==null;"
+        # First sight (no version stored yet) is not a forced pass: the ordinary
+        # seeding already writes every declared value on a blank browser.
+        "var vmark='lc:buddy-version',vnow=(d.version==null?null:String(d.version)),"
+        "vwas=raw(vmark);"
+        "var FORCE=(vnow!==null&&vwas!==null&&vwas!==vnow);"
+        # A bump is an explicit deploy, so it outranks "enforce": false too.
+        "var EF=(d.enforce||FORCE);"
         "function merge(o){"
         "var cur=null;try{var t=raw('lc:settings');if(t)cur=JSON.parse(t)}catch(e){}"
-        "if(cur==null){if(!d.enforce)return;cur={}}"
-        "if(o.skin&&(d.enforce||!cur.skin))cur.skin=o.skin;"
+        "if(cur==null){if(!EF)return;cur={}}"
+        "if(o.skin&&(EF||!cur.skin))cur.skin=o.skin;"
         "if(o.display)cur.display=Object.assign({},cur.display||{},o.display);"
         ""
         "put('lc:settings',JSON.stringify(cur));}"
         "var S=%s,L=%s,T=%s,el=document.documentElement;"
-        "if(d.skin&&S.indexOf(d.skin)>=0&&(d.enforce||raw('lc:skin')==null)){"
+        "if(d.skin&&S.indexOf(d.skin)>=0&&(EF||raw('lc:skin')==null)){"
         "put('lc:skin',d.skin);merge({skin:d.skin});"
         "if(el&&el.dataset)el.dataset.skin=d.skin;}"
-        "if(d.lang&&L.indexOf(d.lang)>=0&&(d.enforce||raw('lc:locale')==null)){"
+        "if(d.lang&&L.indexOf(d.lang)>=0&&(EF||raw('lc:locale')==null)){"
         "put('lc:locale',d.lang);if(el)el.lang=d.lang;}"
-        "if(d.theme&&T.indexOf(d.theme)>=0&&(d.enforce||raw('theme')==null))"
+        "if(d.theme&&T.indexOf(d.theme)>=0&&(EF||raw('theme')==null))"
         "put('theme',d.theme);"
         "if(d.settings&&Object.keys(d.settings).length)merge(d.settings);"
         # Seed the system prompt once, then leave it to its owner. The marker
@@ -453,8 +483,9 @@ def ui_defaults(config_path, _cache={}) :
         "if(d.prompt){"
         "var mark='lc:buddy-prompt',flag=raw(mark),st=null,w=false;"
         "try{var t=raw('lc:settings');if(t)st=JSON.parse(t)}catch(e){}"
-        "if(flag!=='manual'){"
+        "if(FORCE||flag!=='manual'){"
         "st=st||{};"
+        "if(FORCE){st.systemPrompt=d.prompt;w=true;}"
         "var had=OWN.call(st,'systemPrompt'),cur=st.systemPrompt||'';"
         "if(flag==null){if(!had||cur===''||cur===d.prompt){st.systemPrompt=d.prompt;w=true;}}"
         "else if(cur===flag&&flag!==d.prompt){st.systemPrompt=d.prompt;w=true;}"
@@ -474,7 +505,8 @@ def ui_defaults(config_path, _cache={}) :
         "var pol=st.tools.policies&&typeof st.tools.policies==='object'?st.tools.policies:{};"
         "var dep={};if(flag&&flag!=='manual'){try{dep=JSON.parse(flag)||{}}catch(e){dep={}}}"
         "for(var k in d.toolPolicies){var v=d.toolPolicies[k];"
-        "if(!OWN.call(pol,k)){if(!(flag&&OWN.call(dep,k))){pol[k]=v;w=true;}}"
+        "if(FORCE){pol[k]=v;w=true;}"
+        "else if(!OWN.call(pol,k)){if(!(flag&&OWN.call(dep,k))){pol[k]=v;w=true;}}"
         "else if(flag&&OWN.call(dep,k)&&pol[k]===dep[k]&&dep[k]!==v){pol[k]=v;w=true;}}"
         "st.tools.policies=pol;"
         "if(w){var nd={};for(var a in dep)nd[a]=dep[a];"
@@ -492,12 +524,14 @@ def ui_defaults(config_path, _cache={}) :
         "for(var g in d.seedSettings){var grp=d.seedSettings[g];"
         "for(var f in grp){var id=g+'.'+f,v=grp[f];snd[id]=v;"
         "var cur2=s[g]&&typeof s[g]==='object'?s[g]:{};"
-        "if(!OWN.call(cur2,f)){if(!(sflag&&OWN.call(sdep,id))){cur2[f]=v;s[g]=cur2;sw=true;}}"
+        "if(FORCE){cur2[f]=v;s[g]=cur2;sw=true;}"
+        "else if(!OWN.call(cur2,f)){if(!(sflag&&OWN.call(sdep,id))){cur2[f]=v;s[g]=cur2;sw=true;}}"
         "else if(sflag&&OWN.call(sdep,id)&&cur2[f]===sdep[id]&&sdep[id]!==v){"
         "cur2[f]=v;s[g]=cur2;sw=true;}}}"
         "if(sw){var end={};for(var c in sdep)end[c]=sdep[c];"
         "for(var e2 in snd)end[e2]=snd[e2];"
         "put(smark,JSON.stringify(end));put('lc:settings',JSON.stringify(s));}}"
+        "if(vnow!==null&&vwas!==vnow){put(vmark,vnow);}"
         "}catch(e){}})();</script>"
         % (payload, json.dumps(list(SKIN_IDS)), json.dumps(list(LANG_IDS)),
            json.dumps(list(THEME_IDS)))

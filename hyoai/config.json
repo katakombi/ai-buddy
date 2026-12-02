@@ -123,6 +123,7 @@
     ]
   },
   "uiDefaults": {
+    "version": 1,
     "skin": "warm",
     "lang": "de",
     "theme": "system",
