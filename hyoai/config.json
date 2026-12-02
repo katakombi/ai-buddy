@@ -8,7 +8,7 @@
       "name": "Gemma-4 31B (gewell@3090)",
       "shortName": "Gemma-4 31B",
       "baseUrl": "/llm",
-      "type": "openai",
+      "type": "llama.cpp",
       "model": "gemma-4-31b-g32",
       "streaming": true,
       "sendContext": true,
