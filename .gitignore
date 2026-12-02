@@ -10,3 +10,8 @@ __pycache__/
 # api key store: never tracked, create with gewell-setup/buddy-keys.py
 /auth/keys.json
 /auth/*.tmp
+
+# editor swap and backup files
+*.swp
+*.swo
+*~
