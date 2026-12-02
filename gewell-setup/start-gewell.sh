@@ -59,7 +59,11 @@ GPU_ID="${GEWELL_GPU:-1}"
 #   legacy        : the 0.3.0 release build workaround - MTP on but only
 #                   reachable through the greedy-forcing serializing proxy.
 MODE="${GEWELL_MODE:-mtp1}"
-HOST="${GEWELL_HOST:-0.0.0.0}"
+# gewell has no authentication at all, so it binds to loopback by default: the
+# only port meant to be reachable from outside is the UI proxy port (8888),
+# which hyoai-serve.py fronts. Set GEWELL_HOST=0.0.0.0 to expose the API
+# directly to the network, at your own risk.
+HOST="${GEWELL_HOST:-127.0.0.1}"
 PORT="${GEWELL_PORT:-8889}"
 UPSTREAM_HOST="127.0.0.1"
 UPSTREAM_PORT="${GEWELL_UPSTREAM_PORT:-8890}"
@@ -145,6 +149,7 @@ fi
 
 if ss -ltn "sport = :$SERVER_PORT" 2>/dev/null | grep -q LISTEN; then
   echo "ERROR: gewell port $SERVER_PORT is already in use." >&2
+  echo "       holder: $(ss -ltnp "sport = :$SERVER_PORT" 2>/dev/null | tail -n +2)" >&2
   exit 1
 fi
 if [[ "$MODE" == "legacy" ]] && ss -ltn "sport = :$PORT" 2>/dev/null | grep -q LISTEN; then

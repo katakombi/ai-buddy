@@ -84,6 +84,25 @@ Firewall/VPN.
 
 ## Lizenz
 
-Noch offen. Gewichte und Modell stehen unter der Gemma-Lizenz, HyoAI und gewell
-haben eigene Lizenzen (siehe Upstream-Repos); dieser Ordner enthält nur eigene
-Skripte und Konfiguration.
+Eigene Skripte und Konfiguration in diesem Repo: **MIT** (siehe `LICENSE`).
+Modellgewichte stehen unter der Gemma-Lizenz, `gewell` und `HyoAI` haben ihre
+eigenen Lizenzen und sind hier nicht enthalten — nur unsere Patches, Konfiguration
+und Übersetzungen.
+
+## Selbsttest
+
+```bash
+cd gewell-setup && ./smoke-test.py     # 13 Pruefungen, ~10 s, Exit-Code 0 wenn alles gruen ist
+```
+
+Der Test prueft beide Dienste, Streaming durch den Proxy, die beiden Injektionen
+(Ausgabe-Limit und System-Prompt), `/llm/props` samt Abgleich der Kontextlaenge
+mit den KV-Metriken, Reasoning-Stufen, Tool-Aufrufe, eine Bildanfrage und ein
+langes Prefill.
+
+## Anmerkungen
+
+Pfade und Ports sind auf meinen Rechner zugeschnitten, aber ueber
+`GEWELL_*` und `HYOA_*` verschiebbar. Ohne Modellgewichte und ohne die
+Upstream-Projekte `gewell` und `HyoAI` laeuft nichts — Aufbauanleitung in
+`handoff/HANDOFF.md`.

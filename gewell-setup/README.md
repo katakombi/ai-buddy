@@ -51,6 +51,30 @@ also aus jeder Lage. Die Stopp-Skripte erkennen laufende Prozesse an dem Pfad,
 aus dem sie selbst gestartet wurden — beide Startarten zeigen daher auf dieselbe
 Instanz.
 
+## Ports und was erreichbar ist
+
+| Port | Dienst | Standard-Bindung | Bedeutung |
+|---|---|---|---|
+| **8888** | `hyoai-serve.py` (UI + `/llm`-Proxy) | `0.0.0.0` | **der einzige Port, der nach aussen dient** (Port-Forwarding von der externen VM laeuft auf 8888) |
+| 8889 | `gewell` (API, kein Auth) | `127.0.0.1` | Proxy-Upstream; nur lokal erreichbar, `GEWELL_HOST=0.0.0.0` macht ihn netzwerkoffen |
+| 8890 | frei gehalten | — | im `legacy`-Modus ware das der Upstream-Port von gewell, der Greedy-Proxy saesse dann auf 8889. Achtung: aktuell belegt Strata diesen Port |
+
+Der Port-Forward von aussen kann also nur die UI treffen. gewell laeuft deshalb
+standardmaessig auf loopback — es hat gar keine Authentifizierung.
+
+## Selbsttest
+
+```bash
+./smoke-test.py                    # 13 Pruefungen, ~10 s
+./smoke-test.py --quick            # ohne Bild- und Langkontext-Pruefung
+```
+
+Prueft: Erreichbarkeit beider Dienste, Chat direkt und stromend durch den Proxy,
+die zwei Injektionen (`x-gewell-max-tokens`, `x-gewell-system-prompt`), `/llm/props`
+inkl. Abgleich der gemeldeten Kontextlaenge mit den KV-Metriken, `reasoning_effort`,
+Tool-Aufrufe, Bildanfragen und ein langes Prefill. Exit-Code 0 nur wenn alles
+harte bestanden ist — nach jedem Neustart und nach jedem Skript-Pull laufen lassen.
+
 ## Bedienen
 
 ```bash

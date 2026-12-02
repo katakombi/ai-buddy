@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""End-to-end checks for the gewell + hyoai-serve.py deployment.
+
+Every check talks to the running stack, so this is the fastest way to tell a
+broken deployment apart from a misread log. Run it after every restart, after
+pulling new scripts, and after moving to another card.
+
+    ./smoke-test.py
+    ./smoke-test.py --ui http://192.168.0.37:8888 --image ~/Pictures/test.jpg
+
+Checks marked "info" never fail the run; they report what the stack says.
+Exit code is 0 when every hard check passed.
+"""
+
+import argparse
+import base64
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+
+RESULTS = []
+
+
+def record(name, ok, detail, hard=True):
+    RESULTS.append((name, ok, detail, hard))
+    flag = "ok  " if ok else ("FAIL" if hard else "note")
+    print(f"[{flag}] {name}: {detail}", flush=True)
+
+
+def http_json(url, payload=None, timeout=120):
+    """POST payload (or GET) and return (parsed_body, headers, status)."""
+    if payload is None:
+        req = urllib.request.Request(url)
+    else:
+        req = urllib.request.Request(
+            url, data=json.dumps(payload).encode(),
+            headers={"content-type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = json.loads(resp.read().decode())
+            return body, dict(resp.headers), resp.status
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode(errors="replace")
+        try:
+            return json.loads(raw), dict(exc.headers), exc.code
+        except json.JSONDecodeError:
+            return {"raw": raw}, dict(exc.headers), exc.code
+
+
+def stream_once(url, payload, timeout=180):
+    """Collect one SSE stream; return (content_deltas, finish, usage, seconds)."""
+    req = urllib.request.Request(
+        url, data=json.dumps(payload).encode(),
+        headers={"content-type": "application/json"})
+    start = time.time()
+    deltas, finish, usage, reasoning = 0, None, None, 0
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        for raw in resp:
+            line = raw.decode(errors="replace").strip()
+            if not line.startswith("data:"):
+                continue
+            chunk = line[5:].strip()
+            if chunk == "[DONE]":
+                break
+            obj = json.loads(chunk)
+            usage = obj.get("usage") or usage
+            for choice in obj.get("choices") or []:
+                delta = choice.get("delta") or {}
+                if delta.get("content"):
+                    deltas += 1
+                if delta.get("reasoning_content"):
+                    reasoning += 1
+                finish = choice.get("finish_reason") or finish
+    return deltas, finish, usage, reasoning, time.time() - start
+
+
+def main():
+    ap = argparse.ArgumentParser(description="smoke test the local stack")
+    ap.add_argument("--api", default="http://127.0.0.1:8889", help="gewell base url")
+    ap.add_argument("--ui", default="http://127.0.0.1:8888", help="hyoai-serve.py base url")
+    ap.add_argument("--model", default="gemma-4-31b-g32")
+    ap.add_argument("--image", default=os.path.expanduser("~/a.jpg"),
+                    help="image file for the vision check, skipped when missing")
+    ap.add_argument("--quick", action="store_true", help="skip vision and long prompt")
+    args = ap.parse_args()
+
+    # ---- reachability ------------------------------------------------------
+    body, _, status = http_json(f"{args.api}/health", timeout=10)
+    record("gewell /health", status == 200 and body.get("status") == "ok",
+           f"http {status} status={body.get('status')}")
+
+    body, _, status = http_json(f"{args.api}/v1/models", timeout=10)
+    ids = [m.get("id") for m in body.get("data", [])]
+    record("gewell /v1/models", args.model in ids, f"available {ids}")
+
+    body, _, status = http_json(f"{args.ui}/healthz", timeout=10)
+    record("proxy /healthz", status == 200, f"http {status} {body}")
+
+    # ---- plain chat, both ways --------------------------------------------
+    body, headers, status = http_json(
+        f"{args.api}/v1/chat/completions",
+        {"model": args.model, "temperature": 0.6, "top_k": 40, "max_tokens": 16,
+         "messages": [{"role": "user", "content": "Name one colour."}]}, timeout=120)
+    ok = status == 200 and bool((body.get("choices") or [{}])[0].get("message", {}).get("content"))
+    record("chat direct", ok, f"http {status} completion={(body.get('usage') or {}).get('completion_tokens')}")
+
+    deltas, finish, usage, reasoning, secs = stream_once(
+        f"{args.ui}/llm/v1/chat/completions",
+        {"model": args.model, "stream": True, "temperature": 0.6, "top_k": 40,
+         "max_tokens": 40, "stream_options": {"include_usage": True},
+         "messages": [{"role": "user", "content": "Count from one to ten, one per line."}]})
+    record("chat through proxy (streaming)", deltas >= 10 and usage is not None,
+           f"{deltas} deltas finish={finish} usage={ (usage or {}).get('completion_tokens') } in {secs:.1f}s")
+
+    # ---- proxy injections --------------------------------------------------
+    # max_tokens <= 0 is what HyoAI sends for "unlimited"; the proxy replaces it
+    # with its own cap. The instruction keeps the answer short so the check is
+    # cheap even though the cap is high.
+    body, headers, status = http_json(
+        f"{args.ui}/llm/v1/chat/completions",
+        {"model": args.model, "temperature": 0, "max_tokens": -1,
+         "messages": [{"role": "user", "content": "Answer with exactly one word: ready"}]},
+        timeout=120)
+    cap = headers.get("x-gewell-max-tokens")
+    prompt_hdr = headers.get("x-gewell-system-prompt")
+    record("proxy injects output cap", bool(cap), f"x-gewell-max-tokens={cap}")
+    record("proxy system prompt", prompt_hdr is not None, f"x-gewell-system-prompt={prompt_hdr}")
+
+    # ---- capabilities the UI reads ----------------------------------------
+    body, _, status = http_json(f"{args.ui}/llm/props", timeout=15)
+    n_ctx = ((body.get("default_generation_settings") or {}).get("n_ctx")) or 0
+    record("proxy /llm/props", status == 200 and n_ctx > 1000,
+           f"n_ctx={n_ctx} slots={body.get('total_slots')} vision={(body.get('modalities') or {}).get('vision')}")
+
+    # cross-check n_ctx against the KV gauges gewell publishes
+    with urllib.request.urlopen(f"{args.api}/metrics", timeout=15) as resp:
+        metrics = resp.read().decode()
+    cap_bytes = None
+    for line in metrics.splitlines():
+        if line.startswith("gewell:kv_cache_capacity_bytes") and 'tier="gpu"' in line:
+            cap_bytes = int(float(line.split()[-1]))
+    if cap_bytes:
+        derived = ((cap_bytes - 445_648_000) // 26_240) // 256 * 256
+        record("n_ctx matches KV gauges", abs(derived - n_ctx) <= 256,
+               f"derived={derived} reported={n_ctx}", hard=False)
+
+    # ---- reasoning and tools ----------------------------------------------
+    body, _, status = http_json(
+        f"{args.api}/v1/chat/completions",
+        {"model": args.model, "reasoning_effort": "high", "max_tokens": 400,
+         "messages": [{"role": "user", "content": "Which is heavier, a kilogram of steel or a kilogram of feathers?"}]},
+        timeout=180)
+    msg = (body.get("choices") or [{}])[0].get("message", {})
+    reasoning_chars = len(msg.get("reasoning_content") or "")
+    record("reasoning_effort works", reasoning_chars > 0,
+           f"reasoning_chars={reasoning_chars} completion={(body.get('usage') or {}).get('completion_tokens')}")
+
+    body, _, status = http_json(
+        f"{args.api}/v1/chat/completions",
+        {"model": args.model, "max_tokens": 64,
+         "messages": [{"role": "user", "content": "What time is it in Berlin?"}],
+         "tools": [{"type": "function", "function": {
+             "name": "current_time", "description": "Current time in a timezone",
+             "parameters": {"type": "object", "properties": {
+                 "timezone": {"type": "string", "description": "IANA timezone"}}}}}],
+         "tool_choice": "required"}, timeout=120)
+    finish = (body.get("choices") or [{}])[0].get("finish_reason")
+    record("tool calling round-trips", finish == "tool_calls", f"finish_reason={finish}")
+
+    if not args.quick:
+        # ---- vision --------------------------------------------------------
+        path = os.path.expanduser(args.image)
+        if os.path.exists(path):
+            with open(path, "rb") as fh:
+                data = base64.b64encode(fh.read()).decode()
+            mime = "image/jpeg" if path.lower().endswith((".jpg", ".jpeg")) else "image/png"
+            body, _, status = http_json(
+                f"{args.ui}/llm/v1/chat/completions",
+                {"model": args.model, "max_tokens": 64, "temperature": 0.2, "top_k": 40,
+                 "messages": [{"role": "user", "content": [
+                     {"type": "text", "text": "Describe this image in one sentence."},
+                     {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{data}"}}]}]},
+                timeout=180)
+            usage = body.get("usage") or {}
+            record("image request through proxy", status == 200 and usage.get("prompt_tokens", 0) > 200,
+                   f"http {status} prompt={usage.get('prompt_tokens')}")
+        else:
+            record("image request", False, f"skipped, no file at {path}", hard=False)
+
+        # ---- long context --------------------------------------------------
+        para = ("The quick brown fox jumps over the lazy dog while the GPU keeps its KV pages warm. ")
+        text = para * 240
+        t0 = time.time()
+        body, _, status = http_json(
+            f"{args.api}/v1/chat/completions",
+            {"model": args.model, "max_tokens": 24, "temperature": 0,
+             "messages": [{"role": "user", "content": text + "\nHow many paragraphs were above?"}]},
+            timeout=300)
+        usage = body.get("usage") or {}
+        pt = usage.get("prompt_tokens", 0)
+        rate = pt / (time.time() - t0) if pt else 0
+        record("long prompt prefills", status == 200 and pt > 3500,
+               f"prompt={pt} in {time.time()-t0:.1f}s (~{rate:.0f} t/s incl. decode)")
+
+    failed = [n for n, ok, _, hard in RESULTS if hard and not ok]
+    print(f"\n{len(RESULTS)} checks, {len(failed)} failed")
+    if failed:
+        for name in failed:
+            print(f"  failed: {name}")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
