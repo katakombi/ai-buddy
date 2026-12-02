@@ -209,6 +209,17 @@ der dazugehörige Server-Proxy nach `/home/holu/gewell-setup/`.
       temperature=0 und 400 Token, drei Laeufe stabil. smoke-test.py:
       18 Pruefungen, 0 Fehler.
 
+- [x] **Sampling-Defaults fuer gewell:** config.json `uiDefaults.sampling` und
+      `.penalties` in HyoAIS CamelCase (`topK`, `minP`, `repeatPenalty`), vom
+      Proxy in `lc:settings` gegossen. War noetig, weil `DEFAULT_SETTINGS`
+      beide Gruppen leer laesst — vorher ging die Anfrage ohne jedes Sampling
+      raus. Wertebereiche spiegeln die UI-Eingabefelder, `maxTokens: 0` wird
+      abgelehnt, nicht-null `presencePenalty`/`frequencyPenalty` warnen (gewell
+      antwortet 400). Neu: ein bewusst geleertes Feld/fremde Policy bleibt weg,
+      der Marker unterscheidet jetzt "nie gesetzt" von "entfernt". Messung ueber
+      den Proxy, 3 Läufe a 300 Token: 52.0 tok/s mit den Defaults, 50.0 ohne,
+      50.0 mit top_k=40. smoke-test.py: 20 Pruefungen, 0 Fehler.
+
 ## Discovered Tasks (gefunden und behoben)
 
 - [x] **`/props` im Proxy implementiert** statt Faehigkeiten in `config.json` zu

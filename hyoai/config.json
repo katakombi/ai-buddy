@@ -131,6 +131,17 @@
       "policies": {
         "clock/current_time": "allow"
       }
+    },
+    "sampling": {
+      "temperature": 0.6,
+      "topP": 0.95,
+      "topK": 20,
+      "minP": 0.0
+    },
+    "penalties": {
+      "repeatPenalty": 1.0,
+      "presencePenalty": 0.0,
+      "frequencyPenalty": 0.0
     }
   },
   "systemPrompt": "Antworte auf Deutsch, auch wenn die Frage auf Englisch ist. Keine Einleitung, keine Wiederholung der Frage. Nutze das Uhrzeit-Tool. Bevorzuge tabellarische Darstellung, splitte sie auf, wenn sie mehr als vier oder fünf Einträge haben, und sich das organisatorisch anbietet"

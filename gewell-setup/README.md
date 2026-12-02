@@ -105,7 +105,7 @@ Geraeten neu eintragen.
 ## Selbsttest
 
 ```bash
-./smoke-test.py                    # 18 Pruefungen, ~15 s
+./smoke-test.py                    # 20 Pruefungen, ~18 s
 ./smoke-test.py --quick            # ohne Bild- und Langkontext-Pruefung
 ```
 
@@ -368,9 +368,55 @@ Zwei Arten, damit umzugehen — und der Unterschied ist Absicht:
   gegen das, was im Browser steht, weil ein stored `soft` oder `fr` meist von
   HyoAIs eigenen Defaults stammt und nicht von einer bewussten Wahl. Mit
   `"enforce": false` in `uiDefaults` wird der Vorrang zum Vorschlag.
-- **Geseedet** (System-Prompt, Werkzeug-Richtlinien): gesetzt, wo der Browser
-  noch nichts Eigenes hat, danach nie wieder angefasst. Beides sind Felder, die
-  der Nutzer in der Oberfläche sieht und ändern kann.
+- **Geseedet** (System-Prompt, Werkzeug-Richtlinien, Sampling, Strafen):
+  gesetzt, wo der Browser noch nichts Eigenes hat, danach nie wieder angefasst.
+  Alles Felder, die der Nutzer in der Oberfläche sieht und ändern kann — auch
+  ein bewusst **geleertes** Feld bleibt leer, es kommt nicht beim nächsten Laden
+  zurück (der Marker weiß, was er einmal abgelegt hat).
+
+### Sampling-Defaults (config.json, ohne HyoAI-Quelltext)
+
+Ohne diese Deklaration sendet HyoAI **gar keine** Sampling-Parameter: `DEFAULT_SETTINGS` hält
+`sampling: {}` und `penalties: {}` (`types/settings.ts`), und die Transportlage
+streicht ungesetzte Felder — gewell läuft dann auf seinen Server-Defaults. Die
+Deklaration landet wieder in `uiDefaults`, in **CamelCase**, weil das der
+Speicherform von `lc:settings` entspricht; der Transport benennt sie selbst in
+die Wire-Namen um (`lib/api/transports/openai.ts:150-165`):
+
+```json
+// hyoai/config.json
+"uiDefaults": {
+  "sampling":  { "temperature": 0.6, "topP": 0.95, "topK": 20, "minP": 0.0 },
+  "penalties": { "repeatPenalty": 1.0, "presencePenalty": 0.0, "frequencyPenalty": 0.0 }
+}
+```
+
+`topK → top_k`, `minP → min_p`, `repeatPenalty → repeat_penalty`. Was damit auf
+der gewell-Seite passiert, ist unterschiedlich:
+
+| Feld | bei gewell |
+|---|---|
+| `temperature`, `top_p`, `top_k` | wirksam (`temperature` 0..2, `top_p` 0..1) |
+| `presence_penalty`, `frequency_penalty` | **nur 0 erlaubt**, sonst HTTP 400 `unsupported_parameter` |
+| `min_p`, `repeat_penalty` | unbekannter Schlüssel, stillschweigend ignoriert |
+
+`min_p` und `repeat_penalty` stehen trotzdem drin — sie sind korrekt für jedes
+llama.cpp-artige Backend und kosten hier nichts. Die Prüfschritte in
+`hyoai-serve.py` kennen die Bereiche der HyoAI-Eingabefelder (`components/settings/tabs/`),
+verwerfen Werte außerhalb der Bereiche, nicht ganzzahlige und unbekannte Felder mit einer Meldung
+im Log (`uiDefaults sampling: unknown field 'temprature'`), lehnen `maxTokens: 0`
+ab (HyoAI schreibt „unbegrenzt" als `-1`) und warnen, sobald eine
+`presencePenalty` oder `frequencyPenalty` ungleich 0 ist, weil das bei gewell
+jede Anfrage mit 400 beendet.
+
+Der Selbsttest schickt die deklarierte Menge einmal als echte Anfrage an gewell und
+verlangt 200 — die Umbenennung und die 400-Kante sind sonst nur aus dem Quelltext
+gelesen.
+
+Gemessen über den Proxy, je drei Läufe mit 300 Token Ausgabe: mit diesen Defaults
+52.0 tok/s, ohne Sampling-Parameter (Server-Defaults) 50.0, mit `top_k=40` 50.0.
+Ein kleineres `top_k` ist also höchstens leicht im Vorteil — plausibel, weil das
+Sortieren der ~250k-Vokabel billiger wird; entscheidend ist es nicht.
 
 ### Werkzeuge: standardmäßig an, Uhrzeit ohne Rückfrage
 

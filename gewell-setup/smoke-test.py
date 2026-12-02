@@ -226,7 +226,8 @@ def main():
 
     # Tool defaults: the switch is a config.json root key, the per-tool policy
     # can only reach the browser as a seed, so check both halves.
-    want_policy = ((cfg.get("uiDefaults") or {}).get("tools") or {}).get("policies") or {}
+    ui = cfg.get("uiDefaults") or {}
+    want_policy = (ui.get("tools") or {}).get("policies") or {}
     if want_policy:
         record("tool policy is seeded to the UI", bool(seed) and seed.get("toolPolicies") == want_policy,
                "policy %s in seed script" % json.dumps((seed or {}).get("toolPolicies")))
@@ -235,6 +236,34 @@ def main():
                "no policy declared")
     enabled = (cfg.get("tools") or {}).get("enabledByDefault")
     record("tools default to on", enabled is True, "config.json tools.enabledByDefault=%s" % enabled)
+
+    want_sampling = (ui or {}).get("sampling") or {}
+    want_penalties = (ui or {}).get("penalties") or {}
+    if want_sampling or want_penalties:
+        got = (seed or {}).get("seedSettings") or {}
+        record("sampling defaults are seeded to the UI",
+               got.get("sampling") == want_sampling and got.get("penalties") == want_penalties,
+               "sampling=%s penalties=%s" % (json.dumps(got.get("sampling")),
+                                             json.dumps(got.get("penalties"))))
+        # The wire names differ (topK becomes top_k) and one endpoint rejects
+        # what another accepts, so send the whole set and require a reply.
+        body, _, status = http_json(
+            f"{args.ui}/llm/v1/chat/completions",
+            {"model": args.model, "max_tokens": 8,
+             "messages": [{"role": "user", "content": "Reply with exactly OK."}],
+             "temperature": want_sampling.get("temperature", 0.6),
+             "top_p": want_sampling.get("topP", 0.95),
+             "top_k": want_sampling.get("topK", 20),
+             "min_p": want_sampling.get("minP", 0),
+             "repeat_penalty": want_penalties.get("repeatPenalty", 1),
+             "presence_penalty": want_penalties.get("presencePenalty", 0),
+             "frequency_penalty": want_penalties.get("frequencyPenalty", 0)}, timeout=90)
+        answer = ((body.get("choices") or [{}])[0].get("message") or {}).get("content")
+        record("endpoint takes the sampling set", status == 200 and bool(answer),
+               "http %s, antwort %r" % (status, (answer or "").strip()[:20]))
+    else:
+        record("sampling defaults are seeded to the UI", not (seed or {}).get("seedSettings"),
+               "no sampling declared")
 
     # ---- capabilities the UI reads ----------------------------------------
     body, _, status = http_json(f"{args.ui}/llm/props", timeout=15)

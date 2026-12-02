@@ -50,6 +50,28 @@ HOP_BY_HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authoriza
 
 TOOL_POLICIES = ("ask", "allow", "deny")
 
+# Sampling and penalty fields as HYOAI stores them (lc:settings groups, camelCase;
+# the transport renames them to the wire names top_k, min_p, repeat_penalty...).
+# Bounds follow the numeric inputs in components/settings/tabs/.
+SETTING_RANGES = {
+    "sampling": {
+        "temperature": (0.0, 2.0, False),
+        "topK": (0, 2147483647, True),
+        "topP": (0.0, 1.0, False),
+        "minP": (0.0, 1.0, False),
+        "maxTokens": (-1, 2147483647, True),
+    },
+    "penalties": {
+        "repeatPenalty": (0.0, 10.0, False),
+        "presencePenalty": (-2.0, 2.0, False),
+        "frequencyPenalty": (-2.0, 2.0, False),
+        "dryMultiplier": (0.0, 20.0, False),
+        "dryBase": (0.0, 2.0, False),
+        "dryAllowedLength": (0, 2147483647, True),
+        "dryPenaltyLastN": (-1, 2147483647, True),
+    },
+}
+
 TEXT_TYPES = {"application/json", "application/javascript", "application/manifest+json",
               "image/svg+xml", "text/html", "text/css", "text/plain", "text/javascript"}
 
@@ -331,6 +353,47 @@ def ui_defaults(config_path, _cache={}) :
     # "<providerId>/<toolName>"); config.json has no schema for them, so they are
     # seeded the same way. enabledByDefault needs none of this, HYOAI reads it
     # from the config root itself.
+    # Sampling defaults live in the same settings object, so they are seeded too.
+    # Unknown fields are dropped rather than passed through: HYOAI would ignore
+    # them anyway, and a typo here would silently do nothing forever.
+    seed = {}
+    for group, bounds in sorted(SETTING_RANGES.items()):
+        declared_group = raw.get(group)
+        if not isinstance(declared_group, dict):
+            continue
+        values = {}
+        for key, value in declared_group.items():
+            bound = bounds.get(key)
+            if bound is None:
+                sys.stderr.write("uiDefaults %s: unknown field %r\n" % (group, key))
+                continue
+            low, high, is_int = bound
+            ok = isinstance(value, (int, float)) and not isinstance(value, bool)
+            if ok and is_int and float(value) != int(value):
+                ok = False
+            if ok and not (low <= value <= high):
+                ok = False
+            if ok and key == "maxTokens" and value == -1:
+                pass           # the UI's own spelling of "no limit"
+            if ok and key == "maxTokens" and value == 0:
+                ok = False     # the UI spells unlimited as -1; 0 would reach the API
+            if ok:
+                values[key] = int(value) if is_int else float(value)
+                if key in ("presencePenalty", "frequencyPenalty") and value:
+                    # Not a rejected value: llama.cpp and vLLM accept penalties.
+                    # gewell answers HTTP 400 unsupported_parameter to anything
+                    # but 0, so a deployment aimed at it should know.
+                    sys.stderr.write("uiDefaults penalties: %s=%s will make gewell "
+                                     "return 400\n" % (key, value))
+            else:
+                sys.stderr.write("uiDefaults %s: ignoring %s=%r (needs %s in %s..%s)\n"
+                                 % (group, key, value, "an integer" if is_int else "a number",
+                                    low, high))
+        if values:
+            seed[group] = values
+        elif declared_group:
+            sys.stderr.write("uiDefaults %s: nothing usable in %r\n" % (group, declared_group))
+
     declared = raw.get("tools")
     declared = declared.get("policies") if isinstance(declared, dict) else None
     policies = {}
@@ -344,7 +407,7 @@ def ui_defaults(config_path, _cache={}) :
     lang = raw.get("lang") if raw.get("lang") in LANG_IDS else None
     theme = raw.get("theme") if raw.get("theme") in THEME_IDS else None
     width = raw.get("chatWidth") if raw.get("chatWidth") in CHAT_WIDTH_IDS else None
-    if not (skin or lang or theme or width or prompt or policies):
+    if not (skin or lang or theme or width or prompt or policies or seed):
         _cache["entry"] = (stamp, "")
         return ""
     # chatWidth is a member of the display group of the settings object, so the
@@ -352,7 +415,7 @@ def ui_defaults(config_path, _cache={}) :
     patch = {"display": {"chatWidth": width}} if width else {}
     payload = json.dumps(json.dumps({
         "skin": skin, "lang": lang, "theme": theme, "prompt": prompt,
-        "toolPolicies": policies,
+        "toolPolicies": policies, "seedSettings": seed,
         "settings": patch,
         # A stored "soft" or "medium" usually came from HyoAI's own defaults
         # rather than from a deliberate choice, so the configured value wins by
@@ -363,7 +426,7 @@ def ui_defaults(config_path, _cache={}) :
     # for lc:settings nests it, matching how withDefaults() merges groups.
     script = (
         "<script>(function(){try{"
-        "var d=JSON.parse(%s),ls=window.localStorage;"
+        "var d=JSON.parse(%s),ls=window.localStorage;var OWN=Object.prototype.hasOwnProperty;"
         "function raw(k){try{return ls.getItem(k)}catch(e){return null}}"
         "function put(k,v){try{ls.setItem(k,v)}catch(e){}}"
         "function merge(o){"
@@ -371,7 +434,7 @@ def ui_defaults(config_path, _cache={}) :
         "if(cur==null){if(!d.enforce)return;cur={}}"
         "if(o.skin&&(d.enforce||!cur.skin))cur.skin=o.skin;"
         "if(o.display)cur.display=Object.assign({},cur.display||{},o.display);"
-        "if(o.sampling)cur.sampling=Object.assign({},cur.sampling||{},o.sampling);"
+        ""
         "put('lc:settings',JSON.stringify(cur));}"
         "var S=%s,L=%s,T=%s,el=document.documentElement;"
         "if(d.skin&&S.indexOf(d.skin)>=0&&(d.enforce||raw('lc:skin')==null)){"
@@ -391,12 +454,12 @@ def ui_defaults(config_path, _cache={}) :
         "try{var t=raw('lc:settings');if(t)st=JSON.parse(t)}catch(e){}"
         "if(flag!=='manual'){"
         "st=st||{};"
-        "var has=Object.prototype.hasOwnProperty.call(st,'systemPrompt'),cur=st.systemPrompt||'';"
-        "if(flag==null){if(!has||cur===''||cur===d.prompt){st.systemPrompt=d.prompt;w=true;}}"
+        "var had=OWN.call(st,'systemPrompt'),cur=st.systemPrompt||'';"
+        "if(flag==null){if(!had||cur===''||cur===d.prompt){st.systemPrompt=d.prompt;w=true;}}"
         "else if(cur===flag&&flag!==d.prompt){st.systemPrompt=d.prompt;w=true;}"
-        "else if(!has){st.systemPrompt=d.prompt;w=true;}"
+        "else if(!had){st.systemPrompt=d.prompt;w=true;}"
         "if(w){put(mark,d.prompt);put('lc:settings',JSON.stringify(st));}"
-        "else if(flag==null&&has&&cur!==''){put(mark,'manual');}"
+        "else if(flag==null&&had&&cur!==''){put(mark,'manual');}"
         "}}"
         # Tool policies, seeded like the prompt: an entry the browser already
         # has is its own business, while one it never touched follows a change
@@ -408,14 +471,30 @@ def ui_defaults(config_path, _cache={}) :
         "st=st||{};st.tools=st.tools||{};"
         "var pol=st.tools.policies&&typeof st.tools.policies==='object'?st.tools.policies:{};"
         "var dep={};if(flag&&flag!=='manual'){try{dep=JSON.parse(flag)||{}}catch(e){dep={}}}"
-        "var has=Object.prototype.hasOwnProperty;"
         "for(var k in d.toolPolicies){var v=d.toolPolicies[k];"
-        "if(!has.call(pol,k)){pol[k]=v;w=true;}"
-        "else if(flag&&has.call(dep,k)&&pol[k]===dep[k]&&dep[k]!==v){pol[k]=v;w=true;}}"
+        "if(!OWN.call(pol,k)){if(!(flag&&OWN.call(dep,k))){pol[k]=v;w=true;}}"
+        "else if(flag&&OWN.call(dep,k)&&pol[k]===dep[k]&&dep[k]!==v){pol[k]=v;w=true;}}"
         "st.tools.policies=pol;"
         "if(w){var nd={};for(var a in dep)nd[a]=dep[a];"
         "for(var b in d.toolPolicies)nd[b]=d.toolPolicies[b];"
         "put(mark,JSON.stringify(nd));put('lc:settings',JSON.stringify(st));}}"
+        # Sampling and penalties: same rule as the policies, keyed by group and
+        # field in one marker, because a hand-tuned temperature must outlive the
+        # deployment that seeded the others.
+        "if(d.seedSettings){"
+        "var smark='lc:buddy-settings',sflag=raw(smark),s=null,sw=false;"
+        "try{var t2=raw('lc:settings');if(t2)s=JSON.parse(t2)}catch(e){}"
+        "s=s||{};var sdep={};if(sflag){try{sdep=JSON.parse(sflag)||{}}catch(e){sdep={}}}"
+        "var snd={};"
+        "for(var g in d.seedSettings){var grp=d.seedSettings[g];"
+        "for(var f in grp){var id=g+'.'+f,v=grp[f];snd[id]=v;"
+        "var cur2=s[g]&&typeof s[g]==='object'?s[g]:{};"
+        "if(!OWN.call(cur2,f)){if(!(sflag&&OWN.call(sdep,id))){cur2[f]=v;s[g]=cur2;sw=true;}}"
+        "else if(sflag&&OWN.call(sdep,id)&&cur2[f]===sdep[id]&&sdep[id]!==v){"
+        "cur2[f]=v;s[g]=cur2;sw=true;}}}"
+        "if(sw){var end={};for(var c in sdep)end[c]=sdep[c];"
+        "for(var e2 in snd)end[e2]=snd[e2];"
+        "put(smark,JSON.stringify(end));put('lc:settings',JSON.stringify(s));}}"
         "}catch(e){}})();</script>"
         % (payload, json.dumps(list(SKIN_IDS)), json.dumps(list(LANG_IDS)),
            json.dumps(list(THEME_IDS)))
