@@ -1,0 +1,140 @@
+# Source context (gewell 0.3.0), for reference
+
+## CMakeLists.txt:234-256 - the two architecture functions
+function(gewell_cuda_target target)
+  target_include_directories(${target} PRIVATE include src)
+  target_compile_features(${target} PRIVATE cxx_std_17 cuda_std_17)
+  target_compile_definitions(${target} PRIVATE GEWELL_CUDA_ARCHITECTURE="120a-real")
+  target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>)
+  set_target_properties(${target} PROPERTIES
+    CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO
+    CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED YES CUDA_EXTENSIONS NO
+    CUDA_ARCHITECTURES "120a-real" CUDA_RUNTIME_LIBRARY Shared CUDA_SEPARABLE_COMPILATION OFF)
+endfunction()
+
+function(gewell_cuda_dual_arch_target target)
+  target_include_directories(${target} PRIVATE include src)
+  target_compile_features(${target} PRIVATE cxx_std_17 cuda_std_17)
+  target_compile_definitions(${target} PRIVATE GEWELL_CUDA_ARCHITECTURE="80,86-real,89-real,90,120a-real")
+  target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>)
+  set_target_properties(${target} PROPERTIES
+    CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO
+    CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED YES CUDA_EXTENSIONS NO
+    CUDA_ARCHITECTURES "80;86-real;89-real;90;120a-real" CUDA_RUNTIME_LIBRARY Shared CUDA_SEPARABLE_COMPILATION OFF)
+endfunction()
+
+add_library(gewell_embeddinggemma2_sm120 STATIC src/models/embeddinggemma2/sm120/encoder.cu
+
+## CMakeLists.txt:439 - the gewell binary links the G32 library and the 120a-only 31B sm120 library
+439: target_link_libraries(gewell PRIVATE gewell_gemma4_31b_g32 gewell_gemma4_31b_sm120 gewell_http gewell_gemma4_image_processor gewell_embeddinggemma2_sm120)
+)
+gewell_cuda_dual_arch_target(gewell_gemma4_31b_g32)
+target_link_libraries(gewell_gemma4_31b_g32 PUBLIC
+  gewell_artifact gewell_gemma4_31b_cache_config gewell_gemma4_31b_kernels
+  gewell_gemma4_31b_g32_projection
+  gewell_gemma4_31b_vision gewell_gemma4_31b_mtp
+  gewell_cuda_cache gewell_cuda_sampling gewell_runtime gewell_console
+  CUDA::cudart CUDA::cublas CUDA::cublasLt)
+
+# Test bodies and fixed-fixture runners are excluded from this library.
+add_library(gewell_gemma4_31b_sm120 STATIC
+  src/models/gemma4/31b/sm120/runtime_backend.cu
+  src/models/gemma4/31b/sm120/kernels/linear.cu
+  src/models/gemma4/31b/sm120/mtp/target.cu
+  src/models/gemma4/31b/sm120/mtp/cycle_sm120.cu
+  src/replay_metrics.cu
+  src/weight_qdq.cu
+)
+gewell_cuda_target(gewell_gemma4_31b_sm120)
+target_link_libraries(gewell_gemma4_31b_sm120 PUBLIC
+  gewell_artifact gewell_gemma4_26b_artifact gewell_gemma4_31b_cache_config gewell_gemma4_31b_kernels
+  gewell_gemma4_31b_vision gewell_gemma4_31b_mtp
+  gewell_cuda_cache gewell_cuda_sampling gewell_runtime gewell_console gewell_cuda_quantized_linear gewell_vision_contract
+  CUDA::cudart CUDA::cublas CUDA::cublasLt)
+
+
+## src/models/gemma4/31b/sm120/mtp/cycle.cu:255-310 - the guarded sampled proposal path
+        greedy_distributions.push_back({
+            s.assistant.logits(draft_rows[i]),
+            nullptr, nullptr, s.status(i),
+            s.at<std::uint32_t>(i, l.greedy_ids) + step,
+            ids + step + 1});
+      }
+      mtp_sampling::build_greedy_distributions(
+          greedy_distributions, kVocabulary, stream);
+    } else {
+      compact_distributions.clear();
+      for (std::size_t i = 0; i < inputs.size(); ++i) {
+        const auto& input = inputs[i];
+        if (step >= input.depth || !s.compact_sizes[i]) continue;
+        compact_distributions.push_back({
+            s.assistant.logits(draft_rows[i]),
+            input.temperature, input.top_p, s.compact_sizes[i],
+            s.at<mtp_sampling::TokenProbability>(i, l.draft_probs) +
+                std::size_t(step) * s.compact_sizes[i],
+            s.at<void>(i, l.sampling), l.sampling_bytes,
+            s.status(i), nullptr});
+      }
+      if (!compact_distributions.empty())
+        mtp_sampling::build_compact_distributions(compact_distributions,
+                                                  kVocabulary, stream);
+      compact_samples.clear();
+      for (std::size_t i = 0; i < inputs.size(); ++i) {
+        const auto& input = inputs[i];
+        if (step >= input.depth) continue;
+        auto* status = s.status(i);
+        auto* ids = s.ids() + s.offsets[i];
+        auto* uniforms = s.uniforms(i);
+        if (s.compact_sizes[i]) {
+          compact_samples.push_back({
+              s.at<mtp_sampling::TokenProbability>(i, l.draft_probs) +
+                  std::size_t(step) * s.compact_sizes[i],
+              s.compact_sizes[i], uniforms + step, ids + step + 1, status});
+          continue;
+        }
+        void* sampling = s.at<void>(i, l.sampling);
+        auto* probabilities = s.at<float>(i, l.draft_probs);
+        build_probability_row(
+            s.assistant.logits(draft_rows[i]),
+            input.temperature, input.top_p, input.top_k, probabilities, step,
+            0, sampling, l.sampling_bytes, status, stream);
+        sample_probability_row(
+            probabilities, step, 0, uniforms + step, ids + step + 1,
+            sampling, l.sampling_bytes, status, stream);
+        copy_safe_token<<<1, 1, 0, stream>>>(
+            ids + step + 1, ids + step + 1, status);
+        check(cudaGetLastError(), "guard batch MTP proposal");
+      }
+      if (!compact_samples.empty())
+        mtp_sampling::sample_compact_distributions(compact_samples, kVocabulary, stream);
+    }
+  }
+  if (constrained) {
+
+## src/models/gemma4/31b/sm120/mtp/cycle_sm120.cu:90-115 - Cycle::run, defined only in the 120a-only library
+  return impl_->constraints.host_bytes();
+}
+
+void Cycle::prepare(std::uint32_t depth) {
+  require(depth <= impl_->max_depth, "requested depth exceeds allocated capacity");
+  impl_->target.prepare(depth + 1);
+}
+
+Outcome Cycle::run(const std::uint32_t* pending,
+                   const mtp_target::BFloat16* target_hidden, std::uint32_t L,
+                   std::uint32_t depth, const mtp_target::Caches& caches,
+                   float temperature, float top_p, std::uint32_t top_k,
+                   const std::vector<float>& uniforms, cudaStream_t stream,
+                   const ConstraintMask& constraint_mask) {
+  auto& state = *impl_;
+  state.ready_to_commit = false;
+  require(pending != nullptr && target_hidden != nullptr,
+          "pending token and target hidden row are required");
+  require(L > 0 && static_cast<std::uint64_t>(L) + depth + 1 <=
+                         state.context_capacity,
+          "verification exceeds remaining context capacity");
+  require(std::isfinite(temperature) && temperature >= 0.0F &&
+              std::isfinite(top_p) && top_p >= 0.0F && top_p <= 1.0F,
+          "invalid sampling settings");
+  require(uniforms.size() == 2 * static_cast<std::size_t>(depth) + 1,
+          "uniform count must equal 2*N+1");

@@ -1,0 +1,8 @@
+greedy temperature=0       OK   completion_tokens=35
+sampled temperature=0.6    FAIL {"error":{"code":"execution_failed","message":"guard batch MTP proposal: no kernel image is available for execution on the device","param":null,"type":"server_e
+--- last server log lines ---
+Request 5 received | prompt 22, cached 0 tokens | prefix none
+Request 5 completed | prompt 22, cached 0, output 35 tokens | queue 112.92 us, prefill 374.95 t/s (GPU 58.67 ms), decode 38.62 t/s (GPU 880.3 ms) | MTP accepted 22/65, median 2/step
+Request 6 received | prompt 22, cached 22 tokens | prefix 1 (GPU)
+HTTP 500 | POST /v1/chat/completions | request req-13437020566440-6 | guard batch MTP proposal: no kernel image is available for execution on the device
+Error: guard batch MTP proposal: no kernel image is available for execution on the device

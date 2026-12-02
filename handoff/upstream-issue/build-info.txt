@@ -1,0 +1,21 @@
+# Build as produced on this host (RTX 3090, sm_86)
+
+python3 -m venv .venv && .venv/bin/pip install numpy nvidia-cudnn-cu13
+
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.3/bin/nvcc \
+  -DCUDNN_ROOT=$PWD/.venv/lib/python3.14/site-packages/nvidia/cudnn \
+  -DBUILD_TESTING=OFF -DGEWELL_BUILD_DIAGNOSTICS=OFF
+
+cmake --build build --target gewell --parallel 8      # 144 steps, ~10 min
+
+# Notes specific to this host, unrelated to the bug:
+#  - CUDA 13.1 cannot compile at all here (crt/math_functions.h vs glibc 2.43),
+#    so CUDA 13.3 is used.
+#  - Driver 580.178.04 rejects PTX JIT for CUDA 13.3 modules, so the build must
+#    embed real sm_86 SASS. gewell's dual-arch target does that
+#    (CUDA_ARCHITECTURES "80;86-real;89-real;90;120a-real"), see artifacts/.
+
+# Model artifacts (Hugging Face):
+#   LeDissolution/Gemma-4-31B-it-Gewell_G32          (gemma4-31b-g32-v1)
+#   LeDissolution/Gemma-4-31B-it-assistant-Gewell_W8 (MTP assistant)

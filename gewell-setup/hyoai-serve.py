@@ -1,0 +1,660 @@
+#!/usr/bin/env python3
+"""Serve the static HYOAI chat UI and pair it with a gewell server on one origin.
+
+HYOAI is a browser-only app, so the chat requests go straight from the page to
+the inference API. gewell sends no CORS headers at all, which would make a
+cross-origin call fail; this server therefore puts both behind one origin:
+
+    http://host:8888/            -> the static build in --site
+    http://host:8888/llm/v1/...  -> http://127.0.0.1:8889/v1/...  (gewell)
+
+so the UI can use the relative baseUrl "/llm" from config.json. Streamed
+answers (SSE) are forwarded chunk by chunk with a flush per read.
+
+/config.json is served from --config when that file exists, which lets the
+model list be edited without rebuilding the site.
+"""
+
+import argparse
+import http.client
+import json
+import mimetypes
+import os
+import signal
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HOP_BY_HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+              "te", "trailers", "transfer-encoding", "upgrade"}
+
+TEXT_TYPES = {"application/json", "application/javascript", "application/manifest+json",
+              "image/svg+xml", "text/html", "text/css", "text/plain", "text/javascript"}
+
+
+def normalize_max_tokens(body, default):
+    """Fill in the output cap a request leaves out.
+
+    HYOAI only sends max_tokens when the user filled the field, and its
+    "unlimited" entry is -1, which gewell rejects (1..context). gewell itself
+    defaults to 256 tokens, which cuts answers off silently. Returns
+    (body, cap) where cap is 0 when nothing was changed.
+    """
+    if not body:
+        return body, 0
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        return body, 0
+    if not isinstance(payload, dict):
+        return body, 0
+    current = payload.get("max_tokens")
+    if isinstance(current, int) and current > 0:
+        return body, 0
+    payload["max_tokens"] = default
+    return json.dumps(payload).encode(), default
+
+
+def budget_error(resp_body):
+    """True when gewell refused because prompt plus output exceed the KV budget."""
+    return b"exceed the configured GPU KV capacity" in resp_body or b"budget" in resp_body
+
+
+class Upstream:
+    def __init__(self, host, port, prefix):
+        self.host = host
+        self.port = port
+        self.prefix = prefix
+
+    def exchange(self, method, rest, headers, body):
+        conn = http.client.HTTPConnection(self.host, self.port, timeout=None)
+        conn.putrequest(method, rest, skip_host=False)
+        for name, value in headers.items():
+            if name.lower() in HOP_BY_HOP or name.lower() == "host":
+                continue
+            conn.putheader(name, value)
+        conn.putheader("connection", "close")
+        conn.endheaders(body)
+        return conn, conn.getresponse()
+
+
+
+# gemma4-31b-g32 with fp8 KV, verified against the gewell startup event:
+#   kv 2048 MiB -> 64,512 tokens, kv 4096 MiB -> 146,432 tokens per request.
+# The per-request sliding-window ring is reserved out of the same pool, so the
+# usable horizon is (pool_bytes - ring_bytes) / bytes_per_global_token, floored
+# to whole global pages of 256 tokens.
+LOCAL_RING_BYTES = 50 * 16 * 1024 * 2 * 272   # 425 MiB per execution (fp8)
+GLOBAL_BYTES_PER_TOKEN = 26_240               # 10 full layers, 4 heads, fp8 rows
+GLOBAL_PAGE_TOKENS = 256
+CAPACITY_METRIC = "gewell:kv_cache_capacity_bytes"
+
+
+def fetch_capacity(upstream, timeout=3.0):
+    """Read the GPU KV pool size from gewell's own /metrics output."""
+    import re
+
+    conn, resp = upstream.exchange("GET", "/metrics", {"accept": "text/plain"}, None)
+    try:
+        body = resp.read().decode("utf-8", "replace")
+    finally:
+        conn.close()
+    pattern = re.compile(r'^%s\{[^}]*tier="gpu"[^}]*\}\s+([0-9.]+)' % re.escape(CAPACITY_METRIC),
+                         re.MULTILINE)
+    match = pattern.search(body)
+    return int(float(match.group(1))) if match else None
+
+
+def derive_context_tokens(upstream):
+    """Context horizon of one request, taken from the live KV pool size."""
+    try:
+        capacity = fetch_capacity(upstream)
+    except (OSError, ValueError):
+        return None
+    if not capacity:
+        return None
+    usable = capacity - LOCAL_RING_BYTES
+    if usable <= 0:
+        return 0
+    return (usable // GLOBAL_BYTES_PER_TOKEN) // GLOBAL_PAGE_TOKENS * GLOBAL_PAGE_TOKENS
+
+
+class Props:
+    """llama.cpp-style GET /props answers, so HYOAI reads real capabilities
+    (context size, attachment modalities, tool support) from the server that is
+    actually running instead of trusting a static config entry."""
+
+    def __init__(self, upstream, options):
+        self.upstream = upstream
+        self.options = options
+        self.cached = None
+        self.fetched_at = 0.0
+
+    def model_alias(self):
+        conn, resp = self.upstream.exchange("GET", "/v1/models", {"accept": "application/json"}, None)
+        try:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+        finally:
+            conn.close()
+        rows = data.get("data") or []
+        return rows[0]["id"] if rows and isinstance(rows[0], dict) else self.options.model
+
+    def snapshot(self):
+        if self.cached and time.time() - self.fetched_at < self.options.props_ttl:
+            return self.cached
+        n_ctx = self.options.ctx or derive_context_tokens(self.upstream) or self.options.ctx_fallback
+        try:
+            alias = self.model_alias()
+        except (OSError, ValueError):
+            alias = self.options.model
+        body = {
+            "model_path": self.options.model_path,
+            "model_alias": alias,
+            "total_slots": self.options.slots,
+            "build_info": self.options.build_info,
+            "default_generation_settings": {"n_ctx": int(n_ctx)},
+            "chat_template_caps": {"supports_tool_calls": bool(self.options.tools)},
+            "modalities": {"vision": bool(self.options.vision), "audio": bool(self.options.audio)},
+        }
+        self.cached = body
+        self.fetched_at = time.time()
+        return body
+
+
+SKIN_IDS = ("flat", "soft", "contrast", "warm", "forest", "dim")
+LANG_IDS = ("en", "fr", "de")
+THEME_IDS = ("system", "light", "dark")
+CHAT_WIDTH_IDS = ("medium", "large", "xlarge")
+
+
+def system_prompt(config_path, cli_default, _cache={}):
+    """Read the global system prompt from config.json (key "systemPrompt").
+
+    The file wins over the command line so the prompt can be edited without a
+    restart; an empty string in the file turns injection off even when the
+    command line set a prompt, and a missing key falls back to cli_default.
+    HyoAI ignores unknown root keys, so this lives next to uiDefaults."""
+    try:
+        stamp = os.path.getmtime(config_path)
+    except OSError:
+        return cli_default
+    hit = _cache.get("prompt")
+    if hit and hit[0] == stamp:
+        return hit[1]
+    try:
+        with open(config_path, "rb") as handle:
+            raw = json.loads(handle.read().decode("utf-8"))
+    except (OSError, ValueError):
+        _cache["prompt"] = (stamp, cli_default)
+        return cli_default
+    value = raw.get("systemPrompt") if isinstance(raw, dict) else None
+    if value is None:
+        value = cli_default
+    elif not isinstance(value, str):
+        value = ""
+    value = value.strip()
+    _cache["prompt"] = (stamp, value)
+    return value
+
+
+def inject_system_prompt(body, prompt, only_if_absent=False):
+    """Prepend prompt as a system message to a chat request body.
+
+    Returns (body_bytes, action) with action one of "injected", "kept", "none".
+    The prompt is placed first and kept byte-identical so it stays inside
+    gewell's prefix-cache hit region; a conversation's own system prompt is kept
+    right after it. A history that already carries the prompt is left alone.
+    """
+    if not body or not prompt:
+        return body, "none"
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return body, "none"
+    messages = payload.get("messages")
+    if not isinstance(messages, list):
+        return body, "none"
+    first = messages[0] if messages else None
+    if isinstance(first, dict) and first.get("role") == "system":
+        if first.get("content") == prompt:
+            return body, "kept"
+        if only_if_absent:
+            return body, "kept"
+    payload["messages"] = [{"role": "system", "content": prompt}] + messages
+    return json.dumps(payload).encode(), "injected"
+
+
+def ui_defaults(config_path, _cache={}) :
+    """Read the uiDefaults object of the served config.json. HYOAI itself drops
+    unknown root keys, so skin, locale and theme defaults stay a plain JSON
+    edit; the file is re-read when its mtime changes."""
+    try:
+        stamp = os.path.getmtime(config_path)
+    except OSError:
+        return ""
+    hit = _cache.get("entry")
+    if hit and hit[0] == stamp:
+        return hit[1]
+    try:
+        with open(config_path, "rb") as handle:
+            raw = json.loads(handle.read().decode("utf-8"))
+    except (OSError, ValueError):
+        _cache["entry"] = (stamp, "")
+        return ""
+    raw = raw.get("uiDefaults") if isinstance(raw, dict) else None
+    raw = raw if isinstance(raw, dict) else {}
+    skin = raw.get("skin") if raw.get("skin") in SKIN_IDS else None
+    lang = raw.get("lang") if raw.get("lang") in LANG_IDS else None
+    theme = raw.get("theme") if raw.get("theme") in THEME_IDS else None
+    width = raw.get("chatWidth") if raw.get("chatWidth") in CHAT_WIDTH_IDS else None
+    if not (skin or lang or theme or width):
+        _cache["entry"] = (stamp, "")
+        return ""
+    # chatWidth is a member of the display group of the settings object, so the
+    # partial written to lc:settings has to nest it, matching withDefaults().
+    patch = {"display": {"chatWidth": width}} if width else {}
+    payload = json.dumps(json.dumps({
+        "skin": skin, "lang": lang, "theme": theme, "settings": patch,
+        # A stored "soft" or "medium" usually came from HyoAI's own defaults
+        # rather than from a deliberate choice, so the configured value wins by
+        # default. "enforce": false in uiDefaults keeps a browser's own choice.
+        "enforce": raw.get("enforce") is not False,
+    }))
+    # chatWidth lives in the display group of the settings object, so the patch
+    # for lc:settings nests it, matching how withDefaults() merges groups.
+    script = (
+        "<script>(function(){try{"
+        "var d=JSON.parse(%s),ls=window.localStorage;"
+        "function raw(k){try{return ls.getItem(k)}catch(e){return null}}"
+        "function put(k,v){try{ls.setItem(k,v)}catch(e){}}"
+        "function merge(o){"
+        "var cur=null;try{var t=raw('lc:settings');if(t)cur=JSON.parse(t)}catch(e){}"
+        "if(cur==null){if(!d.enforce)return;cur={}}"
+        "if(o.skin&&(d.enforce||!cur.skin))cur.skin=o.skin;"
+        "if(o.display)cur.display=Object.assign({},cur.display||{},o.display);"
+        "if(o.sampling)cur.sampling=Object.assign({},cur.sampling||{},o.sampling);"
+        "put('lc:settings',JSON.stringify(cur));}"
+        "var S=%s,L=%s,T=%s,el=document.documentElement;"
+        "if(d.skin&&S.indexOf(d.skin)>=0&&(d.enforce||raw('lc:skin')==null)){"
+        "put('lc:skin',d.skin);merge({skin:d.skin});"
+        "if(el&&el.dataset)el.dataset.skin=d.skin;}"
+        "if(d.lang&&L.indexOf(d.lang)>=0&&(d.enforce||raw('lc:locale')==null)){"
+        "put('lc:locale',d.lang);if(el)el.lang=d.lang;}"
+        "if(d.theme&&T.indexOf(d.theme)>=0&&(d.enforce||raw('theme')==null))"
+        "put('theme',d.theme);"
+        "if(d.settings&&Object.keys(d.settings).length)merge(d.settings);"
+        "}catch(e){}})();</script>"
+        % (payload, json.dumps(list(SKIN_IDS)), json.dumps(list(LANG_IDS)),
+           json.dumps(list(THEME_IDS)))
+    )
+    _cache["entry"] = (stamp, script)
+    return script
+
+
+def inject_defaults(html, script):
+    """Place the defaults script first inside <head>, ahead of the app's own
+    pre-paint script, so the configured skin shows without a flash."""
+    if not script:
+        return html
+    lowered = html.lower()
+    for marker in ("<head>", "<head "):
+        at = lowered.find(marker)
+        if at != -1:
+            at = html.index(">", at) + 1
+            return html[:at] + script + html[at:]
+    return script + html
+
+def stream_paced(resp, wfile, interval_s, max_backlog=6):
+    """Re-time server-sent events onto an even clock.
+
+    Speculative decoding hands tokens over in bursts (median 2, up to 6 per
+    verification round), which reads as chunky typing. Frames are queued here
+    and released one per interval, so the UI sees a steady rhythm. The first
+    frame goes out at once (time to first token is not delayed) and the backlog
+    cap bounds the extra delay to about max_backlog * interval.
+    """
+    import queue
+    import threading
+
+    lines = queue.Queue()
+
+    def reader():
+        try:
+            while True:
+                line = resp.readline()
+                lines.put(line)
+                if not line:
+                    return
+        except Exception:
+            lines.put(b"")
+
+    threading.Thread(target=reader, daemon=True).start()
+
+    def emit(line):
+        wfile.write(b"%x\r\n" % len(line) + line + b"\r\n")
+        wfile.flush()
+
+    buffer = []
+    done = False
+    next_emit = time.monotonic()
+    first = True
+    while True:
+        while not done:
+            try:
+                line = lines.get_nowait()
+            except queue.Empty:
+                break
+            if not line:
+                done = True
+                break
+            buffer.append(line)
+        if done and not buffer:
+            return
+        if first and buffer:
+            emit(buffer.pop(0))
+            first = False
+            next_emit = time.monotonic() + interval_s
+            continue
+        if not buffer:
+            next_emit = time.monotonic()
+            try:
+                line = lines.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            if not line:
+                done = True
+            else:
+                buffer.append(line)
+            continue
+        if len(buffer) > max_backlog:
+            while len(buffer) > max_backlog:
+                emit(buffer.pop(0))
+            next_emit = time.monotonic() + interval_s
+            continue
+        now = time.monotonic()
+        if next_emit > now:
+            time.sleep(min(next_emit - now, 0.02))
+            continue
+        emit(buffer.pop(0))
+        next_emit = max(next_emit + interval_s, time.monotonic())
+
+
+def make_handler(site, config_path, upstream, max_tokens_default, props, stream_pace_s,
+                  cli_prompt, prompt_if_absent):
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):
+            sys.stderr.write("%s %s\n" % (time.strftime("%H:%M:%S"), fmt % args))
+
+        # ---------- inference proxy ----------
+
+        def _proxy(self):
+            length = self.headers.get("content-length")
+            body = self.rfile.read(int(length)) if length else None
+            rest = self.path[len(upstream.prefix):] or "/"
+            if self.command in ("GET", "HEAD") and rest.rstrip("/") == "/props" and props is not None:
+                payload = json.dumps(props.snapshot()).encode()
+                self._respond(200, payload, "application/json", {"cache-control": "no-store"})
+                return
+            injected = 0
+            if self.command == "POST" and "/completions" in rest and max_tokens_default:
+                body, injected = normalize_max_tokens(body, max_tokens_default)
+            system_action = "none"
+            # Resolved per request: config.json is mtime-cached, so editing the
+            # prompt takes effect on the next request without a restart.
+            prompt_text = system_prompt(config_path, cli_prompt)
+            if self.command == "POST" and "/chat/completions" in rest and prompt_text:
+                body, system_action = inject_system_prompt(body, prompt_text, prompt_if_absent)
+            try:
+                conn, resp = self._upstream_try(rest, body, injected)
+            except OSError as exc:
+                self._respond(502, b"upstream unavailable: %s" % str(exc).encode(),
+                              "text/plain; charset=utf-8")
+                return
+            self.send_response(resp.status)
+            for name, value in resp.getheaders():
+                if name.lower() in HOP_BY_HOP or name.lower() in ("server", "content-length"):
+                    continue
+                self.send_header(name, value)
+            if getattr(self, "injected_cap", 0):
+                self.send_header("x-gewell-max-tokens", "%d (injected)" % self.injected_cap)
+            if system_action != "none":
+                self.send_header("x-gewell-system-prompt",
+                                 "%s (%d chars)" % (system_action, len(prompt_text)))
+            declared = resp.headers.get("content-length")
+            if declared is not None and declared.isdigit():
+                self.send_header("content-length", declared)
+                self.end_headers()
+                remaining = int(declared)
+                while remaining > 0:
+                    chunk = resp.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+            else:
+                # Server-sent events. Read line by line: HTTPResponse.read(n) on a
+                # chunked body blocks until n bytes have accumulated, which turns a
+                # per-token event stream into bursts (measured stalls up to 624 ms).
+                self.send_header("transfer-encoding", "chunked")
+                self.end_headers()
+                if stream_pace_s:
+                    stream_paced(resp, self.wfile, stream_pace_s)
+                else:
+                    while True:
+                        line = resp.readline()
+                        if not line:
+                            break
+                        self.wfile.write(b"%x\r\n" % len(line) + line + b"\r\n")
+                        self.wfile.flush()
+                self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+            if conn is not None:
+                conn.close()
+
+        def _upstream_try(self, rest, body, injected):
+            """Ask upstream; when only the injected cap caused a KV-budget refusal,
+            retry the same request with a smaller cap (the prefix cache makes the
+            second prefill cheap). A 400 the client asked for is passed through."""
+            current = body
+            caps = [injected] + ([max(injected // 4, 256), 256] if injected else [])
+            for index, cap in enumerate(caps):
+                if index:
+                    payload = json.loads(current)
+                    payload["max_tokens"] = cap
+                    current = json.dumps(payload).encode()
+                conn, resp = upstream.exchange(self.command, rest,
+                                               self._headers_for(current), current)
+                if resp.status != 400 or not injected or cap == caps[-1]:
+                    self.injected_cap = cap
+                    return conn, resp
+                refused = resp.read()
+                conn.close()
+                if not budget_error(refused):
+                    self.injected_cap = cap
+                    class Refusal:
+                        status, reason = 400, "Bad Request"
+                        @staticmethod
+                        def getheaders():
+                            return [("content-type", "application/json")]
+                        @staticmethod
+                        def read():
+                            return refused
+                    return None, Refusal()
+            return conn, resp
+
+        def _headers_for(self, body):
+            headers = dict(self.headers)
+            for name in list(headers):
+                if name.lower() == "content-length":
+                    headers[name] = str(len(body)) if body is not None else "0"
+            return headers
+
+        # ---------- static files ----------
+
+        def _resolve(self, url_path):
+            """Map a URL path to a file below site, or None when escaping."""
+            # URL paths are absolute below the site root, so drop the leading
+            # slash before normalizing; a normalized ".." escapes the site.
+            rel = url_path.split("?")[0].split("#")[0].lstrip("/")
+            clean = os.path.normpath(rel or ".")
+            if clean == ".." or clean.startswith("../"):
+                return None
+            candidate = os.path.join(site, clean)
+            candidate = os.path.abspath(candidate)
+            if not candidate.startswith(os.path.abspath(site)):
+                return None
+            if os.path.isdir(candidate):
+                candidate = os.path.join(candidate, "index.html")
+            elif not os.path.exists(candidate):
+                # trailingSlash builds answer every route with <route>/index.html
+                alternate = candidate + "/index.html"
+                if os.path.exists(alternate):
+                    candidate = alternate
+                else:
+                    return None
+            return candidate if os.path.isfile(candidate) else None
+
+        def _static(self):
+            if self.command not in ("GET", "HEAD"):
+                self._respond(405, b'{"error":"method not allowed"}\n', "application/json",
+                              {"allow": "GET, HEAD"})
+                return
+            if self.path == "/config.json" and config_path and os.path.isfile(config_path):
+                with open(config_path, "rb") as handle:
+                    data = handle.read()
+                self._respond(200, data, "application/json", {"cache-control": "no-store"})
+                return
+            path = self.path if self.path != "/" else "/index.html"
+            if path.endswith("/"):
+                path += "index.html"
+            target = self._resolve(path)
+            if target is None:
+                missing = os.path.join(site, "404.html")
+                if os.path.isfile(missing):
+                    with open(missing, "rb") as handle:
+                        self._respond(404, handle.read(), "text/html; charset=utf-8")
+                else:
+                    self._respond(404, b"not found", "text/plain; charset=utf-8")
+                return
+            with open(target, "rb") as handle:
+                data = handle.read()
+            if target.endswith(".html"):
+                data = inject_defaults(data.decode("utf-8"), ui_defaults(config_path)).encode("utf-8")
+            ctype = mimetypes.guess_type(target)[0] or "application/octet-stream"
+            if ctype in TEXT_TYPES and "charset" not in ctype:
+                ctype += "; charset=utf-8"
+            headers = {}
+            if "/_next/static/" in target:
+                headers["cache-control"] = "public, max-age=31536000, immutable"
+            elif ctype.startswith("text/html") or target.endswith("config.json"):
+                headers["cache-control"] = "no-cache"
+            self._respond(200, data, ctype, headers)
+
+        def _respond(self, status, body, ctype, extra=None):
+            self.send_response(status)
+            self.send_header("content-type", ctype)
+            self.send_header("content-length", str(len(body)))
+            for name, value in (extra or {}).items():
+                self.send_header(name, value)
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+        def _route(self):
+            if self.path.startswith(upstream.prefix):
+                self._proxy()
+            elif self.path.startswith("/healthz"):
+                probe = {"status": "ok", "site": site,
+                         "upstream": "%s:%d" % (upstream.host, upstream.port)}
+                self._respond(200, json.dumps(probe).encode(), "application/json")
+            else:
+                self._static()
+
+        do_GET = do_HEAD = do_POST = do_PUT = do_DELETE = do_OPTIONS = _route
+
+    return Handler
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--listen-host", default="0.0.0.0")
+    parser.add_argument("--listen-port", type=int, default=8888)
+    parser.add_argument("--site", default="/home/holu/hyoai/out")
+    parser.add_argument("--config", default="/home/holu/hyoai/public/config.json",
+                        help="config.json served instead of the copy inside --site")
+    parser.add_argument("--upstream-host", default="127.0.0.1")
+    parser.add_argument("--upstream-port", type=int, default=8889)
+    parser.add_argument("--prefix", default="/llm")
+    parser.add_argument("--props", action="store_true",
+                        help="answer GET /llm/props with llama.cpp-style capabilities")
+    parser.add_argument("--ctx", type=int, default=0,
+                        help="context tokens to report in /props (0: derive from gewell /metrics)")
+    parser.add_argument("--ctx-fallback", type=int, default=65536,
+                        help="context tokens to report when gewell cannot be asked")
+    parser.add_argument("--slots", type=int, default=1, help="max-batch reported as total_slots")
+    parser.add_argument("--model", default="gemma-4-31b-g32", help="model id reported as alias")
+    parser.add_argument("--model-path", default="/home/holu/models/gewell/gemma4-31b-g32",
+                        help="model path reported in /props")
+    parser.add_argument("--build-info", default="gewell (see build/gewell --version)")
+    parser.add_argument("--vision", action="store_true", default=True, help="image input supported")
+    parser.add_argument("--no-vision", dest="vision", action="store_false")
+    parser.add_argument("--audio", action="store_true", default=False, help="audio input supported")
+    parser.add_argument("--tools", action="store_true", default=True, help="tool calling supported")
+    parser.add_argument("--no-tools", dest="tools", action="store_false")
+    parser.add_argument("--system-prompt", default="",
+                        help="global system prompt, inline or @file; config.json "
+                             "systemPrompt overrides it")
+    parser.add_argument("--system-prompt-if-absent", action="store_true",
+                        help="leave a conversation's own system prompt alone")
+    parser.add_argument("--stream-pace-ms", type=int, default=0,
+                        help="release streamed events every N ms (0: forward as they arrive)")
+    parser.add_argument("--props-ttl", type=float, default=15.0, help="seconds to cache /props")
+    parser.add_argument("--max-tokens", type=int, default=2048,
+                        help="output cap injected when the request has none (0: never inject)")
+    args = parser.parse_args()
+
+    if not os.path.isdir(args.site):
+        sys.exit("site directory not found: %s (run npm run build first)" % args.site)
+    upstream = Upstream(args.upstream_host, args.upstream_port, args.prefix)
+    cap = args.max_tokens if args.max_tokens > 0 else 0
+    props = Props(upstream, args) if args.props else None
+    pace = args.stream_pace_ms / 1000.0 if args.stream_pace_ms > 0 else 0.0
+    text = args.system_prompt
+    if text.startswith("@"):
+        try:
+            with open(text[1:], "r", encoding="utf-8") as handle:
+                text = handle.read()
+        except OSError as exc:
+            parser.error("cannot read --system-prompt file: %s" % exc)
+    handler = make_handler(os.path.abspath(args.site), args.config, upstream, cap, props, pace,
+                           text.strip(), args.system_prompt_if_absent)
+    server = ThreadingHTTPServer((args.listen_host, args.listen_port), handler)
+    server.daemon_threads = True
+    # Small SSE frames must leave immediately: with Nagle enabled the kernel
+    # coalesces them into bursts, which looks like chunky typing in the UI even
+    # when the server side already paces them.
+    server.disable_nagle_algorithm = True
+
+    def shutdown(_signum, _frame):
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, shutdown)
+    signal.signal(signal.SIGINT, shutdown)
+    print("hyoai site http://%s:%d/  (site %s, %s -> %s:%d, injected max_tokens %s, "
+          "stream pace %s ms)" % (
+        args.listen_host, args.listen_port, args.site, args.prefix,
+        args.upstream_host, args.upstream_port, cap or "off",
+        args.stream_pace_ms or "off"), flush=True)
+    if props:
+        print("  /props: ctx=%s vision=%s tools=%s slots=%d" % (
+            derive_context_tokens(upstream) or args.ctx_fallback, args.vision, args.tools,
+            args.slots), flush=True)
+    server.serve_forever()
+    os._exit(0)
+
+
+if __name__ == "__main__":
+    main()

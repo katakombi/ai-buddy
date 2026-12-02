@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+*.pre-restore.*
+/logs/
+/.venv/
+*.pid
+*.zip
+.env

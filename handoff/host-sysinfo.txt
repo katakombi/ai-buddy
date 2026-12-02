@@ -1,0 +1,13 @@
+# Reference host (where these numbers were measured)
+date: 2026-12-02T07:18:22+01:00
+os: Ubuntu 26.04.1 LTS  kernel: 7.0.0-44-generic
+glibc: ldd (Ubuntu GLIBC 2.43-2ubuntu2.7) 2.43
+gpu: NVIDIA GeForce RTX 3090, 24576 MiB, 580.178.04
+cuda toolkits: /usr/local/cuda-13 /usr/local/cuda-13.1 /usr/local/cuda-13.3 
+nvcc used: /usr/local/cuda-13.3/bin/nvcc -> Build cuda_13.3.r13.3/compiler.38244171_0
+python: Python 3.14.4   node: v22.22.1   npm(distro): 9.2.0   npm(used): 11.21.3
+cpu threads: 10   ram: 122 GiB total, 22 GiB available
+gewell source: git clone of https://github.com/leDissolution/gewell, HEAD 305b28caf7c54c0161c7f5730de3c0f43e32081f
+gewell binary: 107627752 bytes
+hyoai upstream: a6c12c9a215e4822483eb81614cac5dd705a55bb (BUILD: Bump version to 1.7.3)
+disk: /dev/sdb        550G  523G   28G  96% /home

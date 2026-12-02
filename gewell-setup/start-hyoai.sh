@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+#
+# HYOAI chat UI for gewell: serves the static build from /home/holu/hyoai/out
+# and pairs /llm on the same origin with the gewell server, which is needed
+# because gewell sends no CORS headers (a cross-origin browser call would fail).
+#
+# Usage:
+#   ./start-hyoai.sh              detached, like start-gewell.sh
+#   ./start-hyoai.sh --supervise  internal restart loop (used by the detached run)
+#
+# HYOA_STREAM_PACE_MS re-times the token stream onto an even clock. It is off by
+# default: the chunky look was mostly the proxy's own read stall (fixed), the
+# remaining MTP bursts are only about 2 tokens each, and pacing costs about 0.5 s
+# on a 5.5 s answer. Set it to 20 to try the even rhythm.
+# HYOA_SLOTS reports gewell's --max-batch in /props, HYOA_CTX overrides the
+# context size reported there (0 derives it from gewell's own KV metrics).
+# Tunables (environment): HYOA_HOST, HYOA_PORT, HYOA_SITE, HYOA_CONFIG,
+#   GEWELL_HOST, GEWELL_PORT, HYOA_RESTART_DELAY, HYOA_LOG_DIR
+set -euo pipefail
+
+HYOA_HOME="$(cd "$(dirname "$0")" && pwd)"
+HYOA_HOST="${HYOA_HOST:-0.0.0.0}"
+HYOA_PORT="${HYOA_PORT:-8888}"
+HYOA_SITE="${HYOA_SITE:-/home/holu/hyoai/out}"
+HYOA_CONFIG="${HYOA_CONFIG:-/home/holu/hyoai/public/config.json}"
+UPSTREAM_HOST="${GEWELL_HOST:-127.0.0.1}"
+UPSTREAM_PORT="${GEWELL_PORT:-8889}"
+RESTART_DELAY="${HYOA_RESTART_DELAY:-5}"
+LOG_DIR="${HYOA_LOG_DIR:-/home/holu/logs}"
+PIDFILE=/tmp/hyoai-server.pid
+
+mkdir -p "$LOG_DIR"
+
+if [[ "${1:-}" != "--supervise" ]]; then
+  if [[ -f "$PIDFILE" ]] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
+    echo "HYOAI already running (pid $(cat "$PIDFILE"))." >&2
+    exit 1
+  fi
+  if ss -ltn "sport = :$HYOA_PORT" 2>/dev/null | grep -q LISTEN; then
+    echo "ERROR: port $HYOA_PORT is already in use." >&2
+    exit 1
+  fi
+  if [[ ! -f "$HYOA_SITE/index.html" ]]; then
+    echo "ERROR: no build in $HYOA_SITE (run: cd /home/holu/hyoai && npm run build)." >&2
+    exit 1
+  fi
+  stamp="$(date +%F_%H-%M-%S)"
+  setsid nohup "$0" --supervise >> "$LOG_DIR/hyoai-server-$stamp.log" 2>&1 < /dev/null &
+  echo $! > "$PIDFILE"
+  sleep 2
+  echo "HYOAI UI  http://$HYOA_HOST:$HYOA_PORT/   (pid $(cat "$PIDFILE"))"
+  echo "  upstream gewell: $UPSTREAM_HOST:$UPSTREAM_PORT via /llm"
+  echo "  log: $LOG_DIR/hyoai-server-$stamp.log"
+  exit 0
+fi
+
+# Optional switches, expanded as an array so an empty list disappears. They are
+# read once here: a running supervisor never re-reads arguments, so changing
+# them needs a full stop-hyoai.sh plus start-hyoai.sh.
+extra_flags=()
+if [[ "${HYOA_SYSTEM_PROMPT_IF_ABSENT:-0}" == "1" ]]; then
+  extra_flags+=(--system-prompt-if-absent)
+fi
+
+# Restart loop: a crashed server is replaced after RESTART_DELAY seconds.
+while true; do
+  python3 "$HYOA_HOME/hyoai-serve.py" \
+    --listen-host "$HYOA_HOST" --listen-port "$HYOA_PORT" \
+    --site "$HYOA_SITE" --config "$HYOA_CONFIG" \
+    --upstream-host "$UPSTREAM_HOST" --upstream-port "$UPSTREAM_PORT" \
+    --max-tokens "${HYOA_MAX_TOKENS:-4096}" \
+    --props --slots "${HYOA_SLOTS:-1}" --ctx "${HYOA_CTX:-0}" \
+    --stream-pace-ms "${HYOA_STREAM_PACE_MS:-0}" "${extra_flags[@]}" &
+  child=$!
+  echo "$child" > /tmp/hyoai-server-child.pid
+  echo "===== hyoai-serve start $(date -Is) site=$HYOA_SITE port=$HYOA_PORT upstream=$UPSTREAM_HOST:$UPSTREAM_PORT ====="
+  rc=0
+  wait "$child" || rc=$?
+  echo "hyoai-serve exited rc=$rc, restarting in ${RESTART_DELAY}s"
+  sleep "$RESTART_DELAY"
+done

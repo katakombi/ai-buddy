@@ -1,0 +1,4 @@
+gewell:kv_cache_capacity_bytes{model_name="gemma-4-31b-g32",tier="gpu"} 3215732736
+gewell:kv_cache_used_bytes{model_name="gemma-4-31b-g32",tier="gpu"} 2151254016
+gewell:kv_cache_capacity_bytes{model_name="gemma-4-31b-g32",tier="cpu"} 8589934592
+gewell:kv_cache_used_bytes{model_name="gemma-4-31b-g32",tier="cpu"} 8589464576

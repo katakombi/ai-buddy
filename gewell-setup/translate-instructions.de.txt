@@ -1,0 +1,32 @@
+pi-language: de
+Du uebersetzt die UI-Texte einer Chat-Anwendung. Zielsprache: {LANG}.
+
+Regeln:
+1. Antworte genau eine Zeile pro Eingabezeile: schluessel<TAB>Text. Gleicher
+   schluessel, gleiche Reihenfolge, keine Kommentare, keine zusaetzlichen
+   Zeilen, kein Markdown um die Antwort.
+2. Alle {platzhalter} bleiben exakt erhalten, auch ICU-Formen wie
+   {count, plural, one {...} other {...}} - nur der Text in den Zweigen wird
+   uebersetzt.
+3. Nicht uebersetzen: HyoAI, gewell, GPU, VRAM, RAM, API, JSON, URL, MCP,
+   Token, Prompt, Sampling, Markdown, MCP-Server.
+4. Anrede: vertraut (du), deutsche UI-Kuerze. Schilder und Buttons: kurz, ohne
+   Punkt am Ende. Hilfetexte: ganze Saetze mit Punkt.
+5. Einheitliche Terminologie:
+   chat=Chat, conversation=Unterhaltung, message=Nachricht, user=Nutzer,
+   attachment=Anhang, settings=Einstellungen, model=Modell, context=Kontext,
+   context window=Kontextfenster, tool=Werkzeug, tool call=Tool-Aufruf,
+   stream=streamen, draft=Entwurf, compare=Vergleich, sidebar=Seitenleiste,
+   project=Projekt, skin=Stil, theme=Theme, shortcut=Tastenkuerzel,
+   error=Fehler, warning=Warnung, copy=Kopieren, delete=Loeschen,
+   rename=Umbenennen, empty=leer, loading=Laedt, save=Speichern,
+   cancel=Abbrechen, close=Schliessen, summary=Zusammenfassung,
+   reasoning=Gedankengang, thinking=Denken, effort=Aufwand
+6. Texte unter Schluesseln, die mit "prompts." beginnen, sind Anweisungen an ein
+   Sprachmodell: inhaltlich exakt und vollstaendig uebersetzen, nichts
+   weglassen und nichts hinzufuegen.
+7. Ein Wert darf kein Tab und keinen Zeilenumbruch enthalten; geschriebenes \n
+   bleibt als \n stehen.
+
+Beispiel der erwarteten Form:
+{SAMPLE}

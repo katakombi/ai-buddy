@@ -1,0 +1,54 @@
+===== gewell start 2026-12-01T21:19:58+01:00 (gpu=1 port=8889 kv=3072MiB batch=1 mtp=5) =====
+gewell 0.3.0
+
+GeWell - HTTP inference server
+  Model                                       gemma-4-31b-g32
+
+GPU
+  CUDA device                                 NVIDIA GeForce RTX 3090
+  CUDA compute capability                     8.6
+
+G32 Backend
+  G32 resident weight                         16.22 GiB
+  G32 host embedding                          2.62 GiB
+  Assistant weight                            459.81 MiB
+  Assistant format                            gewell-mtp-assistant-h256-w8-v1
+  Vision weight                               576.59 MiB
+  Vision format                               gewell-vision-h128-w8-v1
+  G32 repack                                  45.29 ms
+  KV local format                             fp8-e4m3-token-head
+  KV global format                            fp8-e4m3-token-head
+  KV local ring                               425 MiB
+  KV global page                              6.41 MiB
+  Weight load                                 3.38 s
+
+Serving
+  Concurrent requests                         1
+  MTP depth                                   5
+  MTP min depth                               0
+  Decode width                                0
+  Prefill chunk tokens                        1,024
+  Prefill batch tokens                        2,048
+  Prefill budget tokens                       0
+
+KV memory
+  GPU budget                                  3 GiB
+  Cache pool                                  2.99 GiB
+  Local ring per request                      425 MiB
+  Page table per request                      8 KiB
+  Execution buffers at full batch             425.01 MiB
+  MTP staging                                 5.16 MiB
+  Prefix hidden staging                       84 KiB
+  Global KV at full batch                     2.58 GiB
+  CPU cache                                   8 GiB
+  Cache index                                 512 MiB
+
+Context capacity
+  Single request tokens                       105,472
+  Tokens per request at full batch            105,472
+  Full batch: 1 independent, equal-length requests in an empty pool.
+  Context counts prompt + output - 1 processed tokens.
+Request 8 completed | prompt 280, cached 0, output 39 tokens | queue 3.69 ms, prefill 482.83 t/s (GPU 579.91 ms), decode 44.99 t/s (GPU 844.63 ms) | MTP accepted 25/70, median 2/step
+Request 9 completed | prompt 1,102, cached 0, output 48 tokens | queue 13.98 ms, prefill 595.62 t/s (GPU 1.85 s), decode 53.64 t/s (GPU 876.15 ms) | MTP accepted 32/71, median 2/step
+Request 10 completed | prompt 71,615, cached 4, output 32 tokens | queue 73.48 ms, prefill 672.59 t/s (GPU 106.47 s), decode 55.56 t/s (GPU 557.91 ms) | MTP accepted 23/35, median 3/step
+Request 23 completed | prompt 77,543, cached 65,536, output 32 tokens | queue 443.5 ms, prefill 493.05 t/s (GPU 24.35 s), decode 53.50 t/s (GPU 579.45 ms) | MTP accepted 23/37, median 3.5/step
