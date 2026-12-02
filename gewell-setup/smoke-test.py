@@ -32,6 +32,22 @@ def record(name, ok, detail, hard=True):
     print(f"[{flag}] {name}: {detail}", flush=True)
 
 
+def served_seed(html):
+    """Decode the payload of the defaults script the proxy injects, or None.
+
+    The script carries its settings as a JSON string inside a JSON string, so
+    matching text by hand is a trap; decoding once and comparing values is not.
+    """
+    for block in re.findall(r"<script>(.*?)</script>", html, re.S):
+        match = re.search(r"JSON\.parse\((.*?)\),ls=window", block, re.S)
+        if match and "localStorage" in block:
+            try:
+                return json.loads(json.loads(match.group(1)))
+            except ValueError:
+                return None
+    return None
+
+
 def raw_text(url):
     """GET a body as text (html, config.json) without any api key."""
     try:
@@ -194,18 +210,31 @@ def main():
     record("no hidden system prompt on the wire", prompt_hdr is None,
            "x-gewell-system-prompt=%s" % prompt_hdr)
 
-    # ---- system prompt seeded into the UI ----------------------------------
+    # ---- defaults the proxy seeds into the browser -------------------------
     served = raw_text(f"{args.ui}/")
     cfg = json.loads(raw_text(f"{args.ui}/config.json"))
     seeded_prompt = (cfg.get("systemPrompt") or "").strip()
+    seed = served_seed(served)
     if seeded_prompt:
-        esc = json.dumps(seeded_prompt)          # as it appears inside the payload
         record("system prompt is seeded to the UI",
-               "lc:buddy-prompt" in served and esc[1:-1][:40] in served,
-               "seed script in html, prompt %d chars" % len(seeded_prompt))
+               bool(seed) and seed.get("prompt") == seeded_prompt,
+               "seed script in html, prompt %d chars" % len(seed.get("prompt", ""))
+               if seed else "no seed script in the served html")
     else:
-        record("system prompt is seeded to the UI", "lc:buddy-prompt" not in served,
+        record("system prompt is seeded to the UI", seed is None or not seed.get("prompt"),
                "config.json declares no prompt, so no seed script is expected")
+
+    # Tool defaults: the switch is a config.json root key, the per-tool policy
+    # can only reach the browser as a seed, so check both halves.
+    want_policy = ((cfg.get("uiDefaults") or {}).get("tools") or {}).get("policies") or {}
+    if want_policy:
+        record("tool policy is seeded to the UI", bool(seed) and seed.get("toolPolicies") == want_policy,
+               "policy %s in seed script" % json.dumps((seed or {}).get("toolPolicies")))
+    else:
+        record("tool policy is seeded to the UI", seed is None or not seed.get("toolPolicies"),
+               "no policy declared")
+    enabled = (cfg.get("tools") or {}).get("enabledByDefault")
+    record("tools default to on", enabled is True, "config.json tools.enabledByDefault=%s" % enabled)
 
     # ---- capabilities the UI reads ----------------------------------------
     body, _, status = http_json(f"{args.ui}/llm/props", timeout=15)
@@ -238,15 +267,23 @@ def main():
 
     body, _, status = http_json(
         f"{args.api}/v1/chat/completions",
-        {"model": args.model, "max_tokens": 200,
+        # Greedy and roomy: with tool_choice required the model still likes to
+        # write a sentence first, and a tight cap then ends the turn on length
+        # instead of on the call the check is about.
+        {"model": args.model, "temperature": 0, "max_tokens": 400,
          "messages": [{"role": "user", "content": "Call the current_time tool with timezone Europe/Berlin."}],
          "tools": [{"type": "function", "function": {
              "name": "current_time", "description": "Current time in a timezone",
              "parameters": {"type": "object", "properties": {
                  "timezone": {"type": "string", "description": "IANA timezone"}}}}}],
          "tool_choice": "required"}, timeout=120)
-    finish = (body.get("choices") or [{}])[0].get("finish_reason")
-    record("tool calling round-trips", finish == "tool_calls", f"finish_reason={finish}")
+    choice = (body.get("choices") or [{}])[0]
+    finish = choice.get("finish_reason")
+    calls = choice.get("message", {}).get("tool_calls") or []
+    names = [((c.get("function") or {}).get("name")) for c in calls]
+    record("tool calling round-trips", finish == "tool_calls" and bool(names),
+           f"finish_reason={finish} calls={names or 'keine'} "
+           f"completion={(body.get('usage') or {}).get('completion_tokens')}")
 
     if not args.quick:
         # ---- vision --------------------------------------------------------

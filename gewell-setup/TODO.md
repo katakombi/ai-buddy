@@ -199,6 +199,16 @@ der dazugehörige Server-Proxy nach `/home/holu/gewell-setup/`.
       globales Feld (Einstellungen -> Verhalten). smoke-test.py: 16 Pruefungen,
       0 Fehler.
 
+- [x] **Werkzeuge standardmaessig an, Uhrzeit auf allow:** config.json
+      `tools.enabledByDefault: true` (native, Uebersteuerung durch UI oder
+      Unterhaltung gewinnt weiter, `resolveToolsDefault`), Richtlinie
+      `clock/current_time: allow` als Seed in `lc:settings` -> `tools.policies`
+      (kein config.json-Schema dafuer), Marker `lc:buddy-tools`, fremde
+      Richtlinien bleiben erhalten. Der Tool-Pruefpunkt war mit 200 Token und
+      Default-Temperatur auf `finish_reason=length` gelaufen; jetzt
+      temperature=0 und 400 Token, drei Laeufe stabil. smoke-test.py:
+      18 Pruefungen, 0 Fehler.
+
 ## Discovered Tasks (gefunden und behoben)
 
 - [x] **`/props` im Proxy implementiert** statt Faehigkeiten in `config.json` zu

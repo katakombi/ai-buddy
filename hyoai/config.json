@@ -54,7 +54,7 @@
     }
   ],
   "tools": {
-    "enabledByDefault": false
+    "enabledByDefault": true
   },
   "suggestions": {
     "de": [
@@ -126,7 +126,12 @@
     "skin": "warm",
     "lang": "de",
     "theme": "system",
-    "chatWidth": "xlarge"
+    "chatWidth": "xlarge",
+    "tools": {
+      "policies": {
+        "clock/current_time": "allow"
+      }
+    }
   },
   "systemPrompt": "Antworte auf Deutsch, auch wenn die Frage auf Englisch ist. Keine Einleitung, keine Wiederholung der Frage. Nutze das Uhrzeit-Tool. Bevorzuge tabellarische Darstellung, splitte sie auf, wenn sie mehr als vier oder fünf Einträge haben, und sich das organisatorisch anbietet"
 }

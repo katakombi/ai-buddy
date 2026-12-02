@@ -100,7 +100,7 @@ und Übersetzungen.
 ## Selbsttest
 
 ```bash
-cd gewell-setup && ./smoke-test.py     # 13 Pruefungen, ~10 s, Exit-Code 0 wenn alles gruen ist
+cd gewell-setup && ./smoke-test.py     # 18 Pruefungen, ~15 s, Exit-Code 0 wenn alles gruen ist
 ```
 
 Der Test prueft beide Dienste, Streaming durch den Proxy, die beiden Injektionen

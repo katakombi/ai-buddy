@@ -105,7 +105,7 @@ Geraeten neu eintragen.
 ## Selbsttest
 
 ```bash
-./smoke-test.py                    # 13 Pruefungen, ~10 s
+./smoke-test.py                    # 18 Pruefungen, ~15 s
 ./smoke-test.py --quick            # ohne Bild- und Langkontext-Pruefung
 ```
 
@@ -338,31 +338,67 @@ gewell belegt dadurch **25.3 GiB RAM** (8 GiB CPU-KV + 2.62 GiB BF16-Embeddings
 (z. B. `GEWELL_KV_CPU_MIB=12288`), bei dem der RAM-Haushalt (99 von 122 GiB
 benutzt) aber vorher zu prüfen ist.
 
-### Skin, Sprache und Theme als Default (JSON, ohne HyoAI-Quelltext)
+### Haut, Sprache, Theme, Breite und Werkzeuge als Default (JSON, ohne HyoAI-Quelltext)
 
-`config.json` kennt keine Haut-/Sprachschlüssel (die `configSchema`-Wurzeln sind
-`models, appName, notice, placeholders, suggestions, tools, defaultModel,
+Die `configSchema`-Wurzeln von HyoAI kennen keine Haut- oder Sprachschlüssel
+(`models, appName, notice, placeholders, suggestions, tools, defaultModel,
 embedOrigins, integrations, mcp, thinking, effort`) — HyoAI legt das im Browser
 ab (`lc:skin`, `lc:locale`, `lc:settings`, Theme-Key `theme`). Der Proxy setzt
-deshalb die **Defaults** beim Ausliefern: ein Zusatzobjekt in `config.json`,
-das HyoAI beim Validieren ignoriert,
+deshalb die **Defaults** beim Ausliefern, über ein Zusatzobjekt in `config.json`,
+das HyoAIs Zod-Schema beim Validieren stillschweigend verwirft:
 
 ```json
-"uiDefaults": { "skin": "warm", "lang": "en", "theme": "system", "chatWidth": "xlarge" }
+// hyoai/config.json
+"tools": { "enabledByDefault": true },
+"uiDefaults": {
+  "skin": "warm", "lang": "de", "theme": "system", "chatWidth": "xlarge",
+  "tools": { "policies": { "clock/current_time": "allow" } }
+}
 ```
 
-wird von `hyoai-serve.py` als kleines Skript **vor** dem Pre-Paint-Skript von
-`index.html` eingebettet (zur Datei `out/index.html` selbst wird nichts
-geändert). Es schreibt die drei Schlüssel nur, wenn sie noch nicht existieren,
-also für jeden neuen Browser; wer in der UI etwas verstellt hat, behält seine
-Wahl. Haut-Ids: `flat, soft, contrast, warm, forest, dim`; Sprache `en, fr`;
-Theme `system, light, dark`; Chatbreite `medium, large, xlarge`.
-Die Breite kommt als **Teil-Objekt** in `lc:settings`
-(`{"display":{"chatWidth":"xlarge"}}` — sie gehört in die Gruppe `display`),
-was HyoAI beim Laden mit den Defaults zusammenführt
-(`{...DEFAULT_SETTINGS, ...stored}` in `lib/stores/settings.ts`), also alle
-anderen Einstellungen unberührt lässt. Änderungen an `uiDefaults` wirken ohne Neustart
-(mtime-Cache), die Datei wird ohnehin `no-store` ausgeliefert.
+`hyoai-serve.py` bettet daraus ein kleines Skript **vor** dem Pre-Paint-Skript von
+`index.html` ein (an `out/index.html` selbst ändert nichts). Erlaubte Werte:
+Haut `flat, soft, contrast, warm, forest, dim`; Sprache `en, fr, de`; Theme
+`system, light, dark`; Chatbreite `medium, large, xlarge`; Richtlinie
+`ask, allow, deny`.
+
+Zwei Arten, damit umzugehen — und der Unterschied ist Absicht:
+
+- **Durchgesetzt** (Haut, Sprache, Theme, Breite): der konfigurierte Wert gewinnt
+  gegen das, was im Browser steht, weil ein stored `soft` oder `fr` meist von
+  HyoAIs eigenen Defaults stammt und nicht von einer bewussten Wahl. Mit
+  `"enforce": false` in `uiDefaults` wird der Vorrang zum Vorschlag.
+- **Geseedet** (System-Prompt, Werkzeug-Richtlinien): gesetzt, wo der Browser
+  noch nichts Eigenes hat, danach nie wieder angefasst. Beides sind Felder, die
+  der Nutzer in der Oberfläche sieht und ändern kann.
+
+### Werkzeuge: standardmäßig an, Uhrzeit ohne Rückfrage
+
+Zwei verschiedene Mechanismen, weil HyoAI zwei verschiedene Dinge speichert:
+
+- **`tools.enabledByDefault`** ist ein echter config.json-Schlüssel. `lib/tools/default.ts`
+  rechnet `eigene Einstellung ?? Deployment ?? false`, die neue Unterhaltung startet
+  also mit Werkzeugen an, und wer sie in der UI oder je Unterhaltung ausmacht,
+  gewinnt weiterhin.
+- **Die Richtlinie je Werkzeug** hat kein Schema in config.json. HyoAI hält sie in
+  `lc:settings` → `tools.policies`, Schlüssel `"<providerId>/<toolName>"`
+  (`toolPolicyKey` in `lib/tools/catalog.ts`), Werte `ask | allow | deny`;
+  ausgewertet als `policies[key] ?? defaultPolicy`. Die eingebaute Uhr heißt
+  `clock` mit dem Werkzeug `current_time`, also `clock/current_time`. Der Wert
+  `allow` heißt: das Modell ruft sie auf, ohne vorher zu fragen.
+
+Das Seed-Verhalten ist das des System-Prompts, mit eigenem Marker
+(`lc:buddy-tools`): frischer Browser bekommt `allow`, ein Browser, der die
+Richtlinie selbst auf `ask` oder `deny` gestellt hat, behält sie für immer, und
+ein unangetastet geänderter Wert aus config.json wird nachgezogen. Andere
+Richtlinien desselben Browsers (z. B. von einem MCP-Server) bleiben erhalten —
+es wird in die Map hineingeschrieben, nicht darüber.
+
+Nachgemessen mit simuliertem localStorage, sechs Fälle (frisch, ohne
+tools-Gruppe, schon `ask`, fremde Policy vorhanden, Admin ändert, Nutzer hat
+`deny` gesetzt). Der Selbsttest prüft zusätzlich, dass die deklarierte Richtlinie
+tatsächlich im ausgelieferten Seed-Payload steht — geparst, nicht als
+Zeichensuche, denn der Payload ist JSON in JSON mit maskierten Anführungszeichen.
 
 ### Globaler System-Prompt: im Browser, nicht im Proxy
 

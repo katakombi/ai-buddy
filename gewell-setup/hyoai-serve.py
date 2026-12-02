@@ -48,6 +48,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 HOP_BY_HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
               "te", "trailers", "transfer-encoding", "upgrade"}
 
+TOOL_POLICIES = ("ask", "allow", "deny")
+
 TEXT_TYPES = {"application/json", "application/javascript", "application/manifest+json",
               "image/svg+xml", "text/html", "text/css", "text/plain", "text/javascript"}
 
@@ -304,8 +306,9 @@ def inject_system_prompt(body, prompt, only_if_absent=False):
 
 def ui_defaults(config_path, _cache={}) :
     """Read the uiDefaults object of the served config.json. HYOAI itself drops
-    unknown root keys, so skin, locale and theme defaults stay a plain JSON
-    edit; the file is re-read when its mtime changes."""
+    unknown root keys, so skin, locale, theme, the system prompt and the tool
+    policies stay a plain JSON edit; the file is re-read when its mtime
+    changes."""
     try:
         stamp = os.path.getmtime(config_path)
     except OSError:
@@ -324,11 +327,24 @@ def ui_defaults(config_path, _cache={}) :
     # The system prompt is a settings value in HYOAI, so it rides along here
     # although config.json keeps it as a root key.
     prompt = system_prompt(config_path, "")
+    # Tool policies are settings too (settings.tools.policies, keyed
+    # "<providerId>/<toolName>"); config.json has no schema for them, so they are
+    # seeded the same way. enabledByDefault needs none of this, HYOAI reads it
+    # from the config root itself.
+    declared = raw.get("tools")
+    declared = declared.get("policies") if isinstance(declared, dict) else None
+    policies = {}
+    if isinstance(declared, dict):
+        for key, value in declared.items():
+            if isinstance(key, str) and key and value in TOOL_POLICIES:
+                policies[key] = value
+            elif isinstance(key, str) and key:
+                sys.stderr.write("uiDefaults tools: ignoring %r = %r\n" % (key, value))
     skin = raw.get("skin") if raw.get("skin") in SKIN_IDS else None
     lang = raw.get("lang") if raw.get("lang") in LANG_IDS else None
     theme = raw.get("theme") if raw.get("theme") in THEME_IDS else None
     width = raw.get("chatWidth") if raw.get("chatWidth") in CHAT_WIDTH_IDS else None
-    if not (skin or lang or theme or width or prompt):
+    if not (skin or lang or theme or width or prompt or policies):
         _cache["entry"] = (stamp, "")
         return ""
     # chatWidth is a member of the display group of the settings object, so the
@@ -336,6 +352,7 @@ def ui_defaults(config_path, _cache={}) :
     patch = {"display": {"chatWidth": width}} if width else {}
     payload = json.dumps(json.dumps({
         "skin": skin, "lang": lang, "theme": theme, "prompt": prompt,
+        "toolPolicies": policies,
         "settings": patch,
         # A stored "soft" or "medium" usually came from HyoAI's own defaults
         # rather than from a deliberate choice, so the configured value wins by
@@ -381,6 +398,24 @@ def ui_defaults(config_path, _cache={}) :
         "if(w){put(mark,d.prompt);put('lc:settings',JSON.stringify(st));}"
         "else if(flag==null&&has&&cur!==''){put(mark,'manual');}"
         "}}"
+        # Tool policies, seeded like the prompt: an entry the browser already
+        # has is its own business, while one it never touched follows a change
+        # made here. The marker holds what was deployed, so "touched" is
+        # something the browser changed, not merely a value that differs.
+        "if(d.toolPolicies){"
+        "var mark='lc:buddy-tools',flag=raw(mark),st=null,w=false;"
+        "try{var t=raw('lc:settings');if(t)st=JSON.parse(t)}catch(e){}"
+        "st=st||{};st.tools=st.tools||{};"
+        "var pol=st.tools.policies&&typeof st.tools.policies==='object'?st.tools.policies:{};"
+        "var dep={};if(flag&&flag!=='manual'){try{dep=JSON.parse(flag)||{}}catch(e){dep={}}}"
+        "var has=Object.prototype.hasOwnProperty;"
+        "for(var k in d.toolPolicies){var v=d.toolPolicies[k];"
+        "if(!has.call(pol,k)){pol[k]=v;w=true;}"
+        "else if(flag&&has.call(dep,k)&&pol[k]===dep[k]&&dep[k]!==v){pol[k]=v;w=true;}}"
+        "st.tools.policies=pol;"
+        "if(w){var nd={};for(var a in dep)nd[a]=dep[a];"
+        "for(var b in d.toolPolicies)nd[b]=d.toolPolicies[b];"
+        "put(mark,JSON.stringify(nd));put('lc:settings',JSON.stringify(st));}}"
         "}catch(e){}})();</script>"
         % (payload, json.dumps(list(SKIN_IDS)), json.dumps(list(LANG_IDS)),
            json.dumps(list(THEME_IDS)))
