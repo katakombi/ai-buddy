@@ -252,8 +252,8 @@ der dazugehörige Server-Proxy nach `/home/holu/gewell-setup/`.
       Skript mit `git add -A` commitete, lag die leere Datei eine Runde auf GitHub.
       Wiederhergestellt aus `git show HEAD~1:…`, 300 Zeilen, byte-identisch.
       Regel fürs nächste Mal: eine Datei nur mit `open(..., "w")` anfassen, wenn im
-      selben Block definitv geschrieben wird, und vor `git add -A` die Geändertliste
-      lesen statt sie anzunehmen.
+      selben Block definitiv geschrieben wird, und vor `git add -A` die Liste der
+      geänderten Dateien lesen statt sie anzunehmen.
 
 - [x] **`seedVersion` in die config-Wurzel verschoben:** die Generation stand in
       `uiDefaults`, deckt aber mit dem System-Prompt ein Feld ab, das in
