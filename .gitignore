@@ -6,3 +6,7 @@ __pycache__/
 *.pid
 *.zip
 .env
+
+# api key store: never tracked, create with gewell-setup/buddy-keys.py
+/auth/keys.json
+/auth/*.tmp

@@ -77,10 +77,17 @@ Audits, Wiederholungsmatrix) liegt in `handoff/upstream-issue/`.
 
 ## Sicherheit
 
-Beide Dienste binden auf `0.0.0.0` und haben **keine Authentifizierung** — jeder
-im Netz darf das Modell benutzen. Absichtlich so für ein LAN ohne Gäste; wer
-öffentliche Netze hat: auf `127.0.0.1` binden und nur den Proxy exponieren, oder
-Firewall/VPN.
+gewell bindet auf `127.0.0.1` und hat selbst keine Authentifizierung. Der
+Port nach aussen (8888) ist der Proxy, und der verlangt API-Keys im Stil von
+OpenAI — `Authorization: Bearer abk_…`, verwaltet mit
+`gewell-setup/buddy-keys.py`, gespeichert außerhalb des Repos in `auth/keys.json`
+(Vorlage: `auth/keys.example.json`). Der als Standard markierte Key wird in die
+ausgelieferte `config.json` geschrieben, sodass HyoAI ihn bei jedem API-Aufruf
+automatisch mitschickt.
+
+Was das nicht leistet: der Standard-Key landet im Browser jedes, der die Seite
+laden kann. Er ist eine Netz-Huerde, kein Geheimnis gegen den eigenen Rechner.
+Einzelne Keys lassen sich einzeln widerrufen (`rotate`, `remove`).
 
 ## Lizenz
 

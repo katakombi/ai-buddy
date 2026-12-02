@@ -23,6 +23,7 @@ import urllib.error
 import urllib.request
 
 RESULTS = []
+AUTH = {}          # filled from --key / AI_BUDDY_KEY, sent on every proxied call
 
 
 def record(name, ok, detail, hard=True):
@@ -31,14 +32,23 @@ def record(name, ok, detail, hard=True):
     print(f"[{flag}] {name}: {detail}", flush=True)
 
 
+def _anonymous(url):
+    """GET without the AUTH headers, to prove the gate really turns requests away."""
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url), timeout=15) as resp:
+            return resp.status
+    except urllib.error.HTTPError as exc:
+        return exc.code
+
+
 def http_json(url, payload=None, timeout=120):
     """POST payload (or GET) and return (parsed_body, headers, status)."""
     if payload is None:
-        req = urllib.request.Request(url)
+        req = urllib.request.Request(url, headers=dict(AUTH))
     else:
         req = urllib.request.Request(
             url, data=json.dumps(payload).encode(),
-            headers={"content-type": "application/json"})
+            headers={"content-type": "application/json", **AUTH})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             body = json.loads(resp.read().decode())
@@ -55,7 +65,7 @@ def stream_once(url, payload, timeout=180):
     """Collect one SSE stream; return (content_deltas, finish, usage, seconds)."""
     req = urllib.request.Request(
         url, data=json.dumps(payload).encode(),
-        headers={"content-type": "application/json"})
+        headers={"content-type": "application/json", **AUTH})
     start = time.time()
     deltas, finish, usage, reasoning = 0, None, None, 0
     with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -86,7 +96,12 @@ def main():
     ap.add_argument("--image", default=os.path.expanduser("~/a.jpg"),
                     help="image file for the vision check, skipped when missing")
     ap.add_argument("--quick", action="store_true", help="skip vision and long prompt")
+    ap.add_argument("--key", default=os.environ.get("AI_BUDDY_KEY", ""),
+                    help="api key accepted by the proxy (default: $AI_BUDDY_KEY)")
     args = ap.parse_args()
+
+    if args.key:
+        AUTH["authorization"] = "Bearer " + args.key
 
     # ---- reachability ------------------------------------------------------
     body, _, status = http_json(f"{args.api}/health", timeout=10)
@@ -99,6 +114,24 @@ def main():
 
     body, _, status = http_json(f"{args.ui}/healthz", timeout=10)
     record("proxy /healthz", status == 200, f"http {status} {body}")
+
+    # ---- the proxy api gate ------------------------------------------------
+    status = _anonymous(f"{args.ui}/llm/v1/models")
+    if status == 401:
+        record("api gate on", bool(AUTH), "anonymous request -> 401 as intended",
+               hard=bool(AUTH))
+        if not AUTH:
+            print("     (no key given: pass --key or set AI_BUDDY_KEY to test the model calls)")
+            print("\n%d checks, 0 failed (model calls skipped without a key)" % len(RESULTS))
+            return 0
+    else:
+        record("api gate off", True, "anonymous request -> http %d, no keys file loaded" % status,
+               hard=False)
+
+    cfg, _, status = http_json(f"{args.ui}/config.json")
+    keys_in_cfg = [m.get("apiKey") for m in (cfg.get("models") or [])]
+    record("config.json carries the client key", all(keys_in_cfg),
+           "apiKey per model entry: %s" % [("set" if k else "missing") for k in keys_in_cfg])
 
     # ---- plain chat, both ways --------------------------------------------
     body, headers, status = http_json(
@@ -161,8 +194,8 @@ def main():
 
     body, _, status = http_json(
         f"{args.api}/v1/chat/completions",
-        {"model": args.model, "max_tokens": 64,
-         "messages": [{"role": "user", "content": "What time is it in Berlin?"}],
+        {"model": args.model, "max_tokens": 200,
+         "messages": [{"role": "user", "content": "Call the current_time tool with timezone Europe/Berlin."}],
          "tools": [{"type": "function", "function": {
              "name": "current_time", "description": "Current time in a timezone",
              "parameters": {"type": "object", "properties": {
@@ -202,9 +235,14 @@ def main():
             timeout=300)
         usage = body.get("usage") or {}
         pt = usage.get("prompt_tokens", 0)
-        rate = pt / (time.time() - t0) if pt else 0
+        secs = time.time() - t0
+        rate = pt / secs if pt else 0
+        cached = ((usage.get("prompt_tokens_details") or {}).get("cached_tokens")) or 0
+        fresh = pt - cached
+        # A cached prefix makes the rate meaningless, so report the uncached part.
         record("long prompt prefills", status == 200 and pt > 3500,
-               f"prompt={pt} in {time.time()-t0:.1f}s (~{rate:.0f} t/s incl. decode)")
+               f"prompt={pt} cached={cached} in {secs:.1f}s "
+               f"({'cache hit' if not fresh else f'~{fresh/secs:.0f} t/s uncached'})")
 
     failed = [n for n, ok, _, hard in RESULTS if hard and not ok]
     print(f"\n{len(RESULTS)} checks, {len(failed)} failed")

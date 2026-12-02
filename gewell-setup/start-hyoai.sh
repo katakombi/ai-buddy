@@ -15,6 +15,7 @@
 # HYOA_SLOTS reports gewell's --max-batch in /props, HYOA_CTX overrides the
 # context size reported there (0 derives it from gewell's own KV metrics).
 # Tunables (environment): HYOA_HOST, HYOA_PORT, HYOA_SITE, HYOA_CONFIG,
+#   HYOA_KEYS_FILE, HYOA_INJECT_KEY,
 #   GEWELL_HOST, GEWELL_PORT, HYOA_RESTART_DELAY, HYOA_LOG_DIR
 set -euo pipefail
 
@@ -60,6 +61,23 @@ fi
 extra_flags=()
 if [[ "${HYOA_SYSTEM_PROMPT_IF_ABSENT:-0}" == "1" ]]; then
   extra_flags+=(--system-prompt-if-absent)
+fi
+
+# Api keys gate the /llm API for anyone reaching this port from outside. The
+# store lives outside the repository (mode 0600) and is re-read by mtime, so
+# "buddy-keys.py add|remove" takes effect on the next request. HYOA_KEYS_FILE=none
+# switches the gate off.
+KEYS_FILE="${HYOA_KEYS_FILE:-$HOME/ai-buddy/auth/keys.json}"
+if [[ "$KEYS_FILE" != "none" ]]; then
+  if [[ -f "$KEYS_FILE" ]]; then
+    extra_flags+=(--keys-file "$KEYS_FILE")
+  else
+    echo "WARNING: no key store at $KEYS_FILE, the api gate stays off." >&2
+    echo "         create one: $(dirname "$0")/buddy-keys.py add primary --default" >&2
+  fi
+fi
+if [[ "${HYOA_INJECT_KEY:-1}" == "0" ]]; then
+  extra_flags+=(--no-inject-key)
 fi
 
 # Restart loop: a crashed server is replaced after RESTART_DELAY seconds.

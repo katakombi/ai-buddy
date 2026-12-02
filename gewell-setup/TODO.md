@@ -181,6 +181,14 @@ der dazugehörige Server-Proxy nach `/home/holu/gewell-setup/`.
       Git-Identitaet gesetzt, stop-hyoai.sh loest den eigenen Pfad statt ihn
       hartzukodieren. Deutsche Lokalisierung upstream als PR zenetys/hyoai#7.
 
+- [x] **API-Key-Zugang im Proxy (gewell bleibt ohne Auth):**
+      `hyoai-serve.py --keys-file` mit `Authorization: Bearer` / `x-api-key`,
+      401 mit `invalid_api_key`, Key-Verwaltung `buddy-keys.py`
+      (add/remove/rotate/default/show), Default-Key wird in die ausgelieferte
+      config.json injiziert (Datei auf Platte bleibt key-frei), Store ausserhalb
+      des Repos (auth/keys.json, gitignoret), gewell jetzt auf 127.0.0.1.
+      smoke-test.py prueft 401/200/Injektion: 15 Pruefungen, 0 Fehler.
+
 ## Discovered Tasks (gefunden und behoben)
 
 - [x] **`/props` im Proxy implementiert** statt Faehigkeiten in `config.json` zu

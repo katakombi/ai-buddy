@@ -7,7 +7,7 @@
       "name": "Gemma 4 31B - gewell (RTX 3090)",
       "shortName": "Gemma 4 31B",
       "baseUrl": "/llm",
-      "type": "llama.cpp",
+      "type": "openai",
       "model": "gemma-4-31b-g32",
       "streaming": true,
       "sendContext": true,
@@ -64,7 +64,7 @@
         "items": [
           {
             "title": "Text zusammenfassen",
-            "prompt": "Fasse den folgenden Text in fuenf Stichpunkten zusammen:"
+            "prompt": "Fasse den folgenden Text in fünf Stichpunkten zusammen:"
           },
           {
             "title": "Antwort formulieren",
@@ -73,7 +73,7 @@
           {
             "title": "Bild beschreiben",
             "send": false,
-            "prompt": "Beschreibe das hochgeladene Bild in zwei Saetzen."
+            "prompt": "Beschreibe das hochgeladene Bild in zwei Sätzen."
           }
         ]
       },
@@ -82,13 +82,13 @@
         "icon": "code",
         "items": [
           {
-            "title": "Fehlermeldung erklaeren",
+            "title": "Fehlermeldung erklären",
             "send": false,
-            "prompt": "Erklaere die folgende Fehlermeldung und schlage eine Loesung vor:"
+            "prompt": "Erkläre die folgende Fehlermeldung und schlage eine Lösung vor:"
           },
           {
             "title": "Datum und Uhrzeit",
-            "prompt": "Weil das clock-Werkzeug aktiviert ist: Nenne mir das aktuelle Datum mit Wochentag und Uhrzeit."
+            "prompt": "Nenne mir das aktuelle Datum mit Wochentag und Uhrzeit."
           }
         ]
       }
@@ -128,5 +128,5 @@
     "theme": "system",
     "chatWidth": "xlarge"
   },
-  "systemPrompt": "Antworte auf Deutsch, auch wenn die Frage englisch ist. Keine Einleitung, keine Wiederholung der Frage."
+  "systemPrompt": "Antworte auf Deutsch, auch wenn die Frage auf Englisch ist. Keine Einleitung, keine Wiederholung der Frage. Nutze das Uhrzeit-Tool. Bevorzuge tabellarische Darstellung, splitte sie auf, wenn sie mehr als vier oder fünf Einträge haben, und sich das organisatorisch anbietet"
 }

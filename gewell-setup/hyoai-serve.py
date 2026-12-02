@@ -13,9 +13,18 @@ answers (SSE) are forwarded chunk by chunk with a flush per read.
 
 /config.json is served from --config when that file exists, which lets the
 model list be edited without rebuilding the site.
+
+Network access control: with --keys-file every /llm call needs an OpenAI-style
+bearer key (or x-api-key). Keys are minted by buddy-keys.py and mean nothing to
+gewell, which keeps running unauthenticated on loopback. The entry marked
+"default" in that file is written into the model entries of the served
+config.json, so the browser authenticates while no credential is ever tracked
+in git.
 """
 
 import argparse
+import hashlib
+import hmac
 import http.client
 import json
 import mimetypes
@@ -31,6 +40,90 @@ HOP_BY_HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authoriza
 
 TEXT_TYPES = {"application/json", "application/javascript", "application/manifest+json",
               "image/svg+xml", "text/html", "text/css", "text/plain", "text/javascript"}
+
+
+# ---------- api keys: a network gate, independent of the model server ----------
+
+def load_keys(path, _cache={}):
+    """Read the key store named by --keys-file, cached by mtime.
+
+    Returns (keys, default_label). An entry holds either a plaintext "value"
+    (the file lives outside the repository, mode 0600) or a "sha256" digest for
+    those who prefer hashes; "default" names the key injected into config.json.
+    A missing or unreadable file yields no keys, which leaves the gate off.
+    """
+    if not path:
+        return [], None
+    try:
+        stamp = os.stat(path).st_mtime
+    except OSError:
+        return [], None
+    hit = _cache.get(path)
+    if hit and hit[0] == stamp:
+        return hit[1], hit[2]
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            store = json.load(handle)
+    except (OSError, ValueError) as exc:
+        sys.stderr.write("keys file %s unreadable: %s\n" % (path, exc))
+        return [], None
+    keys = [entry for entry in store.get("keys", [])
+            if isinstance(entry, dict) and (entry.get("value") or entry.get("sha256"))]
+    default = store.get("default")
+    _cache[path] = (stamp, keys, default)
+    return keys, default
+
+
+def provided_key(headers):
+    """Read the credential from Authorization: Bearer ... or x-api-key."""
+    value = (headers.get("authorization") or headers.get("x-api-key") or "").strip()
+    if value.lower().startswith("bearer "):
+        value = value[7:].strip()
+    return value
+
+
+def match_key(candidate, keys):
+    """Label of the matching key, or None. Compare per entry in constant time."""
+    if not candidate:
+        return None
+    digest = hashlib.sha256(candidate.encode()).hexdigest()
+    for entry in keys:
+        value = entry.get("value")
+        if value and hmac.compare_digest(value, candidate):
+            return entry.get("label") or "key"
+        hashed = entry.get("sha256")
+        if hashed and hmac.compare_digest(hashed.lower(), digest):
+            return entry.get("label") or "key"
+    return None
+
+
+def inject_api_key(config_bytes, keys, default_label):
+    """Put the default key into model entries that have none, in the served copy.
+
+    The file on disk is never modified, so the credential cannot end up in git.
+    """
+    wanted = None
+    for entry in keys:
+        if entry.get("label") == default_label and entry.get("value"):
+            wanted = entry["value"]
+            break
+    if wanted is None:
+        for entry in keys:
+            if entry.get("value"):
+                wanted = entry["value"]
+                break
+    if wanted is None:
+        return config_bytes, 0
+    try:
+        config = json.loads(config_bytes.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return config_bytes, 0
+    touched = 0
+    for model in config.get("models", []):
+        if isinstance(model, dict) and not model.get("apiKey"):
+            model["apiKey"] = wanted
+            touched += 1
+    return json.dumps(config, ensure_ascii=False, indent=2).encode("utf-8"), touched
 
 
 def normalize_max_tokens(body, default):
@@ -381,7 +474,7 @@ def stream_paced(resp, wfile, interval_s, max_backlog=6):
 
 
 def make_handler(site, config_path, upstream, max_tokens_default, props, stream_pace_s,
-                  cli_prompt, prompt_if_absent):
+                  cli_prompt, prompt_if_absent, keys_file=None, inject_key=True):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -394,6 +487,18 @@ def make_handler(site, config_path, upstream, max_tokens_default, props, stream_
             length = self.headers.get("content-length")
             body = self.rfile.read(int(length)) if length else None
             rest = self.path[len(upstream.prefix):] or "/"
+            keys, default_label = load_keys(keys_file)
+            if keys:
+                self.key_label = match_key(provided_key(self.headers), keys)
+                if self.key_label is None:
+                    self._respond(401, json.dumps({"error": {
+                        "message": "missing or unknown api key",
+                        "type": "invalid_request_error",
+                        "code": "invalid_api_key"}}).encode(), "application/json",
+                        {"www-authenticate": 'Bearer realm="ai-buddy"'})
+                    self.log_message("rejected %s %s from %s: no valid api key",
+                                     self.command, rest, self.client_address[0])
+                    return
             if self.command in ("GET", "HEAD") and rest.rstrip("/") == "/props" and props is not None:
                 payload = json.dumps(props.snapshot()).encode()
                 self._respond(200, payload, "application/json", {"cache-control": "no-store"})
@@ -525,6 +630,13 @@ def make_handler(site, config_path, upstream, max_tokens_default, props, stream_
             if self.path == "/config.json" and config_path and os.path.isfile(config_path):
                 with open(config_path, "rb") as handle:
                     data = handle.read()
+                if inject_key:
+                    keys, default_label = load_keys(keys_file)
+                    if keys:
+                        data, touched = inject_api_key(data, keys, default_label)
+                        if touched:
+                            self.log_message("config.json: injected api key into %d model entries",
+                                             touched)
                 self._respond(200, data, "application/json", {"cache-control": "no-store"})
                 return
             path = self.path if self.path != "/" else "/index.html"
@@ -567,8 +679,10 @@ def make_handler(site, config_path, upstream, max_tokens_default, props, stream_
             if self.path.startswith(upstream.prefix):
                 self._proxy()
             elif self.path.startswith("/healthz"):
+                keys, _unused = load_keys(keys_file)
                 probe = {"status": "ok", "site": site,
-                         "upstream": "%s:%d" % (upstream.host, upstream.port)}
+                         "upstream": "%s:%d" % (upstream.host, upstream.port),
+                         "api_keys": len(keys)}
                 self._respond(200, json.dumps(probe).encode(), "application/json")
             else:
                 self._static()
@@ -588,6 +702,10 @@ def main():
     parser.add_argument("--upstream-host", default="127.0.0.1")
     parser.add_argument("--upstream-port", type=int, default=8889)
     parser.add_argument("--prefix", default="/llm")
+    parser.add_argument("--keys-file", default="",
+                        help="json key store from buddy-keys.py; empty leaves the api gate off")
+    parser.add_argument("--no-inject-key", dest="inject_key", action="store_false",
+                        help="do not write the default key into the served config.json")
     parser.add_argument("--props", action="store_true",
                         help="answer GET /llm/props with llama.cpp-style capabilities")
     parser.add_argument("--ctx", type=int, default=0,
@@ -630,7 +748,8 @@ def main():
         except OSError as exc:
             parser.error("cannot read --system-prompt file: %s" % exc)
     handler = make_handler(os.path.abspath(args.site), args.config, upstream, cap, props, pace,
-                           text.strip(), args.system_prompt_if_absent)
+                           text.strip(), args.system_prompt_if_absent,
+                           args.keys_file or None, args.inject_key)
     server = ThreadingHTTPServer((args.listen_host, args.listen_port), handler)
     server.daemon_threads = True
     # Small SSE frames must leave immediately: with Nagle enabled the kernel
@@ -648,6 +767,12 @@ def main():
         args.listen_host, args.listen_port, args.site, args.prefix,
         args.upstream_host, args.upstream_port, cap or "off",
         args.stream_pace_ms or "off"), flush=True)
+    keys, default_label = load_keys(args.keys_file or None)
+    if keys:
+        print("  api keys: %d in %s, gate on, injected default %r" % (
+            len(keys), args.keys_file, default_label or keys[0].get("label")), flush=True)
+    elif args.keys_file:
+        print("  api keys: %s holds no usable key, gate off" % args.keys_file, flush=True)
     if props:
         print("  /props: ctx=%s vision=%s tools=%s slots=%d" % (
             derive_context_tokens(upstream) or args.ctx_fallback, args.vision, args.tools,
