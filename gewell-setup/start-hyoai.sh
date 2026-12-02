@@ -67,7 +67,8 @@ fi
 # store lives outside the repository (mode 0600) and is re-read by mtime, so
 # "buddy-keys.py add|remove" takes effect on the next request. HYOA_KEYS_FILE=none
 # switches the gate off.
-KEYS_FILE="${HYOA_KEYS_FILE:-$HOME/ai-buddy/auth/keys.json}"
+# AI_BUDDY_KEYS is the name buddy-keys.py uses, so one variable rules both sides.
+KEYS_FILE="${HYOA_KEYS_FILE:-${AI_BUDDY_KEYS:-$HOME/ai-buddy/auth/keys.json}}"
 if [[ "$KEYS_FILE" != "none" ]]; then
   if [[ -f "$KEYS_FILE" ]]; then
     extra_flags+=(--keys-file "$KEYS_FILE")

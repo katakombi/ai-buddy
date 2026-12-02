@@ -79,6 +79,14 @@ Fehlend oder falsch: `401` mit `code: "invalid_api_key"`.
 ./buddy-keys.py show laptop         # Wert noch einmal anzeigen
 ```
 
+Ausgefuehrt wird es aus diesem Ordner (`./buddy-keys.py …`) oder mit absolutem
+Pfad; es ist nicht im PATH. Beide Seiten — Skript und Proxy — zeigen auf
+`~/ai-buddy/auth/keys.json`. Wer den Ort verschieben will, setzt `AI_BUDDY_KEYS`
+(das das Skript liest) oder `HYOA_KEYS_FILE` (das der Startskript liest, mit
+`AI_BUDDY_KEYS` als Rueckfall): ein Wert fuer beide, denn ein Key im falschen
+Store ist ein Key, den der Proxy nicht kennt. `add` und `list` drucken den
+aufgeloesten Pfad, das ist die schnelle Kontrolle.
+
 Der Schluessel wird **einmal pro Geraet von Hand eingetragen**: Einstellungen ->
 Modelle -> "API key" (maskiertes Feld). HyoAI legt ihn im localStorage genau
 dieses Browsers ab (als `lc:config`-Override) und sendet ihn bei jedem API-Aufruf
