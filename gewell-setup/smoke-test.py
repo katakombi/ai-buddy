@@ -103,6 +103,16 @@ def main():
     if args.key:
         AUTH["authorization"] = "Bearer " + args.key
 
+    # Values of the live key store, to prove none of them is ever served.
+    secret_values = []
+    store = os.path.join(os.path.dirname(os.path.abspath(args.ui and __file__)),
+                         "..", "auth", "keys.json")
+    try:
+        with open(os.path.abspath(store), encoding="utf-8") as handle:
+            secret_values = [e.get("value") or "" for e in json.load(handle).get("keys", [])]
+    except (OSError, ValueError):
+        pass
+
     # ---- reachability ------------------------------------------------------
     body, _, status = http_json(f"{args.api}/health", timeout=10)
     record("gewell /health", status == 200 and body.get("status") == "ok",
@@ -128,10 +138,19 @@ def main():
         record("api gate off", True, "anonymous request -> http %d, no keys file loaded" % status,
                hard=False)
 
-    cfg, _, status = http_json(f"{args.ui}/config.json")
+    # The site is public, so it must not carry a credential to strangers.
+    raw_cfg = ""
+    try:
+        with urllib.request.urlopen(f"{args.ui}/config.json", timeout=15) as resp:
+            raw_cfg = resp.read().decode("utf-8", "replace")
+    except (urllib.error.URLError, OSError) as exc:
+        raw_cfg = "error %s" % exc
+    leaked = [v for v in secret_values if v and v in raw_cfg]
+    cfg = json.loads(raw_cfg) if raw_cfg.startswith("{") else {}
     keys_in_cfg = [m.get("apiKey") for m in (cfg.get("models") or [])]
-    record("config.json carries the client key", all(keys_in_cfg),
-           "apiKey per model entry: %s" % [("set" if k else "missing") for k in keys_in_cfg])
+    record("no credential is served with the site", not leaked and not any(keys_in_cfg),
+           "config.json: apiKey fields %s, known key values found: %d"
+           % ([k for k in keys_in_cfg if k] or "none", len(leaked)))
 
     # ---- plain chat, both ways --------------------------------------------
     body, headers, status = http_json(

@@ -16,10 +16,14 @@ model list be edited without rebuilding the site.
 
 Network access control: with --keys-file every /llm call needs an OpenAI-style
 bearer key (or x-api-key). Keys are minted by buddy-keys.py and mean nothing to
-gewell, which keeps running unauthenticated on loopback. The entry marked
-"default" in that file is written into the model entries of the served
-config.json, so the browser authenticates while no credential is ever tracked
-in git.
+gewell, which keeps running unauthenticated on loopback.
+
+The site itself stays public on purpose: anyone can load the page, but nobody
+can ask the model anything without a key. This program never hands a key out,
+not even inside config.json, because a credential that reaches every visitor
+protects nothing. Each owner enters theirs once in the UI (Settings -> Models
+-> API key); HYOAI keeps it in that browser's localStorage and sends it as
+Authorization: Bearer.
 """
 
 import argparse
@@ -49,8 +53,9 @@ def load_keys(path, _cache={}):
 
     Returns (keys, default_label). An entry holds either a plaintext "value"
     (the file lives outside the repository, mode 0600) or a "sha256" digest for
-    those who prefer hashes; "default" names the key injected into config.json.
-    A missing or unreadable file yields no keys, which leaves the gate off.
+    those who prefer hashes. The default label only tells buddy-keys.py which
+    key is primary; nothing here passes a key to a client. A missing or
+    unreadable file yields no keys, which leaves the gate off.
     """
     if not path:
         return [], None
@@ -97,33 +102,6 @@ def match_key(candidate, keys):
     return None
 
 
-def inject_api_key(config_bytes, keys, default_label):
-    """Put the default key into model entries that have none, in the served copy.
-
-    The file on disk is never modified, so the credential cannot end up in git.
-    """
-    wanted = None
-    for entry in keys:
-        if entry.get("label") == default_label and entry.get("value"):
-            wanted = entry["value"]
-            break
-    if wanted is None:
-        for entry in keys:
-            if entry.get("value"):
-                wanted = entry["value"]
-                break
-    if wanted is None:
-        return config_bytes, 0
-    try:
-        config = json.loads(config_bytes.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
-        return config_bytes, 0
-    touched = 0
-    for model in config.get("models", []):
-        if isinstance(model, dict) and not model.get("apiKey"):
-            model["apiKey"] = wanted
-            touched += 1
-    return json.dumps(config, ensure_ascii=False, indent=2).encode("utf-8"), touched
 
 
 def normalize_max_tokens(body, default):
@@ -474,7 +452,7 @@ def stream_paced(resp, wfile, interval_s, max_backlog=6):
 
 
 def make_handler(site, config_path, upstream, max_tokens_default, props, stream_pace_s,
-                  cli_prompt, prompt_if_absent, keys_file=None, inject_key=True):
+                  cli_prompt, prompt_if_absent, keys_file=None):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -630,13 +608,7 @@ def make_handler(site, config_path, upstream, max_tokens_default, props, stream_
             if self.path == "/config.json" and config_path and os.path.isfile(config_path):
                 with open(config_path, "rb") as handle:
                     data = handle.read()
-                if inject_key:
-                    keys, default_label = load_keys(keys_file)
-                    if keys:
-                        data, touched = inject_api_key(data, keys, default_label)
-                        if touched:
-                            self.log_message("config.json: injected api key into %d model entries",
-                                             touched)
+                # No credential is ever added here: config.json goes to visitors.
                 self._respond(200, data, "application/json", {"cache-control": "no-store"})
                 return
             path = self.path if self.path != "/" else "/index.html"
@@ -704,8 +676,6 @@ def main():
     parser.add_argument("--prefix", default="/llm")
     parser.add_argument("--keys-file", default="",
                         help="json key store from buddy-keys.py; empty leaves the api gate off")
-    parser.add_argument("--no-inject-key", dest="inject_key", action="store_false",
-                        help="do not write the default key into the served config.json")
     parser.add_argument("--props", action="store_true",
                         help="answer GET /llm/props with llama.cpp-style capabilities")
     parser.add_argument("--ctx", type=int, default=0,
@@ -749,7 +719,7 @@ def main():
             parser.error("cannot read --system-prompt file: %s" % exc)
     handler = make_handler(os.path.abspath(args.site), args.config, upstream, cap, props, pace,
                            text.strip(), args.system_prompt_if_absent,
-                           args.keys_file or None, args.inject_key)
+                           args.keys_file or None)
     server = ThreadingHTTPServer((args.listen_host, args.listen_port), handler)
     server.daemon_threads = True
     # Small SSE frames must leave immediately: with Nagle enabled the kernel
@@ -769,8 +739,8 @@ def main():
         args.stream_pace_ms or "off"), flush=True)
     keys, default_label = load_keys(args.keys_file or None)
     if keys:
-        print("  api keys: %d in %s, gate on, injected default %r" % (
-            len(keys), args.keys_file, default_label or keys[0].get("label")), flush=True)
+        print("  api keys: %d in %s, gate on, no key is ever served" % (
+            len(keys), args.keys_file), flush=True)
     elif args.keys_file:
         print("  api keys: %s holds no usable key, gate off" % args.keys_file, flush=True)
     if props:

@@ -8,15 +8,16 @@ or revoking a key takes effect on the next request without a restart.
 
     ./buddy-keys.py list
     ./buddy-keys.py add work-laptop
-    ./buddy-keys.py add phone --default      # the key injected into config.json
+    ./buddy-keys.py add phone                # paste it there once, per device
     ./buddy-keys.py rotate work-laptop
     ./buddy-keys.py remove work-laptop
     ./buddy-keys.py show phone               # print the value again
 
-Values are stored in plaintext on purpose: the default key is handed to the
-browser inside config.json anyway, so hashing it in the file would protect
-nothing while making the setup harder to repair. Anyone who can read this file
-already owns the machine.
+The proxy never hands a key to a client, and the site is public, so whoever
+wants to use the model enters the key themselves: in HyoAI under
+Settings -> Models -> API key (stored in that browser's localStorage) or as
+Authorization: Bearer in a script. Values stay plaintext here so an owner can
+look theirs up again; anyone who can read this file already owns the machine.
 """
 
 import argparse
@@ -46,14 +47,14 @@ def read_store(path):
 
 def write_store(path, store):
     """Write atomically and keep the file private (a temp file may be world read)."""
+    if os.path.dirname(path):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as handle:
         json.dump(store, handle, ensure_ascii=False, indent=2)
         handle.write("\n")
     os.chmod(tmp, 0o600)
     os.replace(tmp, path)
-    if os.path.dirname(path):
-        os.makedirs(os.path.dirname(path), exist_ok=True)
 
 
 def find(store, label):
@@ -77,7 +78,7 @@ def main():
     add = cmd.add_parser("add")
     add.add_argument("label")
     add.add_argument("--default", action="store_true",
-                     help="mark as the key injected into the served config.json")
+                     help="only records which key is the primary one")
     remove = cmd.add_parser("remove")
     remove.add_argument("label")
     default = cmd.add_parser("default")
@@ -117,8 +118,8 @@ def main():
         print("added %r to %s" % (args.label, path))
         print("key:  %s" % value)
         print("Use it as:  Authorization: Bearer %s   (or x-api-key)" % value)
-        if store["default"] == args.label:
-            print("This is now the default key, the proxy injects it into config.json.")
+        print("Enter it in HyoAI under Settings -> Models -> API key, or send it as")
+        print("Authorization: Bearer. The proxy never hands it out by itself.")
         return 0
 
     if args.command == "remove":

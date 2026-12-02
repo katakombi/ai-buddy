@@ -4,8 +4,8 @@
   "models": [
     {
       "id": "gemma4",
-      "name": "Gemma 4 31B - gewell (RTX 3090)",
-      "shortName": "Gemma 4 31B",
+      "name": "Gemma-4 31B (gewell@3090)",
+      "shortName": "Gemma-4 31B",
       "baseUrl": "/llm",
       "type": "openai",
       "model": "gemma-4-31b-g32",

@@ -15,7 +15,7 @@
 # HYOA_SLOTS reports gewell's --max-batch in /props, HYOA_CTX overrides the
 # context size reported there (0 derives it from gewell's own KV metrics).
 # Tunables (environment): HYOA_HOST, HYOA_PORT, HYOA_SITE, HYOA_CONFIG,
-#   HYOA_KEYS_FILE, HYOA_INJECT_KEY,
+#   HYOA_KEYS_FILE,
 #   GEWELL_HOST, GEWELL_PORT, HYOA_RESTART_DELAY, HYOA_LOG_DIR
 set -euo pipefail
 
@@ -75,9 +75,6 @@ if [[ "$KEYS_FILE" != "none" ]]; then
     echo "WARNING: no key store at $KEYS_FILE, the api gate stays off." >&2
     echo "         create one: $(dirname "$0")/buddy-keys.py add primary --default" >&2
   fi
-fi
-if [[ "${HYOA_INJECT_KEY:-1}" == "0" ]]; then
-  extra_flags+=(--no-inject-key)
 fi
 
 # Restart loop: a crashed server is replaced after RESTART_DELAY seconds.

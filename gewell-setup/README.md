@@ -62,46 +62,36 @@ Instanz.
 Der Port-Forward von aussen kann also nur die UI treffen. gewell laeuft deshalb
 standardmaessig auf loopback — es hat gar keine Authentifizierung.
 
-## Zugang: API-Keys im Proxy (gewell bleibt unauthentifiziert)
+## Zugang: API-Keys im Proxy (gewell selbst bleibt ohne Auth)
 
-Der Port nach aussen ist 8888, und gewell hat keinerlei Authentifizierung — deshalb
-liegt die Zugangsregel im Proxy. `--keys-file` schaltet einen OpenAI-artigen
-API-Key-Zwang fuer **alle** `/llm`-Aufrufe (auch `/props` und `/v1/models`):
+gewell hat keinerlei Authentifizierung und bindet auf `127.0.0.1:8889`; ans Modell
+kommt nur, wer den Proxy auf 8888 benutzt. Die Seite ist oeffentlich, jeder darf
+sie laden — aber ohne gueltigen Key fragt sie das Modell nicht. Mit `--keys-file`
+verlangt der Proxy jeden `/llm`-Aufruf (auch `/props` und `/v1/models`) mit einem
+OpenAI-artigen Schluessel, `Authorization: Bearer abk_…` oder `x-api-key:`.
+Fehlend oder falsch: `401` mit `code: "invalid_api_key"`.
 
 ```bash
 ./buddy-keys.py list
-./buddy-keys.py add primary --default     # der Key, den der Browser bekommt
-./buddy-keys.py add laptop
-./buddy-keys.py rotate laptop             # alter Key -> naechste Anfrage 401
+./buddy-keys.py add laptop          # pro Geraet oder Person ein eigener Schluessel
+./buddy-keys.py rotate laptop       # alter Key -> ab der naechsten Anfrage 401
 ./buddy-keys.py remove laptop
-./buddy-keys.py show primary              # Wert noch einmal anzeigen
+./buddy-keys.py show laptop         # Wert noch einmal anzeigen
 ```
 
-Schluessel liegen in `/home/holu/ai-buddy/auth/keys.json` (Modus 0600, **nicht in
-git**; Vorlage ist `auth/keys.example.json`). Der Proxy haelt die Datei per
-mtime-Cache, ein `add`/`remove`/`rotate` wirkt also ab der naechsten Anfrage ohne
-Neustart. Akzeptiert wird `Authorization: Bearer abk_…` oder `x-api-key:`.
-Unbekannt oder fehlend -> `401` mit `code: "invalid_api_key"`.
+Der Schluessel wird **einmal pro Geraet von Hand eingetragen**: Einstellungen ->
+Modelle -> "API key" (maskiertes Feld). HyoAI legt ihn im localStorage genau
+dieses Browsers ab (als `lc:config`-Override) und sendet ihn bei jedem API-Aufruf
+mit. Skripte setzen den Header selbst.
 
-Der als `default` markierte Schluessel wird beim Ausliefern von `config.json` in
-alle Modell-Eintraege geschrieben, die keinen `apiKey` haben — die Datei auf der
-Platte bleibt key-frei, im Repo steht gar keiner. HyoAI sendet ihn dann von
-selbst (`lib/api/request.ts` haengt `Authorization: Bearer` an jeden API-Aufruf).
-
-Einordnung, damit niemand sich etwas vormacht: der Sprung ins Browser-Feld ist
-bewusst. Der Default-Key steht im Browser eines jeden, der die Seite laden kann —
-er ist eine **Netz-Huerde** gegen fremde Nutzer, kein Geheimnis gegen den
-eigenen Rechner oder den eigenen Browser. Wer echtes Geheimnis wollen wuerde,
-muesste pro Person eigene Keys mit Login injizieren. Rotieren ist der Weg, wenn
-einer rausgerutscht ist. gewell selbst bleibt auf `127.0.0.1`, ist also ohne den
-Proxy gar nicht erreichbar (`GEWELL_HOST=0.0.0.0` waere der bewusste Bruch).
-
-Der Selbsttest prueft das mit: anonyme Anfrage muss 401 liefern, eine Anfrage mit
-Key 200, und `config.json` muss den Key tragen.
-
-```bash
-AI_BUDDY_KEY=$(./buddy-keys.py show cli) ./smoke-test.py
-```
+Der Proxy liefert nirgends einen Schluessel aus — weder in `config.json` noch in
+ausgeliefertem HTML. Ein Key, den beim Laden der Seite jeder bekommt, ist keine
+Zugangskontrolle, sondern eine Einladung; genau das war der Fehler der ersten
+Version. Der Store liegt in `/home/holu/ai-buddy/auth/keys.json` (Modus 0600,
+**nicht in git**, Vorlage ist `auth/keys.example.json`) und wird per mtime-Cache
+gelesen, ein `add`/`remove`/`rotate` wirkt also ab der naechsten Anfrage ohne
+Neustart. Falls ein Key rausgerutscht ist: `rotate`, dann in den betroffenen
+Geraeten neu eintragen.
 
 ## Selbsttest
 

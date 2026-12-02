@@ -77,17 +77,18 @@ Audits, Wiederholungsmatrix) liegt in `handoff/upstream-issue/`.
 
 ## Sicherheit
 
-gewell bindet auf `127.0.0.1` und hat selbst keine Authentifizierung. Der
-Port nach aussen (8888) ist der Proxy, und der verlangt API-Keys im Stil von
-OpenAI — `Authorization: Bearer abk_…`, verwaltet mit
-`gewell-setup/buddy-keys.py`, gespeichert außerhalb des Repos in `auth/keys.json`
-(Vorlage: `auth/keys.example.json`). Der als Standard markierte Key wird in die
-ausgelieferte `config.json` geschrieben, sodass HyoAI ihn bei jedem API-Aufruf
-automatisch mitschickt.
+Die Web-Oberflaeche auf Port 8888 ist oeffentlich — bewusst, denn ohne Schluessel
+kann, wer die Seite laden kann, das Modell nicht benutzen. Der Proxy verlangt fuer
+jede `/llm`-Anfrage einen API-Key (`Authorization: Bearer abk_…` oder
+`x-api-key:`), sonst `401`. gewell selbst bindet auf `127.0.0.1` und hat keine
+eigene Authentifizierung, ist ohne den Proxy also nicht erreichbar.
 
-Was das nicht leistet: der Standard-Key landet im Browser jedes, der die Seite
-laden kann. Er ist eine Netz-Huerde, kein Geheimnis gegen den eigenen Rechner.
-Einzelne Keys lassen sich einzeln widerrufen (`rotate`, `remove`).
+Keys verwaltet `gewell-setup/buddy-keys.py`; der Store liegt in `auth/keys.json`
+ausserhalb des Repos (Modus 0600, gitignoret, Vorlage `auth/keys.example.json`).
+Der Key wird **nicht** mit der Seite ausgeliefert, sondern pro Geraet einmal in
+HyoAI unter Einstellungen -> Modelle -> API key eingetragen und wandert von dort
+mit. Ohne diese Eintraegung zeigt die UI 401 — das ist der beabsichtigte Zustand
+fremder Besucher.
 
 ## Lizenz
 
