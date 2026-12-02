@@ -418,15 +418,15 @@ DevTools unter Application → Local Storage → `http://<host>:8888`.
 ### Bereitstellungs-Generation (`seedVersion` in der Wurzel)
 
 Die Seed-Regel „was der Nutzer geändert hat, bleibt sein" ist richtig, solange
-der Betreiber nichts ändern will. Für den anderen Fall gibt es eine Zahl — und
-sie steht **neben** `uiDefaults`, nicht darin, weil ein Zwangsdurchlauf auch den
-System-Prompt abdeckt, der in `config.json` ein Wurzelkey ist. Ein Bereich, ein
-Ort zum Nachschlagen:
+der Betreiber nichts ändern will. Für den anderen Fall gibt es eine Zahl, und
+sie steht als **erster Key** in der Datei: Sie gehört zu `config.json` als
+Ganzes und nicht zu einem der Blöcke darunter.
 
 ```json
 // hyoai/config.json
-"seedVersion": 1,
-"uiDefaults": { ... }
+{ "seedVersion": 1,
+  "appName": "AIBuddy",
+  ... }
 ```
 
 Der Proxy legt sie ins Seed-Skript, das Skript speichert sie im Browser unter
