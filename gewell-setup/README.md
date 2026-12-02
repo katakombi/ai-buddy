@@ -374,6 +374,46 @@ Zwei Arten, damit umzugehen — und der Unterschied ist Absicht:
   ein bewusst **geleertes** Feld bleibt leer, es kommt nicht beim nächsten Laden
   zurück (der Marker weiß, was er einmal abgelegt hat).
 
+### Wie der Marker arbeitet
+
+Geeseedete Werte brauchen eine Erinnerung, denn der Vergleich „steht da etwas
+anderes als in config.json?" reicht nicht: dieselbe Abweichung kann heißen „der
+Nutzer hat bewusst umgestellt" oder „der Nutzer hat damit nie etwas zu tun
+gehabt". Die Erinnerung lebt im **Browser**, als drei ganz normale
+`localStorage`-Schlüssel — nicht am Server, nicht im request, nirgends sonst:
+
+| Schlüssel | inhalt |
+|---|---|
+| `lc:buddy-prompt` | der abgelieferte Prompt-Text, oder das Wort `manual` |
+| `lc:buddy-tools` | JSON-Map der abgelieferten Richtlinien, z. B. `{"clock/current_time":"allow"}` |
+| `lc:buddy-settings` | JSON-Map nach `gruppe.feld`, z. B. `{"sampling.topK":20,"penalties.presencePenalty":0}` |
+
+Entscheidend ist, dass der Marker den **abgelieferten Wert** enthält, nicht ein
+„haben wir schon gemacht"-Flag. Damit unterscheidet das Skript pro Eintrag:
+
+- **nie gesetzt** (Marker kennt den Schlüssel nicht) → setzen
+- **gesetzt und nie angefasst** (`wert im browser == wert im marker`) → einer
+  Änderung in `config.json` nachziehen
+- **vom Nutzer geändert** (`wert != marker`) → für immer in Ruhe lassen
+- **vom Nutzer entfernt** (Marker kennt den Schlüssel, das Feld fehlt) → nicht
+  wieder auffüllen
+
+Zwei Dinge, die daraus folgen und die man wissen sollte:
+
+- Marker und Einstellungen gehören zusammen. Fehlt `lc:settings` **komplett**
+  (DevTools → Application → Local Storage → `lc:settings` löschen, der
+  dokumentierte Weg, um die UI zurückzusetzen), gilt der Browser als frisch und
+  alles wird neu geseedet — wofür das Skript *vor* allen Blöcken merkt, ob das
+  Objekt beim Laden vorhanden war, weil ein früher Block es sonst selbst
+  geschrieben hätte.
+- Man kann die Marker von Hand löschen. `lc:buddy-*` entfernen zwingt das Seeden
+  zurück, ohne die eigene UI-Konfiguration anzufassen — nützlich, wenn man eine
+  Änderung in `config.json` übernehmen will, die als „selbst geändert" gilt.
+
+Keiner der Schlüssel verlässt den Rechner; ausgeliefert wird nur das eine
+Skript, das sie liest und schreibt. Ansehen und löschen lassen sie sich in den
+DevTools unter Application → Local Storage → `http://<host>:8888`.
+
 ### Sampling-Defaults (config.json, ohne HyoAI-Quelltext)
 
 Ohne diese Deklaration sendet HyoAI **gar keine** Sampling-Parameter: `DEFAULT_SETTINGS` hält

@@ -220,6 +220,14 @@ der dazugehörige Server-Proxy nach `/home/holu/gewell-setup/`.
       den Proxy, 3 Läufe a 300 Token: 52.0 tok/s mit den Defaults, 50.0 ohne,
       50.0 mit top_k=40. smoke-test.py: 20 Pruefungen, 0 Fehler.
 
+- [x] **Marker fuer fehlende Einstellungen entwertet:** das Seed-Skript
+      beurteilte "lc:settings fehlt" pro Block einzeln, aber der Prompt-Block
+      schreibt das Objekt selbst — die Folgebloecke hielten es damit fuer
+      vorhanden und liessen Sampling und Richtlinien beim dokumentierten Reset
+      (nur lc:settings loeschen) leer. Jetzt wird vor allen Bloecken ein
+      Snapshot gemacht. Fall B der Simulation ist damit korrekt, alle 14
+      Einzelfaelle unveraendert.
+
 ## Discovered Tasks (gefunden und behoben)
 
 - [x] **`/props` im Proxy implementiert** statt Faehigkeiten in `config.json` zu
