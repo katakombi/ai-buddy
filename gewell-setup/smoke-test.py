@@ -237,14 +237,16 @@ def main():
     enabled = (cfg.get("tools") or {}).get("enabledByDefault")
     record("tools default to on", enabled is True, "config.json tools.enabledByDefault=%s" % enabled)
 
-    declared_version = (ui or {}).get("version")
+    # The generation is a root key: a forced pass covers the system prompt too,
+    # and HYOAI keeps that prompt at the root as well.
+    declared_version = cfg.get("seedVersion")
     if declared_version is not None:
         got_version = (seed or {}).get("version")
         record("seed generation is published", got_version == str(declared_version),
                "config.json %s, payload %s" % (declared_version, got_version))
     else:
         record("seed generation is published", (seed or {}).get("version") is None,
-               "config.json declares no generation")
+               "config.json declares no seedVersion")
 
     want_sampling = (ui or {}).get("sampling") or {}
     want_penalties = (ui or {}).get("penalties") or {}

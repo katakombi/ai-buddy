@@ -54,6 +54,11 @@ TOOL_POLICIES = ("ask", "allow", "deny")
 # A generation label: digits, or a short human label such as 2026-12-03-sampling.
 GENERATION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,39}")
 
+# The generation is a root key of config.json, not part of the uiDefaults block,
+# because a forced pass covers the system prompt as well and HYOAI keeps that
+# prompt as a root key too. HYOAI drops unknown root keys without complaining.
+SEED_VERSION_KEY = "seedVersion"
+
 # Sampling and penalty fields as HYOAI stores them (lc:settings groups, camelCase;
 # the transport renames them to the wire names top_k, min_p, repeat_penalty...).
 # Bounds follow the numeric inputs in components/settings/tabs/.
@@ -329,11 +334,41 @@ def inject_system_prompt(body, prompt, only_if_absent=False):
     return json.dumps(payload).encode(), "injected"
 
 
+def read_generation(root, ui):
+    """The deployment generation of config.json, as a string or None.
+
+    A forced pass covers everything the deployment seeds, and the system prompt
+    sits at the config root rather than in the uiDefaults block, so the
+    generation lives at the root too: one scope, one place to edit.
+    """
+    label = SEED_VERSION_KEY
+    value = root.get(label)
+    if value is None and "version" in ui:
+        sys.stderr.write("uiDefaults: version moved to the config root as %s, "
+                         "reading it from there for now\n" % label)
+        value = ui.get("version")
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        sys.stderr.write("%s: ignoring true, use a number or a label\n" % label)
+        return None
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, str):
+        value = value.strip()
+        if GENERATION.fullmatch(value):
+            return value
+        sys.stderr.write("%s: ignoring %r (needs %s)\n" % (label, value, GENERATION.pattern))
+        return None
+    sys.stderr.write("%s: ignoring %r (needs a number or a label)\n" % (label, value))
+    return None
+
+
 def ui_defaults(config_path, _cache={}) :
-    """Read the uiDefaults object of the served config.json. HYOAI itself drops
-    unknown root keys, so skin, locale, theme, the system prompt and the tool
-    policies stay a plain JSON edit; the file is re-read when its mtime
-    changes."""
+    """Read the defaults the proxy seeds into the browser: the uiDefaults object
+    of the served config.json plus the root keys it seeds (the system prompt and
+    the generation). HYOAI itself drops those unknown root keys, so they stay a
+    plain JSON edit; the file is re-read when its mtime changes."""
     try:
         stamp = os.path.getmtime(config_path)
     except OSError:
@@ -347,8 +382,10 @@ def ui_defaults(config_path, _cache={}) :
     except (OSError, ValueError):
         _cache["entry"] = (stamp, "")
         return ""
-    raw = raw.get("uiDefaults") if isinstance(raw, dict) else None
+    root = raw if isinstance(raw, dict) else {}
+    raw = root.get("uiDefaults")
     raw = raw if isinstance(raw, dict) else {}
+    version = read_generation(root, raw)
     # The system prompt is a settings value in HYOAI, so it rides along here
     # although config.json keeps it as a root key.
     prompt = system_prompt(config_path, "")
@@ -396,26 +433,6 @@ def ui_defaults(config_path, _cache={}) :
             seed[group] = values
         elif declared_group:
             sys.stderr.write("uiDefaults %s: nothing usable in %r\n" % (group, declared_group))
-
-    # A deployment generation: bump it in config.json and the next load of every
-    # browser sets everything declared here once, over what it holds. Compared by
-    # inequality rather than order, so reverting to an older value still deploys.
-    version = raw.get("version")
-    if isinstance(version, bool):
-        version = None
-        sys.stderr.write("uiDefaults: ignoring version=true, use a number or a label\n")
-    elif isinstance(version, int):
-        version = str(version)
-    elif isinstance(version, str):
-        version = version.strip()
-        if not GENERATION.fullmatch(version):
-            sys.stderr.write("uiDefaults: ignoring version=%r (needs %s)\n"
-                             % (version, GENERATION.pattern))
-            version = None
-    elif version is not None:
-        sys.stderr.write("uiDefaults: ignoring version=%r (needs a number or a label)\n"
-                         % (version,))
-        version = None
 
     declared = raw.get("tools")
     declared = declared.get("policies") if isinstance(declared, dict) else None

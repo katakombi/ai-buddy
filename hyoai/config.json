@@ -1,5 +1,5 @@
 {
-  "appName": "gewell",
+  "appName": "AIBuddy",
   "defaultModel": "gemma4",
   "models": [
     {
@@ -122,8 +122,8 @@
       }
     ]
   },
+  "seedVersion": 1,
   "uiDefaults": {
-    "version": 1,
     "skin": "warm",
     "lang": "de",
     "theme": "system",

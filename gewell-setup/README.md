@@ -373,7 +373,7 @@ Zwei Arten, damit umzugehen — und der Unterschied ist Absicht:
   Alles Felder, die der Nutzer in der Oberfläche sieht und ändern kann — auch
   ein bewusst **geleertes** Feld bleibt leer, es kommt nicht beim nächsten Laden
   zurück (der Marker weiß, was er einmal abgelegt hat). Einzige Ausnahme: eine
-  neue `uiDefaults.version` (unten) setzt ein einziges Mal über alles hinweg.
+  neue `seedVersion` (unten) setzt ein einziges Mal über alles hinweg.
 
 ### Wie der Marker arbeitet
 
@@ -415,14 +415,18 @@ Keiner der Schlüssel verlässt den Rechner; ausgeliefert wird nur das eine
 Skript, das sie liest und schreibt. Ansehen und löschen lassen sie sich in den
 DevTools unter Application → Local Storage → `http://<host>:8888`.
 
-### Bereitstellungs-Generation (`uiDefaults.version`)
+### Bereitstellungs-Generation (`seedVersion` in der Wurzel)
 
 Die Seed-Regel „was der Nutzer geändert hat, bleibt sein" ist richtig, solange
-der Betreiber nichts ändern will. Für den anderen Fall gibt es eine Zahl:
+der Betreiber nichts ändern will. Für den anderen Fall gibt es eine Zahl — und
+sie steht **neben** `uiDefaults`, nicht darin, weil ein Zwangsdurchlauf auch den
+System-Prompt abdeckt, der in `config.json` ein Wurzelkey ist. Ein Bereich, ein
+Ort zum Nachschlagen:
 
 ```json
 // hyoai/config.json
-"uiDefaults": { "version": 1, ... }
+"seedVersion": 1,
+"uiDefaults": { ... }
 ```
 
 Der Proxy legt sie ins Seed-Skript, das Skript speichert sie im Browser unter
@@ -433,14 +437,15 @@ Der Proxy legt sie ins Seed-Skript, das Skript speichert sie im Browser unter
 | Marker fehlt (erster Besuch) | ganz normal geseedet, Generation gemerkt — **kein** Zwang, ein leerer Browser bekommt ohnehin alles |
 | Marker == deklarierte Generation | normale Seed-Regel, nichts wird übergangen |
 | Marker != deklarierte Generation | **einmaliger Zwangsdurchlauf**: jedes deklarierte Feld wird gesetzt, egal was der Browser hält; danach gilt wieder die normale Regel |
-| `version` fehlt in config.json | kein Zwang, der vorhandene Marker bleibt unangetastet |
+| `seedVersion` fehlt | kein Zwang, der vorhandene Marker bleibt unangetastet |
 
 Verglichen wird auf **Ungleichheit**, nicht auf „größer": auch ein Zurücksetzen
 auf einen früheren Wert wird ausgerollt. Akzeptiert ist eine Ganzzahl oder ein
-kurzes Label (`2026-12-03-sampling`), weil man in der Datei aus der Zahl
+kurzes Label (`"2026-12-03-sampling"`), weil man in der Datei aus der Zahl
 herausliest, *was* geändert wurde. `true`, `1.5`, leer oder Werte mit
 Leerzeichen/41+ Zeichen lehnt der Proxy mit einer Meldung im Log ab —
-stillschweigend eine Generation zu ignorieren wäre die schlechtere Hälfte.
+stillschweigend eine Generation zu ignorieren, die jemand gerade gesetzt hat,
+wäre die schlechtere Hälfte.
 
 Was ein Bump trifft und was nicht:
 
@@ -455,14 +460,18 @@ Was ein Bump trifft und was nicht:
 ist eine ausdrückliche Bereitstellung, und wer sie ausrollt, will dass sie
 ankommt. Für alle übrigen Ladevorgänge gilt `enforce` weiterhin.
 
-Benutzung: Wert in `config.json` erhöhen, nichts neu starten (der Proxy liest
+Benutzung: Zahl in `config.json` erhöhen, nichts neu starten (der Proxy liest
 die Datei bei mtime-Änderung neu), jeder Browser nimmt sie beim nächsten Laden
-mit. Die Prüfung im Selbsttest vergleicht deklarierte und ausgelieferte
-Generation; das Verhalten selbst liegt in der `localStorage`-Simulation
-(`G1`…`G8` plus der zwei `enforce`-Fälle) — unter anderem: Nutzerwert 0.2 bleibt
-bei gleicher Generation, wird beim Bump auf 0.6 ersetzt, die eigene
-`maxTokens: 4000` und die fremde Richtlinie `search/web` überleben beides, und
-eine Änderung *nach* dem Bump überlebt den nächsten Laden.
+mit. Wer stattdessen `version` *in* `uiDefaults` editiert, bekommt im Log
+`version moved to the config root as seedVersion` und wird trotzdem gehört — der
+Wurzelkey gewinnt, wenn beide da sind.
+
+Der Selbsttest vergleicht deklarierte und ausgelieferte Generation; das
+Verhalten selbst liegt in der `localStorage`-Simulation (`G1`…`G8` plus der zwei
+`enforce`-Fälle) — unter anderem: Nutzerwert 0.2 bleibt bei gleicher Generation,
+wird beim Bump auf 0.6 ersetzt, die eigene `maxTokens: 4000` und die fremde
+Richtlinie `search/web` überleben beides, und eine Änderung *nach* dem Bump
+überlebt den nächsten Laden.
 
 Ein versehentliches Dauer-Reseed, wie es ein URL-Schalter ausgelöst hätte, ist
 dadurch ausgeschlossen: Die Generation steht nur in der Datei, und ein Laden mit

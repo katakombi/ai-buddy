@@ -241,6 +241,13 @@ der dazugehörige Server-Proxy nach `/home/holu/gewell-setup/`.
       Acht Faelle plus zwei enforce-Faelle simuliert, smoke-test.py prueft die
       ausgelieferte Generation: 21 Pruefungen, 0 Fehler.
 
+- [x] **`seedVersion` in die config-Wurzel verschoben:** die Generation stand in
+      `uiDefaults`, deckt aber mit dem System-Prompt ein Feld ab, das in
+      config.json ein Wurzelkey ist — ein Bereich, der weiter reicht als sein
+      Platz, warf mehr Fragen auf als er sparete. Wurzelkey gewinnt; wer
+      `uiDefaults.version` editiert, bekommt eine Warnung im Log und wird weiter
+      gehoert. Der Wert bleibt 1, existierende Browser sehen darin keinen Bump.
+
 ## Discovered Tasks (gefunden und behoben)
 
 - [x] **`/props` im Proxy implementiert** statt Faehigkeiten in `config.json` zu
