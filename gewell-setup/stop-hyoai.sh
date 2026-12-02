@@ -36,7 +36,10 @@ stop_pid "hyoai server" "$CHILD_PIDFILE"
 # interpreter plus the absolute script path: an unanchored name match also hits
 # any shell whose command line merely mentions the file (which killed the
 # caller's own shell once), so anchoring is what keeps this safe.
-PATTERN='^python3 /home/holu/gewell-setup/hyoai-serve\.py'
+# The directory is resolved with a physical pwd, exactly like start-hyoai.sh
+# does, so both scripts agree even when this file is invoked through a symlink.
+SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
+PATTERN="^python3 ${SELF_DIR//./\.}/hyoai-serve\.py"
 leftover=$(pgrep -f "$PATTERN" || true)
 if [[ -n "$leftover" ]]; then
   echo "fallback: killing leftover hyoai-serve processes: $leftover"

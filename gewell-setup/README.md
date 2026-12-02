@@ -14,9 +14,42 @@ Karte: **RTX 3090 #1** · Endpunkt: **`http://<host>:8889/v1`** (ohne Auth)
 | Modell-Bundle | `/home/holu/models/gewell/gemma4-31b-g32/` (`weights.gwt` 20 231 729 152 B, `vision.safetensors` 603 492 576 B) |
 | MTP-Assistent (W8) | `/home/holu/models/gewell/gemma4-31b-assistant-w8/model.safetensors` |
 | cuDNN-Runtime (nur Build/Audio-Turm) | `/home/holu/gewell-0.3.0/.venv/lib/python3.14/site-packages/nvidia/cudnn/lib` |
-| Skripte | `/home/holu/gewell-setup/` |
-| Chat-UI (HYOAI) | `/home/holu/hyoai` (Build: `out/`), served auf `0.0.0.0:4118` |
+| Skripte (verbindlich, Git) | `/home/holu/ai-buddy/gewell-setup/` — Repo `katakombi/ai-buddy` |
+| Skripte (Kompatibilitaetspfad) | `/home/holu/gewell-setup/` ist ein Symlink darauf |
+| Chat-UI (HYOAI) | `/home/holu/hyoai` (Build: `out/`), served auf `0.0.0.0:$HYOA_PORT` (Standard **8888**) |
 | Logs | `/home/holu/logs/gewell-server-*.log`, `gewell-metrics-*.csv`, `gewell-perf-*.md`, `gewell-mtp-stats-*.jsonl` |
+
+## Wo die Dateien wirklich liegen (Git)
+
+Alles Betriebseigene liegt im Repo **`katakombi/ai-buddy`** (public), Arbeits-
+verzeichnis `/home/holu/ai-buddy`, Branch `main`. Diese Skriptmappe ist der
+Unterordner `gewell-setup/` davon; `/home/holu/gewell-setup` ist nur ein
+Symlink darauf, damit alle bestehenden Pfade, PID-Dateien und Log-Zeilen
+unveraendert bleiben.
+
+| verbindliche Datei | Symlink darauf |
+|---|---|
+| `/home/holu/ai-buddy/gewell-setup/…` | `/home/holu/gewell-setup` |
+| `/home/holu/ai-buddy/hyoai/config.json` | `/home/holu/hyoai/public/config.json` |
+
+Damit gibt es genau eine `config.json`; sie wird ohne Neubauen gelesen
+(`hyoai-serve.py` liefert sie `no-store`). Der HyoAI-Quelltext liegt separat in
+`/home/holu/hyoai` (Fork `katakombi/hyoai`, Upstream `zenetys/hyoai`); die
+deutsche Lokalisierung ist als PR #7 upstream und zusätzlich als
+`ai-buddy/hyoai/patches/german-locale.patch` abgelegt.
+
+Aendern und nachziehen:
+
+```bash
+cd /home/holu/ai-buddy
+git status --short && git diff            # vor jedem Eingriff
+git add -A && git commit -m "…" && git push
+```
+
+Beide Startskripte loesen ihren eigenen Ordner ueber `dirname $0`, funktionieren
+also aus jeder Lage. Die Stopp-Skripte erkennen laufende Prozesse an dem Pfad,
+aus dem sie selbst gestartet wurden — beide Startarten zeigen daher auf dieselbe
+Instanz.
 
 ## Bedienen
 

@@ -175,6 +175,12 @@ der dazugehörige Server-Proxy nach `/home/holu/gewell-setup/`.
       Proben (Startlog, /llm/props, KV-Metriken) und der sm_86-Fallstudie.
       Patch auf frischem HyoAI-Clone (a6c12c9) verifiziert.
 
+- [x] **Konsolidierung: Repo `katakombi/ai-buddy` (public):**
+      gewell-setup ist Unterordner davon, /home/holu/gewell-setup ist Symlink,
+      hyoai/public/config.json zeigt auf ai-buddy/hyoai/config.json, globale
+      Git-Identitaet gesetzt, stop-hyoai.sh loest den eigenen Pfad statt ihn
+      hartzukodieren. Deutsche Lokalisierung upstream als PR zenetys/hyoai#7.
+
 ## Discovered Tasks (gefunden und behoben)
 
 - [x] **`/props` im Proxy implementiert** statt Faehigkeiten in `config.json` zu
