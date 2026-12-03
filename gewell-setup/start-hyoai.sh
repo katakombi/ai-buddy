@@ -14,6 +14,8 @@
 # on a 5.5 s answer. Set it to 20 to try the even rhythm.
 # HYOA_SLOTS reports gewell's --max-batch in /props, HYOA_CTX overrides the
 # context size reported there (0 derives it from gewell's own KV metrics).
+# HYOA_AUDIO reports audio input in /props although gewell cannot handle it, to
+# try the audio attachment UI (HYOA_AUDIO=0 for the truthful answer).
 # Tunables (environment): HYOA_HOST, HYOA_PORT, HYOA_SITE, HYOA_CONFIG,
 #   HYOA_KEYS_FILE,
 #   GEWELL_HOST, GEWELL_PORT, HYOA_RESTART_DELAY, HYOA_LOG_DIR
@@ -61,6 +63,15 @@ fi
 extra_flags=()
 if [[ "${HYOA_SYSTEM_PROMPT_IF_ABSENT:-0}" == "1" ]]; then
   extra_flags+=(--system-prompt-if-absent)
+fi
+
+# HYOA_AUDIO reports audio input in /props. gewell has no audio path at all, so
+# this is a deliberate lie to open the audio entry of the chat UI: HyoAI then
+# sends a base64 input_audio part and gewell answers with an error. That is the
+# honest end of a model that cannot listen, and it is what makes the button
+# testable. HYOA_AUDIO=0 reports the truth again.
+if [[ "${HYOA_AUDIO:-1}" != "0" ]]; then
+  extra_flags+=(--audio)
 fi
 
 # Api keys gate the /llm API for anyone reaching this port from outside. The

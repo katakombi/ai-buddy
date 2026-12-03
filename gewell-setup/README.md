@@ -306,6 +306,35 @@ Der Proxy meldet die jeweils laufende Zahl in `/props` — nach jeder Änderung 
 `GEWELL_KV_GPU_MIB` zeigt die UI also den neuen Kontext, ohne dass etwas an der
 Konfiguration der UI geändert werden muss.
 
+### Was der Proxy in `/props` meldet — und wo er bewusst lügt
+
+HyoAI fragt Attachments, Werkzeuge und Kontextgröße nicht in `config.json` ab,
+sondern am laufenden Endpunkt (`GET /props`, entschieden wird über
+`runtimeProps: true` im Modell-Entry, nicht über `type`):
+
+| gemeldet | woher | folge in der UI |
+|---|---|---|
+| `n_ctx` | aus gewells KV-Metrik gerechnet | Kontextbalken und Chunking gegen die echte Zahl |
+| `total_slots` | `HYOA_SLOTS` | nebenlaufige Anfragen |
+| `chat_template_caps.supports_tool_calls` | fest `true` | Werkzeug-Auswahl an (gewell hat kein Chat-Template über HTTP) |
+| `modalities.vision` | Standard `true`, `--no-vision` aus | Bild-Anhänger |
+| `modalities.audio` | **Standard `true`, obwohl gewell kein Audio kann** | Mikrofon- und Audio-Anhänger |
+
+Das Audio-Feld ist eine ausgemachte Lüge, damit die Oberfläche damit zu
+probieren ist: HyoAI schickt dann einen Base64-`input_audio`-Teil, und gewell
+antwortet darauf
+
+```
+http 400  {"error":{"code":"invalid_parameter",
+           "message":"messages[0].content[1] must be a text part",...}}
+```
+
+Der Request geht also kaputt, der Server bleibt gesund. Aus mit
+`HYOA_AUDIO=0` im Startskript (Argument, also einmal `stop-hyoai.sh` und
+`start-hyoai.sh`). Der Startbanner druckt die Zeile
+`/props: ctx=… vision=True audio=True tools=True slots=1`, damit in den Logs
+sieht, ob gelogen wird.
+
 ### `--kv-cache-cpu-mib` (Host-Prefix-Cache, Standard 0 = aus)
 
 Das ist **nicht** der Kontext, sondern die **kalte Stufe des Prefix-Caches in

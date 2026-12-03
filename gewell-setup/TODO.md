@@ -71,7 +71,13 @@ der dazugehörige Server-Proxy nach `/home/holu/gewell-setup/`.
 - [x] Bild-Request über den Proxy (Base64-JPEG, wie beim gewell-Test) → ~283 Prompt-Tokens
 - [x] `clock`-Tool: in der UI aktivieren und Genehmigungsdurchlauf testen
       (läuft im Browser, braucht keine Server-Unterstützung); Anleitung notieren
-- [ ] Browser-Check durch dich: `http://<ip>:4118`, Modell wählbar, Bilder hochladbar
+- [ ] Browser-Check durch dich: `http://<ip>:8888`, Modell wählbar, Bilder hochladbar
+- [ ] Audio-Anhang in der UI durchprobieren (der Proxy meldet Audio seit heute; gewell
+      antwortet auf den `input_audio`-Teil mit HTTP 400 `must be a text part`)
+- [ ] Rauchtest-Lücke: der Test schickt seine Parameter selbst, übersetzt also nicht
+      über HyoAIs `buildChatBody`. Genau dadurch ist der `type`-Irrtum durch
+      (`top_k`/`min_p`/`repeat_penalty` fielen nie raus). Ein Request, der die
+      Feldnamen der Webui benutzt, wäre der eigentliche Test
 
 ### 5. Doku
 
@@ -81,6 +87,14 @@ der dazugehörige Server-Proxy nach `/home/holu/gewell-setup/`.
 - [x] `TODO.md`-Ergebnisse und gemessene Werte nachtragen
 
 ## Ergebnisse (ausgeführt)
+
+- [x] **Audio-Cap in `/props` vorgetäuscht:** `HYOA_AUDIO` (Standard an) gibt
+      `--audio` ans Startskript, der Proxy meldet `modalities.audio: true`, die UI
+      zeigt den Audio-Anhänger. gewell kann kein Audio und lehnt den Base64-
+      `input_audio`-Teil mit HTTP 400 `messages[0].content[1] must be a text part`
+      ab — Request kaputt, Server gesund. Bewusst eine Lüge, deshalb steht sie im
+      Startbanner (`/props: … audio=True`) und in der Doku.
+
 
 - [x] **npm 9.2.0 (Distro) kann nicht installieren**: Abbruch mit
       `Cannot read properties of null (reading 'edgesOut')` beim
