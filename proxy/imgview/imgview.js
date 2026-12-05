@@ -16,7 +16,16 @@
         close: "Close",
         download: "Download",
         openImage: "Open generated image",
-        placeholder: "Placeholder image (stub)"
+        placeholder: "Placeholder image (stub)",
+        pending: "Generating...",
+        failed: "Generation failed",
+        timeout: "Timed out waiting for the image",
+        phase_idle_wait: "Waiting for the LLM model to become free...",
+        phase_shrink: "Freeing video memory...",
+        phase_start: "Starting the image studio...",
+        phase_generate: "Generating image...",
+        phase_copy: "Saving the image...",
+        phase_restore: "Restoring video memory..."
     };
 
     var script = document.currentScript ||
@@ -48,6 +57,8 @@
 
     var overlay = null;
     var currentHref = null;
+    var pollTimer = null;
+    var pollingId = null;
 
     function ensureStyle() {
         if (document.getElementById("aib-imgview-style")) return;
@@ -65,39 +76,106 @@
             "border-radius:8px;border:1px solid var(--border, #555);cursor:pointer;" +
             "background:var(--secondary, #333);color:var(--secondary-foreground, #eee);" +
             "text-decoration:none;}" +
-            ".aib-img-bar a:hover,.aib-img-bar button:hover{filter:brightness(1.15);}";
+            ".aib-img-bar a:hover,.aib-img-bar button:hover{filter:brightness(1.15);}" +
+            ".aib-img-status{color:#eee;font-size:14px;padding:16px 20px;text-align:" +
+            "center;min-width:240px;max-width:70vw;}";
         document.head.appendChild(style);
     }
 
-    function renderOverlay() {
+    function phaseText(job) {
+        var key = "phase_" + (job && job.phase ? job.phase : "");
+        if (STRINGS[key]) return STRINGS[key];
+        return STRINGS.pending;
+    }
+
+    function renderOverlay(job) {
         if (!overlay || !currentHref) return;
         overlay.textContent = "";
         var box = document.createElement("div");
         box.className = "aib-img-box";
-        var img = document.createElement("img");
-        img.src = currentHref;
-        img.alt = STRINGS.placeholder;
+        var ready = !job || job.status === "done";
+        if (ready) {
+            var img = document.createElement("img");
+            img.src = (job && job.url) || currentHref;
+            img.alt = STRINGS.placeholder;
+            box.appendChild(img);
+        } else {
+            var status = document.createElement("div");
+            status.className = "aib-img-status";
+            status.textContent = job.status === "failed"
+                ? STRINGS.failed + (job.error ? ": " + job.error : "")
+                : phaseText(job);
+            box.appendChild(status);
+        }
         var bar = document.createElement("div");
         bar.className = "aib-img-bar";
-        var download = document.createElement("a");
-        download.href = currentHref + (currentHref.indexOf("?") === -1 ? "?" : "&") +
-            "download=1";
-        download.download = "";
-        download.textContent = STRINGS.download;
+        if (ready) {
+            var download = document.createElement("a");
+            download.href = currentHref + (currentHref.indexOf("?") === -1 ? "?" : "&") +
+                "download=1";
+            download.download = "";
+            download.textContent = STRINGS.download;
+            bar.appendChild(download);
+        }
         var close = document.createElement("button");
         close.type = "button";
         close.textContent = STRINGS.close;
         close.addEventListener("click", closeLightbox);
-        bar.appendChild(download);
         bar.appendChild(close);
-        box.appendChild(img);
         box.appendChild(bar);
         overlay.appendChild(box);
         overlay.setAttribute("aria-label", STRINGS.openImage);
     }
 
+    function stopPolling() {
+        if (pollTimer) {
+            clearTimeout(pollTimer);
+            pollTimer = null;
+        }
+        pollingId = null;
+    }
+
+    function startPolling(jobId) {
+        stopPolling();
+        pollingId = jobId;
+        var polls = 0;
+        var tick = function () {
+            pollTimer = null;
+            fetch("/img/" + jobId + ".json", {cache: "no-store"}).then(function (resp) {
+                if (!resp.ok) return null;
+                return resp.json();
+            }).then(function (job) {
+                if (pollingId !== jobId || !overlay) return;
+                if (!job) {
+                    renderOverlay(null);
+                    return;
+                }
+                renderOverlay(job);
+                if (job.status === "done" || job.status === "failed") {
+                    stopPolling();
+                    return;
+                }
+                polls += 1;
+                if (polls > 240) {
+                    job.status = "failed";
+                    job.error = STRINGS.timeout;
+                    renderOverlay(job);
+                    stopPolling();
+                    return;
+                }
+                pollTimer = setTimeout(tick, 3000);
+            }).catch(function () {
+                if (pollingId !== jobId || !overlay) return;
+                polls += 1;
+                if (polls <= 240) pollTimer = setTimeout(tick, 3000);
+            });
+        };
+        pollTimer = setTimeout(tick, 3000);
+    }
+
     function openLightbox(href) {
         ensureStyle();
+        stopPolling();
         currentHref = href;
         if (!overlay) {
             overlay = document.createElement("div");
@@ -107,10 +185,33 @@
             });
             document.body.appendChild(overlay);
         }
-        renderOverlay();
+        var match = href.match(/\/img\/([A-Za-z0-9._-]+?)\.png/);
+        var jobId = match ? match[1] : null;
+        if (!jobId) {
+            renderOverlay(null);
+            return;
+        }
+        renderOverlay({status: "pending", phase: "queued"});
+        fetch("/img/" + jobId + ".json", {cache: "no-store"}).then(function (resp) {
+            if (!resp.ok) return null;
+            return resp.json();
+        }).then(function (job) {
+            if (!overlay || !currentHref) return;
+            if (!job) {
+                renderOverlay(null);
+                return;
+            }
+            renderOverlay(job);
+            if (job.status !== "done" && job.status !== "failed") {
+                startPolling(jobId);
+            }
+        }).catch(function () {
+            if (overlay && currentHref) renderOverlay(null);
+        });
     }
 
     function closeLightbox() {
+        stopPolling();
         currentHref = null;
         if (overlay && overlay.parentNode) overlay.parentNode.removeChild(overlay);
     }

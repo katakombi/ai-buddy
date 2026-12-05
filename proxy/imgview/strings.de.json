@@ -3,5 +3,14 @@
     "close": "Schließen",
     "download": "Herunterladen",
     "openImage": "Generiertes Bild öffnen",
-    "placeholder": "Platzhalter-Bild (Stub)"
+    "placeholder": "Platzhalter-Bild (Stub)",
+    "pending": "Wird gerade erzeugt…",
+    "failed": "Generierung fehlgeschlagen",
+    "timeout": "Zeitüberschreitung beim Warten auf das Bild",
+    "phase_idle_wait": "Warte, bis das LLM-Modell frei ist…",
+    "phase_shrink": "Gebe Video-Speicher frei…",
+    "phase_start": "Starte das Bildstudio…",
+    "phase_generate": "Erzeuge Bild…",
+    "phase_copy": "Sichere das Bild…",
+    "phase_restore": "Stelle den Video-Speicher wieder her…"
 }

@@ -21,7 +21,7 @@
 # /asr route and /mic assets, and enables attachment transcription.
 # Tunables (environment): HYOA_HOST, HYOA_PORT, HYOA_SITE, HYOA_CONFIG,
 #   HYOA_KEYS_FILE, HYOA_MIC, HYOA_ASR_URL, HYOA_MIC_MAX_SECONDS,
-#   HYOA_IMAGE_GEN,
+#   HYOA_IMAGE_GEN, HYOA_IMAGE_BACKEND,
 #   GEWELL_HOST, GEWELL_PORT, HYOA_RESTART_DELAY, HYOA_LOG_DIR
 set -euo pipefail
 
@@ -87,12 +87,15 @@ if [[ "${HYOA_MIC:-1}" != "0" ]]; then
                 --mic-max-seconds "${HYOA_MIC_MAX_SECONDS:-60}")
 fi
 
-# Image generation stub: the proxy exposes the generate_image tool over MCP at
-# /mcp and injects the lightbox viewer for /img links. The frontend picks the
-# tool up through the mcp.servers entry of config.json pointing at /mcp.
+# Image generation: the proxy exposes the generate_image tool over MCP at /mcp
+# and injects the lightbox viewer for /img links. The frontend picks the tool
+# up through the mcp.servers entry of config.json pointing at /mcp. The flux
+# backend orchestrates the strata elastic VRAM around each image (see fluxctl
+# .py); HYOA_IMAGE_BACKEND=stub falls back to the placeholder image, and
 # HYOA_IMAGE_GEN=0 rolls the whole feature back.
 if [[ "${HYOA_IMAGE_GEN:-1}" != "0" ]]; then
   extra_flags+=(--image-gen)
+  extra_flags+=(--image-backend "${HYOA_IMAGE_BACKEND:-flux}")
 fi
 
 # Api keys gate the /llm API for anyone reaching this port from outside. The

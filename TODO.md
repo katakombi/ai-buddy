@@ -1,97 +1,110 @@
-# Plan: Bildgenerierung als asynchroner Tool-Call (Stub) — MCP im Proxy
+# Plan: Flux-3-Klein anbinden — echter Bildgenerator mit VRAM-Orchestrierung
 
-Stand 2026-12-05. Ersetzt den Abschluss-Plan des Mic-Buttons (deren Historie
-liegt in `git log` und im README; alle Mic-Arbeiten sind abgeschlossen und live).
+Stand 2026-12-05. Ersetzt den Stub-Plan (Zeilen aller Stub-Arbeiten sind
+abgeschlossen; Historie in `git log` und README).
 
 ## Ziel
 
-Ein Bild-Tool, das der Modell-Antworten per Tool-Call auslöst. Vor der echten
-Anbindung liefert jeder Tool-Call ein **Stub-Bild** aus. Das Tool nimmt eine
-normale Chatanfrage an — inklusive Bild-Input — damit die spätere echte
-Anbindung (Chat-Request mit `image_url`-Parts) nur den Stub ersetzt.
+`generate_image` liefert echte Bilder statt des Stubs: Anbindung des
+flux3-klein-Servers auf gpu25 (`/home/holu/flux3-klein/flux3-klein-studio`),
+mit VRAM-Orchestrierung über stratas elastic-VRAM-Mechanismus. Vor der
+Generierung wird stratas VRAM-Bedarf gesenkt, damit ≥ 10 GB frei sind; nach
+der Generierung stoppt der Dienst und strata bekommt sein VRAM zurück.
 
-## Festgelegte Entscheidungen (2026-12-05)
+## Findings (2026-12-05, gpu25)
 
-- **Route:** Minimal-MCP-Server im Proxy unter `/mcp` (same-origin, relativer Pfad
-  im HyoAI-Config-Block `mcp.servers`). HyoAI-Quelltext bleibt unangetastet;
-  der eingebauten MCP-Client (`lib/mcp`, `@modelcontextprotocol/sdk`) listet
-  und ruft das Tool über die eigene Tool-UI auf (Approval nach Policy).
-- **Bild-Ansicht:** injiziertes Skript wie `mic.js`: Klicks auf Links zu
-  `/img/*` öffnen eine Lightbox mit dem Bild **und Download-Button**.
-- **Async-Muster:** blockierender MCP-Call mit Live-Tool-UI (Runner-Limit 60 s);
-  im Proxy liegt die Job-Struktur schon vor, damit später ein echter Generator
-  nur den Stub ersetzt.
-- **Sprachregel:** Proxy-Code, Logs, Fehlermeldungen englisch; UI-Texte des
-  Viewers über Locale-Katalog `strings.de.json` (deutsche Oberfläche).
-- **Rollen:** nur Kopien und additions; nichts löschen, HyoAI nicht anfassen;
-  Rollback über Flag und Config-Eintrag.
+- **strata:** läuft mit `--vram-elastic` (Profile
+  `launch-qwen4-35b-moe-ud-iq4_xs-256k`, Port 8890). Engine-Hilfe: der Befehl
+  `VRAM <reserve_mib>` (`POST /v1/vram`) gibt VRAM zwischen Requests an andere
+  Programme zurück und nimmt es später wieder zurück. Ist-Zustand via
+  `GET /metrics`: `engine.vram.reserve_mib=512`, `expert_cache_mib≈15872`,
+  `vram_free_mib≈1013`; `live.state` zeigt ob gerade generiert wird.
+  API-Key liegt in `~/.local/state/strata/launch/<profile>.json` (`api_key`)
+  und wird zur Laufzeit gelesen, nie hardcodiert.
+- **flux3-klein-studio:** `run.sh` startet uvicorn (`app:app`) auf
+  `KLEIN_PORT` (Default 7864, `KLEIN_HOST` Default 127.0.0.1). Asynchrone
+  Job-API: `POST /api/generate` (multipart: `prompt`, optional `image` ×8,
+  `width`/`height` Default 768 — über 1024×1024 greift ein 10-GiB-Limit,
+  `seed`, `upsample` Default true, `steps`), `GET /api/jobs/<id>` mit
+  `queued/upsampling/switching/loading/encoding/generating/done/error/cancelled`
+  und `image_url` bei Done; dazu `POST /api/unload`, `GET /api/health`.
+- **VRAM-Bedarf:** Peak ~7,8 GiB bei 1024×1024 (8-GiB-Allocator-Limit),
+  ~8,2 GiB bei 2K (10-GiB-Limit) — passt zum geforderten ≥-10-GB-Fenster.
+  Prompt-Upsampler standardmäßig an (`auto`: externer LLM-Server via
+  `KLEIN_PROMPT_LLM_URLS` oder lokales gemma-4-E4B via llama.cpp, GPU nur bei
+  ausreichend freiem VRAM, sonst CPU).
+- **HyoAI-Limit:** Tool-Runner 60 s pro Call — ein echtes Bild (Studio-Cold-Start
+  + Upsampler + Generierung + strata-Restore) dauert länger; der Call kann also
+  nicht mehr blockieren. Neues Muster: Job sofort zurückgeben, Hintergrund-
+  Orchestrierung, Viewer pollt den Job-Status.
 
-## Phase 1 — MCP-Server im Proxy
+## Geplante Architektur
 
-- [x] Handgeschriebener Streamable-HTTP-JSON-RPC-Endpunkt `POST /mcp` im
-      Proxy (stdlib-only, wie der Rest): `initialize` (Protocol-Version des
-      Clients spiegeln, wenn supported, sonst `2025-03-26`), `notifications/initialized`,
-      `tools/list`, `tools/call`; `Mcp-Session-Id` vergeben und prüfen;
-      `GET /mcp` antwortet 405 (kein Server-Stream, spec-konform),
-      `DELETE /mcp` beendet die Session.
-- [x] Tool `generate_image`: `inputSchema` mit `prompt` (string, required) und
-      optionalem Bild-Input (`image`: `{data}` Base64/Data-URL oder `{url}`),
-      damit die Anfrage-Form einer Chatanfrage entspricht; Description englisch.
-- [x] Job-Struktur: pro Call ein Job-Record (`id`, `prompt`, `image`, `created`,
-      `status`, `url`); Stub-Handler schließt Jobs sofort ab; Tool-Result-Text
-      enthält Markdown-Bildlink auf `/img/<id>.png` (damit Modell und UI den
-      Pfad sehen) plus Kurzbeschreibung.
-- [x] `/mcp` bleibt ohne Key-Gate: MCP-Header würden im Browser ausgeliefert
-      und könnten keinen geheimen Key tragen; der Stub ist harmlos. Für einen
-      echten Generator später Rate-Limit oder Session-Token — dokumentiert.
+1. **Orchestrierung im Proxy** (stdlib-only, wie der Rest): ein Orchestrator-
+   Modul (`proxy/fluxctl.py`) mit den Schritten strata-idle-warten → strata
+   verkleinern (`POST /v1/vram`, Ziel ≥ 10 GB frei, Readback-Verifikation) →
+   Studio als Subprocess starten (`run.sh`, eigenes `KLEIN_PORT`,
+   `CUDA_VISIBLE_DEVICES=0`) → Health-Poll → `POST /api/generate` →
+   Job-Poll → Bildbytes aus `image_url` in den Proxy-Bildordner kopieren →
+   Studio stoppen → strata-Reserve wiederherstellen (immer, auch bei Fehlern).
+2. **Backend-Umschaltung:** Flag `--image-backend stub|flux` (flux als Ziel,
+   stub als Fallback/Rollback; `HYOA_IMAGE_BACKEND` in `start-hyoai.sh`).
+   Tool-Result-Text bei flux: Job-ID + Link + Hinweis „wird gerade erzeugt".
+3. **Job-Status-Route:** `GET /img/<id>.json` liefert Status/Phase/Fehler für
+   Poller; `GET /img/<id>.png` liefert solange 404/Platzhalter bis Done.
+4. **Viewer-Polling:** `imgview.js` pollt beim Öffnen einespending Jobs
+   `/img/<id>.json` und zeigt Fortschritt (deutsche Texte über
+   `strings.de.json`), nach Done Bild + Download.
+5. **Sicherheit:** genau ein Bild-Job zur Zeit (Lock); strata nur zwischen
+   Requests verkleinern (`live.state`-Gate mit Timeout); Reserve nie unter das
+   Arbeitsminimum von strata; `finally`-Restore; Timeouts für alle Warte-
+   schleifen; nichts auf gpu25 löschen.
 
-## Phase 2 — Stub-Bild und `/img`-Route
+## Phasen
 
-- [x] Statisches Stub-PNG im Repo (`proxy/img/stub.png`, reiner-Python-PNG-Writer
-      erzeugt, ~512×512 Muster), damit keine Binärquelle nachziehen muss.
-- [x] Route `GET /img/<id>.png` im Proxy: liefert das Stub-PNG inline;
-      `?download=1` setzt `Content-Disposition: attachment` (Download).
-- [x] Bekannte-ID-Prüfung gegen die Job-Liste (fremde IDs: 404).
+### Phase 1 — Orchestrierungs-Modul
+- [x] `proxy/fluxctl.py`: strata-Metrics-Client (Key aus Launch-JSON), Idle-
+      Gate, `vram set/restore` mit Verifikation, Studio-Start/-Stop als
+      Subprocess, Generate/Job-Poll, Bild-Kopie; englische Logs/Fehler.
+- [x] Unit-Test-artige Checks gegen die Live-Dienste im Idle-Fenster
+      (Metrics lesen; Reserve setzen/zuücksetzen — bewusst und dokumentiert).
 
-## Phase 3 — Injizierter Bild-Viewer
+### Phase 2 — MCP-Tool-Backend flux
+- [x] `generate_image`-Job-Record um Backend-Felder erweitern (`backend`,
+      `phase`, `studio_job`, `seed`, `error`); Tool-Call startet Orchestrator-
+      Thread und antwortet sofort mit Link + Status-JSON-Pfad.
+- [x] Bild-Input aus dem Tool-Schema (`image.data`/`image.url`) als
+      Multipart-Dateieingabe an `/api/generate` durchreichen.
 
-- [x] `proxy/imgview/imgview.js` (dependency-frei, wie `mic.js`): delegierter
-      Klick-Listener für `a[href*="/img/"]`, `preventDefault`, Lightbox aus
-      eigenem DOM (Overlay `z-60+` über Radix-Dialogen, `<img>` + Download-Link
-      + Schließen-Button, ESC und Backdrop-Klick schließen).
-- [x] `proxy/imgview/strings.de.json` als Locale-Katalog (Viewer-Texte deutsch,
-      englische Fallbacks im Skript), geladen relativ zur eigenen `script.src`.
-- [x] Injection über `inject_defaults` hinter neuem Flag `--image-gen`
-      (`<script src="/imgview/imgview.js" defer ...>`), Whitelist für
-      `/imgview/*` analog `/mic/*`.
+### Phase 3 — Status-Route und Viewer-Polling
+- [x] `GET /img/<id>.json` (Status/Phase/seed/error/finished).
+- [x] `imgview.js`: Poll-Schleife mit Fortschritts-Text, Download erst bei
+      Done; `strings.de.json`-Schlüssel ergänzen (deutsche UI-Texte).
 
-## Phase 4 — Flags, Config, Deploy
+### Phase 4 — Flags, Deploy
+- [x] `--image-backend` (Default flux nach Freigabe), `HYOA_IMAGE_BACKEND`
+      Rollback in `start-hyoai.sh`; Studio-Port/Verzeichnis als Flags.
+- [x] Deploy nach gpu25 (rsync, Proxy-Neustart), Smoke-Test-Erweiterung.
 
-- [x] Proxy-Flags: `--image-gen` (Default an), `--image-dir` (Stub-Quelle);
-      `start-hyoai.sh`: `HYOA_IMAGE_GEN` (Rollback `=0`).
-- [x] Lokaler `config/config.json`-Spiegel bekommt den Operator-Eintrag
-      `{"mcp": {"servers": [{"id": "images", "label": "Image generation", "url": "/mcp", "enabled": true}]}}`
-      (Data, kein Code); Push nach gpu25 per `sync-to-gpu25.sh --with-live-config`.
-- [x] Deploy: `proxy/` (inkl. `img/`, `imgview/`) + Config nach gpu25, Proxy-Neustart.
+### Phase 5 — Tests, Doku, Commit
+- [x] Smoke-Test: Backend-Flag, Job-JSON, Stub-Fallback weiterhin grün.
+- [x] E2E: echte Generierung im Chat (Tool-Call → Link → Lightbox zeigt
+      Fortschritt → fertiges Bild + Download); Screenshot.
+- [x] README-Abschnitt „Flux-3-Klein (echte Generierung)" inkl. VRAM-
+      Orchestrierung, Rollback und Hinweis auf strata-Verhalten im Fenster.
+- [x] Commit auf `main`.
 
-## Phase 5 — Tests, Doku, Commit
+## Festgelegte Entscheidungen (2026-12-05, Chat)
 
-- [x] `smoke-test.py`: `/mcp` initialize → tools/list (Tool `generate_image`)
-      → tools/call (Stub-Link im Result), `GET /img/<id>.png` 200 mit Bild-Typ,
-      Download-Variante mit `Content-Disposition`, Injection-Tag sichtbar.
-- [x] Headless-E2E auf gpu25: Policy des Tools auf `allow` (localStorage),
-      Chat-Anfrage mit Bild-Bit → Modell ruft Tool → Tool-UI zeigt Call →
-      Lightbox zeigt Stub-Bild mit Download-Button (Screenshot).
-- [x] README-Abschnitt „Bildgenerierung (Stub)" inkl. Rollback und Hinweis
-      „/mcp öffentlich, später absichern".
-- [x] Commit auf `main`; offene Punkte (echter Generator, Key-Absicherung,
-      Job-Polling bei langsamen Generierungen) als TODO-Notizen.
+- **strata im Fenster:** Expert-Cache verkleinern (`POST /v1/vram`), Chat
+  bleibt nutzbar; danach Reserve zurücksetzen. Kein kompletter strata-Stop.
+- **Default-Auflösung:** 1024×1024 (16 Steps, Studio-Default-Upsampler an).
+- **Orchestrierung:** Proxy-Thread (stdlib-only Modul), kein eigener Daemon.
 
 ## Hinweise
 
-- Tool-Timeouts im Frontend: 60 s pro Call (Runner), 5 min MCP-Call, 10 s Listing.
-- Approval-Default ist `ask`: jeder Call fragt nach; per Settings auf `allow`
-      setzbar (Data, kein Code).
-- MCP-Bild-Content-Blöcke würden von HyoAI nur als `[image: …]`-Platzhalter an
-      das Modell gehen; der Bildlink läuft deshalb als Text-Block mit.
-- Nichts auf gpu25 löschen; alte Pfade unangetastet.
+- „Leeres Frame" beim Stub-Link (Meldung 2026-12-05): veraltete Job-ID aus
+  einer proxiesitzung davor → 404; Live-Probe zeigt 200 image/png für frische
+  IDs. Kein Fehler.
+- HyoAI-Quelltext bleibt unangetastet; Sprachregel: Proxy-Code englisch,
+  UI-Texte des Viewers über Locale-Katalog.

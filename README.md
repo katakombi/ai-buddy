@@ -158,6 +158,26 @@ bevor echter Generator angebunden wird. Architektur festgelegt 2026-12-05:
   (`?download=1` setzt `Content-Disposition: attachment`); ESC/Backdrop schließen.
 - **Stub-Bild:** `proxy/img/stub.png`, erzeugt per `scripts/make-stub-png.py`
   (reiner Python-PNG-Writer, 512×512, ~5,6 KB).
+- **Backend flux (seit 2026-12-05):** `--image-backend flux` (Default über
+  `start-hyoai.sh`, Rollback `HYOA_IMAGE_BACKEND=stub`) bindet das flux3-klein-
+  Studio auf gpu25 (`/home/holu/flux3-klein/flux3-klein-studio`, uvicorn auf
+  eigenem Port 7866). Der Tool-Call gibt sofort eine Job-ID zurück; ein
+  Orchestrator-Thread (`proxy/fluxctl.py`) orchestriert den VRAM-Tanz:
+  strata-IDLE abwarten → `POST /v1/vram` mit `{"reserve_mib": 11264}` (strata
+  gibt damit ~11 GB frei, Expert-Cache schrumpft) → Studio-Subprocess starten
+  und health-pollen → `POST /api/generate` (multipart, optional Bild-Input) →
+  Job-Poll → Bildbytes in `proxy/img/<id>.png` kopieren → Studio stoppen →
+  Reserve auf 512 zurücksetzen (immer, auch bei Fehlern). Genau ein Job zur
+  Zeit; Timeouts für alle Warte-Schleifen.
+- **Viewer-Polling:** `imgview.js` pollt `GET /img/<id>.json` (status/phase/
+  seed/error) und zeigt bis zum Done den deutschen Phasentext aus
+  `strings.de.json`; Download-Link erst bei Done.
+- **Gemessen (2026-12-05, gpu25):** kompletter Zyklus ~24 s (shrink 5 s,
+  Studio-Cold-Start aus dem Page-Cache, 16 Steps, restore sofort); Bild
+  1024×1024 ~1,4 MB; strata danach wieder bei reserve 512 / 9767 Slots.
+- **Betriebsnotiz:** auf gpu25 läuft zusätzlich eine inaktive Studio-Instanz
+  auf Port 12345 (360 MiB CUDA-Kontext, Modell nicht geladen, Start 13:28);
+  sie steht im Weg des Fensters nicht, da sie kein Modell hält.
 - **Rollback:** `HYOA_IMAGE_GEN=0 ./start-hyoai.sh` auf gpu25; der Config-Eintrag
   `mcp.servers` kann separat entfernt werden.
 - **Falle 1:** Ein Modell-Eintrag mit `"mcpServers": []` schließt ALLE MCP-Server
@@ -169,8 +189,10 @@ bevor echter Generator angebunden wird. Architektur festgelegt 2026-12-05:
   Abhilfe: Einstellungen → Konfiguration (Raw-Editor) die Zeile entfernen, oder
   Einstellungen → Daten das Override zurücksetzen.
 - **Test:** Smoke-Test prüft initialize/tools/list/tools/call, Stub-PNG,
-  Download-Header und 404 auf fremde IDs; Headless-E2E (Chromium) hat den ganzen
-  Weg geprüft: Modell ruft Tool → Link → Lightbox mit Download.
+  Download-Header, Job-Statusroute und 404 auf fremde IDs; Headless-E2E
+  (Chromium) hat den ganzen Weg geprüft: Modell ruft Tool → Link → Lightbox
+  mit Polling-Fortschritt → fertiges Bild (flux-E2E: Fuchs im Schnee,
+  1024×1024) mit Download.
 
 ## Sync zurück in die Produktion
 

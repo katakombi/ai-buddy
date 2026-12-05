@@ -420,20 +420,44 @@ def main():
         record("mcp tool call returns image link", bool(job_url),
                f"http {status} link={job_url}")
         if job_url:
-            status, _headers, data = raw_get(f"{args.ui}{job_url}")
-            record("stub image served", status == 200 and
-                   data[:8] == b"\x89PNG\r\n\x1a\n",
-                   f"http {status} {len(data)} bytes")
-            req = urllib.request.Request(f"{args.ui}{job_url}?download=1",
-                                         method="HEAD")
-            disposition = ""
-            try:
-                with urllib.request.urlopen(req, timeout=20) as resp:
-                    disposition = resp.headers.get("content-disposition", "")
-            except urllib.error.HTTPError as exc:
-                disposition = (exc.headers or {}).get("content-disposition", "")
-            record("stub image downloadable", "attachment" in disposition,
-                   f"disposition={disposition!r}")
+            job_id = job_url.rsplit("/", 1)[-1]
+            if job_id.endswith(".png"):
+                job_id = job_id[:-4]
+            status, _headers, data = raw_get(f"{args.ui}/img/{job_id}.json")
+            job_status, backend = "", ""
+            if status == 200:
+                try:
+                    payload = json.loads(data.decode())
+                    job_status = payload.get("status", "")
+                    backend = payload.get("backend", "")
+                except ValueError:
+                    pass
+            record("image job status route", status == 200 and
+                   job_status in ("done", "pending") and backend in ("stub", "flux"),
+                   f"http {status} status={job_status} backend={backend}")
+            if job_status == "done":
+                status, _headers, data = raw_get(f"{args.ui}{job_url}")
+                record("image served", status == 200 and
+                       data[:8] == b"\x89PNG\r\n\x1a\n",
+                       f"http {status} {len(data)} bytes")
+                req = urllib.request.Request(f"{args.ui}{job_url}?download=1",
+                                             method="HEAD")
+                disposition = ""
+                try:
+                    with urllib.request.urlopen(req, timeout=20) as resp:
+                        disposition = resp.headers.get("content-disposition", "")
+                except urllib.error.HTTPError as exc:
+                    disposition = (exc.headers or {}).get("content-disposition", "")
+                record("image downloadable", "attachment" in disposition,
+                       f"disposition={disposition!r}")
+            elif backend == "flux":
+                # The flux backend answers the tool call with a pending job; the
+                # image only appears once the orchestration finished.
+                record("flux job pending", job_status == "pending",
+                       f"status={job_status}", hard=False)
+                status, _headers, _data = raw_get(f"{args.ui}{job_url}")
+                record("flux image 404 while pending", status == 404,
+                       f"http {status}", hard=False)
         status, _headers, data = raw_get(f"{args.ui}/imgview/imgview.js")
         record("viewer script served", status == 200 and b"aib-img-overlay" in data,
                f"http {status}")

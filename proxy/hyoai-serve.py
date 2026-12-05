@@ -41,9 +41,11 @@ before the request reaches gewell, which cannot hear.
 
 import argparse
 import base64
+import binascii
 import hashlib
 import hmac
 import http.client
+import ipaddress
 import json
 import mimetypes
 import os
@@ -54,9 +56,12 @@ import ssl
 import sys
 import threading
 import time
+import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
+
+import fluxctl  # local module next to this script
 
 HOP_BY_HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
               "te", "trailers", "transfer-encoding", "upgrade"}
@@ -739,6 +744,12 @@ IMAGE_TOOL = {
                                   "description": "image URL"},
                       },
                       "additionalProperties": False},
+            "width": {"type": "integer",
+                      "description": "Output width in pixels, multiple of 32 "
+                                     "(default 1024)"},
+            "height": {"type": "integer",
+                       "description": "Output height in pixels, multiple of 32 "
+                                      "(default 1024)"},
         },
         "required": ["prompt"],
         "additionalProperties": False,
@@ -749,8 +760,9 @@ IMAGE_TOOL = {
 class ImageJobs:
     """Job records of the generate_image tool.
 
-    The stub completes every job at once; the record shape (status, url, created)
-    stays so a real generator can fill it in later without touching callers.
+    Stub jobs complete at once; flux jobs stay pending until the orchestrator
+    thread finishes them. The record shape (status, phase, url, created) is the
+    same for both, so callers never need to know the backend.
     """
 
     def __init__(self):
@@ -758,12 +770,16 @@ class ImageJobs:
         self._jobs = {}
         self._seq = 0
 
-    def create(self, prompt, image):
+    def create(self, prompt, image, backend="stub", width=None, height=None):
         with self._lock:
             self._seq += 1
             job_id = "%s-%04d" % (uuid.uuid4().hex[:8], self._seq)
+            done = backend == "stub"
             job = {"id": job_id, "prompt": prompt, "image": image,
-                   "created": time.time(), "status": "done",
+                   "created": time.time(), "backend": backend,
+                   "width": width, "height": height,
+                   "status": "done" if done else "pending",
+                   "phase": "done" if done else "queued",
                    "url": "/img/%s.png" % job_id}
             self._jobs[job_id] = job
             return job
@@ -782,13 +798,111 @@ def _mcp_error(msg_id, code, message):
             "error": {"code": code, "message": message}}
 
 
-def mcp_handle_message(message, jobs, sessions, session_id=None):
+IMAGE_MAX_INPUT_BYTES = 20 * 1024 * 1024
+
+
+def _fetch_public_image(url):
+    """Fetch an image URL, refusing loopback and private network targets.
+
+    @param url - http(s) image URL from a tool argument
+    @returns (bytes, content type)
+    @raises ValueError on unusable URLs or oversized payloads
+    """
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https"):
+        raise ValueError("image url must be http or https")
+    host = parts.hostname or ""
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(host, port)
+    except socket.gaierror:
+        raise ValueError("image url host does not resolve")
+    for info in infos:
+        addr = ipaddress.ip_address(info[4][0])
+        if (addr.is_private or addr.is_loopback or addr.is_link_local
+                or addr.is_unspecified):
+            raise ValueError("image url points to a private network address")
+    req = urllib.request.Request(url, headers={"User-Agent": "aibuddy-proxy"})
+    try:
+        resp = urllib.request.urlopen(req, timeout=30)
+        raw = resp.read(IMAGE_MAX_INPUT_BYTES + 1)
+        ctype = (resp.headers.get("Content-Type") or "image/png").split(";")[0].strip()
+    except OSError as exc:
+        raise ValueError("image url fetch failed: %s" % exc)
+    if len(raw) > IMAGE_MAX_INPUT_BYTES:
+        raise ValueError("image url payload exceeds %s bytes" % IMAGE_MAX_INPUT_BYTES)
+    return raw, ctype or "image/png"
+
+
+def _image_input_bytes(image_arg):
+    """Decode the optional tool image argument into upload bytes.
+
+    @param image_arg - None, {"data": base64 or data URL} or {"url": ...}
+    @returns (bytes or None, filename, content type)
+    @raises ValueError on unusable or oversized input
+    """
+    if not image_arg:
+        return None, None, None
+    if not isinstance(image_arg, dict):
+        raise ValueError("image argument must be an object")
+    data = image_arg.get("data")
+    if isinstance(data, str) and data:
+        ctype = "image/png"
+        payload = data
+        if data.startswith("data:"):
+            header, _, payload = data.partition(",")
+            mime = header[5:].partition(";")[0].strip()
+            if mime:
+                ctype = mime
+        try:
+            raw = base64.b64decode(payload, validate=True)
+        except (ValueError, binascii.Error):
+            raise ValueError("image data is not valid base64")
+        if len(raw) > IMAGE_MAX_INPUT_BYTES:
+            raise ValueError("image data exceeds %s bytes" % IMAGE_MAX_INPUT_BYTES)
+        ext = {"image/jpeg": "jpg", "image/webp": "webp"}.get(ctype, "png")
+        return raw, "input.%s" % ext, ctype
+    url = image_arg.get("url")
+    if isinstance(url, str) and url:
+        raw, ctype = _fetch_public_image(url)
+        ext = {"image/jpeg": "jpg", "image/webp": "webp"}.get(ctype, "png")
+        return raw, "input.%s" % ext, ctype
+    raise ValueError("image argument has neither data nor url")
+
+
+def _start_flux_job(msg_id, flux, jobs, prompt, args):
+    """Create a flux job and hand it to the orchestrator thread.
+
+    @returns the JSON-RPC result object for the tool call
+    """
+    try:
+        image_bytes, image_name, image_type = _image_input_bytes(args.get("image"))
+    except ValueError as exc:
+        return _mcp_error(msg_id, -32602, str(exc))
+    job = jobs.create(prompt, args.get("image"), backend="flux",
+                      width=args.get("width"), height=args.get("height"))
+    orchestrator = flux["orchestrator"]
+    thread = threading.Thread(
+        target=orchestrator.run,
+        args=(job, prompt, args.get("width"), args.get("height"),
+              image_bytes, image_name, image_type),
+        daemon=True)
+    thread.start()
+    text = ("Image generation started (job %s). The image appears at %s once the "
+            "job reports done; progress is readable at /img/%s.json.\nPrompt: %s"
+            % (job["id"], job["url"], job["id"], prompt[:500]))
+    return _mcp_ok(msg_id, {"content": [{"type": "text", "text": text}],
+                            "isError": False})
+
+
+def mcp_handle_message(message, jobs, sessions, session_id=None, flux=None):
     """Handle one JSON-RPC message of the MCP subset.
 
     @param message - Parsed request, notification or batch entry
     @param jobs - ImageJobs store the tool call records into
     @param sessions - Set of issued session ids
     @param session_id - Session id from the request header, or None
+    @param flux - None for the stub backend, else the flux orchestration dict
     @returns (http status, extra headers, payload or None for a notification)
     """
     if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
@@ -826,6 +940,8 @@ def mcp_handle_message(message, jobs, sessions, session_id=None):
         prompt = args.get("prompt")
         if not isinstance(prompt, str) or not prompt.strip():
             return 200, {}, _mcp_error(msg_id, -32602, "prompt is required")
+        if flux and flux.get("orchestrator") is not None:
+            return 200, {}, _start_flux_job(msg_id, flux, jobs, prompt.strip(), args)
         job = jobs.create(prompt.strip(), args.get("image"))
         text = ("Generated image (placeholder stub until a real generator is "
                 "wired in): ![generated image](%s)\nPrompt: %s" % (job["url"],
@@ -1213,7 +1329,8 @@ def make_handler(site, config_path, upstream, max_tokens_default, props, stream_
                 session_header = self.headers.get("mcp-session-id")
                 for entry in parsed:
                     status, extra, payload = mcp_handle_message(
-                        entry, imggen["jobs"], imggen["sessions"], session_header)
+                        entry, imggen["jobs"], imggen["sessions"], session_header,
+                        flux=imggen)
                     if payload is not None:
                         responses.append(payload)
                 self._respond(status, json.dumps(responses).encode(),
@@ -1221,7 +1338,7 @@ def make_handler(site, config_path, upstream, max_tokens_default, props, stream_
                 return
             status, extra, payload = mcp_handle_message(
                 parsed, imggen["jobs"], imggen["sessions"],
-                self.headers.get("mcp-session-id"))
+                self.headers.get("mcp-session-id"), flux=imggen)
             if payload is None:
                 self._respond(status, b"", "text/plain", extra)
                 return
@@ -1231,11 +1348,13 @@ def make_handler(site, config_path, upstream, max_tokens_default, props, stream_
                           headers)
 
         def _img(self):
-            """Serve one generated image job; unknown ids are 404."""
+            """Serve one generated image job; unknown or pending ids are 404."""
             path, _, query = self.path.partition("?")
-            job_id = path[len("/img/"):]
-            if job_id.endswith(".png"):
-                job_id = job_id[:-4]
+            name = path[len("/img/"):]
+            if name.endswith(".json"):
+                self._img_json(name[:-5])
+                return
+            job_id = name[:-4] if name.endswith(".png") else name
             job = imggen["jobs"].get(job_id)
             if job is None:
                 self._respond(404, b"unknown image id", "text/plain; charset=utf-8")
@@ -1244,11 +1363,38 @@ def make_handler(site, config_path, upstream, max_tokens_default, props, stream_
                 self._respond(405, b"method not allowed", "text/plain; charset=utf-8",
                               {"allow": "GET, HEAD"})
                 return
+            if job.get("status") != "done":
+                self._respond(404, b"image not ready yet", "text/plain; charset=utf-8")
+                return
+            if job.get("backend") == "flux":
+                artifact = os.path.join(imggen["artifact_dir"], job_id + ".png")
+                if not os.path.isfile(artifact):
+                    self._respond(404, b"image artifact missing",
+                                  "text/plain; charset=utf-8")
+                    return
+                with open(artifact, "rb") as handle:
+                    data = handle.read()
+            else:
+                data = imggen["stub"]
             headers = {"cache-control": "no-store"}
             if "download" in query:
                 headers["content-disposition"] = (
                     'attachment; filename="aibuddy-image-%s.png"' % job_id)
-            self._respond(200, imggen["stub"], "image/png", headers)
+            self._respond(200, data, "image/png", headers)
+
+        def _img_json(self, job_id):
+            """Job status of one image job, polled by the injected viewer."""
+            job = imggen["jobs"].get(job_id)
+            if job is None or self.command not in ("GET", "HEAD"):
+                self._respond(404, b"unknown image id", "text/plain; charset=utf-8")
+                return
+            payload = {"id": job["id"], "status": job.get("status"),
+                       "phase": job.get("phase"), "backend": job.get("backend"),
+                       "seed": job.get("seed"), "error": job.get("error"),
+                       "url": job.get("url"), "created": job.get("created"),
+                       "finished": job.get("finished")}
+            self._respond(200, json.dumps(payload).encode(), "application/json",
+                          {"cache-control": "no-store"})
 
         def _imgview_static(self):
             """Serve the injected viewer assets: imgview.js plus locale catalogs."""
@@ -1321,6 +1467,7 @@ def make_handler(site, config_path, upstream, max_tokens_default, props, stream_
                     probe["asr"] = "%s://%s:%d%s" % (scheme, host, port, base or "/")
                 if imggen:
                     probe["image_gen"] = "/mcp"
+                    probe["image_backend"] = imggen["backend"]
                 self._respond(200, json.dumps(probe).encode(), "application/json")
             else:
                 self._static()
@@ -1383,6 +1530,16 @@ def main():
                         help="directory holding stub.png (default: <this script>/img)")
     parser.add_argument("--image-view-dir", default="",
                         help="directory holding imgview.js (default: <this script>/imgview)")
+    parser.add_argument("--image-backend", choices=("stub", "flux"), default="stub",
+                        help="image tool backend: stub image or the flux studio")
+    parser.add_argument("--flux-dir", default=fluxctl.DEFAULT_STUDIO_DIR,
+                        help="directory of the flux studio checkout")
+    parser.add_argument("--flux-port", type=int, default=fluxctl.DEFAULT_STUDIO_PORT,
+                        help="port the flux studio is started on")
+    parser.add_argument("--flux-gpu", default=fluxctl.DEFAULT_GPU,
+                        help="CUDA device index the flux studio uses")
+    parser.add_argument("--strata-launch", default=fluxctl.DEFAULT_STRATA_LAUNCH,
+                        help="strata launch config used for the elastic VRAM reserve")
     args = parser.parse_args()
 
     if not os.path.isdir(args.site):
@@ -1421,8 +1578,19 @@ def main():
             parser.error("--image-gen needs an imgview.js; looked in %s" % view_dir)
         with open(stub_path, "rb") as handle:
             stub_bytes = handle.read()
+        orchestrator = None
+        if args.image_backend == "flux":
+            try:
+                orchestrator = fluxctl.FluxOrchestrator(
+                    strata_launch=args.strata_launch, studio_dir=args.flux_dir,
+                    studio_port=args.flux_port, gpu=args.flux_gpu,
+                    artifact_dir=image_dir,
+                    log_path=os.path.join(image_dir, "studio.log"))
+            except fluxctl.FluxError as exc:
+                parser.error("--image-backend flux failed: %s" % exc)
         imggen = {"stub": stub_bytes, "jobs": ImageJobs(), "sessions": set(),
-                  "view_dir": view_dir,
+                  "view_dir": view_dir, "backend": args.image_backend,
+                  "orchestrator": orchestrator, "artifact_dir": image_dir,
                   "tag": '<script src="/imgview/imgview.js" defer></script>\n'}
     handler = make_handler(os.path.abspath(args.site), args.config, upstream, cap, props, pace,
                            text.strip(), args.system_prompt_if_absent,
@@ -1459,7 +1627,11 @@ def main():
         print("  mic: button injected, /asr -> %s://%s:%d%s (key gate %s)" % (
             scheme, host, port, base or "/", "on" if args.keys_file else "off"), flush=True)
     if imggen:
-        print("  image gen: stub tool over MCP at /mcp, viewer injected", flush=True)
+        print("  image gen: backend %s, MCP tool at /mcp, viewer injected%s" % (
+            imggen["backend"],
+            "" if imggen["orchestrator"] is None else
+            " (flux studio port %s, strata %s)" % (args.flux_port, args.strata_launch)),
+            flush=True)
     server.serve_forever()
     os._exit(0)
 
