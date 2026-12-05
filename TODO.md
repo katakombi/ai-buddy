@@ -146,3 +146,14 @@ der Generierung stoppt der Dienst und strata bekommt sein VRAM zurück.
 - [x] Hinweis für offene Tabs: imgview.js wird mit no-store ausgeliefert, aber
       ein bereits offener Tab hält das alte Skript im Speicher — einmal neu
       laden.
+
+## Entscheidung 2026-12-05: hyoai bleibt ungeforkt
+
+- [x] Anhänge-basierte Photo-Edits (z. B. Hintergrund entfernen) bleiben
+      unverbessert: hyoai schickt Anhänge als data-URI ins Modell, und ein
+      MB-großer base64-Echo im Tool-Argument ist weder im 4096-Token-Output-
+      Limit noch reproduzierbar zuverlässig. Der Proxy kann das Modell-Argument
+      nicht ersetzen, ohne mit dem Frontend-Quelltext zu kollidieren.
+- [x] Grundentscheidung: kein Fork der hyoai-Web-UI; alle proxy-injizierten
+      Features (Mic, imgview, /mcp-Bildtool) bleiben additiv neben dem
+      stock-Frontend. Falls irgendwann geforkt wird, bewusst anders aufsetzen.
