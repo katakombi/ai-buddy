@@ -169,6 +169,16 @@ bevor echter Generator angebunden wird. Architektur festgelegt 2026-12-05:
   Job-Poll → Bildbytes in `proxy/img/<id>.png` kopieren → Studio stoppen →
   Reserve auf 512 zurücksetzen (immer, auch bei Fehlern). Genau ein Job zur
   Zeit; Timeouts für alle Warte-Schleifen.
+- **Bild-Input für Edits:** Das Tool akzeptiert `image` als `data` (base64 oder
+  data-URL) oder als `url`. Modell-Echos relativer `/img/...`-Links werden
+  gegen die Site-Base aufgelöst (Host-Header des MCP-Requests, `X-Forwarded-
+  Proto` für das Schema), data-URIs im `url`-Feld werden dekodiert statt
+  gefetcht; der SSRF-Guard (kein Loopback/privat) bleibt. Fehlermeldungen
+  nennen die fehlgeschlagene URL, und jeder Call loggt
+  `generate_image call: ... image arg: ...` für die Diagnose. Einschränkung:
+  hyoai schickt Bild-Anhänge ans Modell als data-URI; MB-große base64-Echos
+  sprengen das 4096-Token-Limit, echte Photo-Edits brauchen daher später eine
+  Proxy-seitige Anhänge-Übergabe statt eines Modell-Echos.
 - **Viewer-Polling:** `imgview.js` pollt `GET /img/<id>.json` (status/phase/
   seed/error) und zeigt bis zum Done den deutschen Phasentext aus
   `strings.de.json`; Download-Link erst bei Done.

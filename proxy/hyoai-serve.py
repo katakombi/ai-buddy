@@ -59,7 +59,7 @@ import time
 import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import fluxctl  # local module next to this script
 
@@ -767,7 +767,10 @@ IMAGE_TOOL = {
                           "data": {"type": "string",
                                    "description": "base64 payload or data URL"},
                           "url": {"type": "string",
-                                  "description": "image URL"},
+                                  "description": "image URL; /img/... links from "
+                                  "earlier tool results resolve on this site and "
+                                  "data URIs are accepted; never invent external "
+                                  "URLs"},
                       },
                       "additionalProperties": False},
             "width": {"type": "integer",
@@ -855,14 +858,19 @@ def _client_ip(handler):
 IMAGE_MAX_INPUT_BYTES = 20 * 1024 * 1024
 
 
-def _fetch_public_image(url):
+def _fetch_public_image(url, base=None):
     """Fetch an image URL, refusing loopback and private network targets.
 
-    @param url - http(s) image URL from a tool argument
+    @param url - http(s) image URL from a tool argument; scheme-less links are
+                 resolved against base so /img/... echoes work
+    @param base - optional site base URL such as https://site.example/
     @returns (bytes, content type)
     @raises ValueError on unusable URLs or oversized payloads
     """
     parts = urlsplit(url)
+    if not parts.scheme and base:
+        url = urljoin(base, url)
+        parts = urlsplit(url)
     if parts.scheme not in ("http", "https"):
         raise ValueError("image url must be http or https")
     host = parts.hostname or ""
@@ -882,16 +890,18 @@ def _fetch_public_image(url):
         raw = resp.read(IMAGE_MAX_INPUT_BYTES + 1)
         ctype = (resp.headers.get("Content-Type") or "image/png").split(";")[0].strip()
     except OSError as exc:
-        raise ValueError("image url fetch failed: %s" % exc)
+        raise ValueError("image url fetch failed: %s (url: %s)"
+                         % (exc, url[:300]))
     if len(raw) > IMAGE_MAX_INPUT_BYTES:
         raise ValueError("image url payload exceeds %s bytes" % IMAGE_MAX_INPUT_BYTES)
     return raw, ctype or "image/png"
 
 
-def _image_input_bytes(image_arg):
+def _image_input_bytes(image_arg, base=None):
     """Decode the optional tool image argument into upload bytes.
 
     @param image_arg - None, {"data": base64 or data URL} or {"url": ...}
+    @param base - optional site base for resolving scheme-less /img/ links
     @returns (bytes or None, filename, content type)
     @raises ValueError on unusable or oversized input
     """
@@ -900,6 +910,11 @@ def _image_input_bytes(image_arg):
     if not isinstance(image_arg, dict):
         raise ValueError("image argument must be an object")
     data = image_arg.get("data")
+    url = image_arg.get("url")
+    if isinstance(url, str) and url.startswith("data:"):
+        # Models echo attachment data URIs into the url field; a data URI is
+        # not a network target, so decode it like a data payload instead.
+        data = url
     if isinstance(data, str) and data:
         ctype = "image/png"
         payload = data
@@ -916,21 +931,29 @@ def _image_input_bytes(image_arg):
             raise ValueError("image data exceeds %s bytes" % IMAGE_MAX_INPUT_BYTES)
         ext = {"image/jpeg": "jpg", "image/webp": "webp"}.get(ctype, "png")
         return raw, "input.%s" % ext, ctype
-    url = image_arg.get("url")
     if isinstance(url, str) and url:
-        raw, ctype = _fetch_public_image(url)
+        raw, ctype = _fetch_public_image(url, base)
         ext = {"image/jpeg": "jpg", "image/webp": "webp"}.get(ctype, "png")
         return raw, "input.%s" % ext, ctype
     raise ValueError("image argument has neither data nor url")
 
 
-def _start_flux_job(msg_id, flux, jobs, prompt, args):
+def _start_flux_job(msg_id, flux, jobs, prompt, args, base=None):
     """Create a flux job and hand it to the orchestrator thread.
 
     @returns the JSON-RPC result object for the tool call
     """
+    image_arg = args.get("image")
+    kind = "none"
+    if isinstance(image_arg, dict):
+        if image_arg.get("data"):
+            kind = "data payload (%d chars)" % len(str(image_arg.get("data")))
+        elif image_arg.get("url"):
+            kind = "url %s" % str(image_arg.get("url"))[:200]
+    print("generate_image call: prompt %r, image arg: %s"
+          % (prompt[:80], kind), flush=True)
     try:
-        image_bytes, image_name, image_type = _image_input_bytes(args.get("image"))
+        image_bytes, image_name, image_type = _image_input_bytes(image_arg, base)
     except ValueError as exc:
         return _mcp_error(msg_id, -32602, str(exc))
     job = jobs.create(prompt, args.get("image"), backend="flux",
@@ -949,7 +972,8 @@ def _start_flux_job(msg_id, flux, jobs, prompt, args):
                             "isError": False})
 
 
-def mcp_handle_message(message, jobs, sessions, session_id=None, flux=None):
+def mcp_handle_message(message, jobs, sessions, session_id=None, flux=None,
+                       base=None):
     """Handle one JSON-RPC message of the MCP subset.
 
     @param message - Parsed request, notification or batch entry
@@ -995,7 +1019,8 @@ def mcp_handle_message(message, jobs, sessions, session_id=None, flux=None):
         if not isinstance(prompt, str) or not prompt.strip():
             return 200, {}, _mcp_error(msg_id, -32602, "prompt is required")
         if flux and flux.get("orchestrator") is not None:
-            return 200, {}, _start_flux_job(msg_id, flux, jobs, prompt.strip(), args)
+            return 200, {}, _start_flux_job(msg_id, flux, jobs, prompt.strip(),
+                                            args, base)
         job = jobs.create(prompt.strip(), args.get("image"))
         text = ("Generated image (placeholder stub until a real generator is "
                 "wired in): ![generated image](%s)\nPrompt: %s" % (job["url"],
@@ -1378,6 +1403,13 @@ def make_handler(site, config_path, upstream, max_tokens_default, props, stream_
                                     b'"error":{"code":-32700,"message":"parse error"}}',
                               "application/json")
                 return
+            # Base URL for resolving scheme-less /img/ links the model echoes
+            # from earlier tool results; Uberspace terminates TLS and sets the
+            # original host header, so this is the public site address.
+            proto = (self.headers.get("x-forwarded-proto") or "http") \
+                .split(",")[0].strip()
+            host = (self.headers.get("host") or "").split(",")[0].strip()
+            site_base = "%s://%s/" % (proto, host) if host else None
             # Only real generations cost GPU time, so only tools/call counts.
             if mcp_rate and _has_tool_call(parsed):
                 client = _client_ip(self)
@@ -1400,7 +1432,7 @@ def make_handler(site, config_path, upstream, max_tokens_default, props, stream_
                 for entry in parsed:
                     status, extra, payload = mcp_handle_message(
                         entry, imggen["jobs"], imggen["sessions"], session_header,
-                        flux=imggen)
+                        flux=imggen, base=site_base)
                     if payload is not None:
                         responses.append(payload)
                 self._respond(status, json.dumps(responses).encode(),
@@ -1408,7 +1440,7 @@ def make_handler(site, config_path, upstream, max_tokens_default, props, stream_
                 return
             status, extra, payload = mcp_handle_message(
                 parsed, imggen["jobs"], imggen["sessions"],
-                self.headers.get("mcp-session-id"), flux=imggen)
+                self.headers.get("mcp-session-id"), flux=imggen, base=site_base)
             if payload is None:
                 self._respond(status, b"", "text/plain", extra)
                 return
