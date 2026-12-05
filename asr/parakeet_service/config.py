@@ -84,6 +84,11 @@ MODEL_CONFIGS = {
         "quantization": "int8",
         "description": "INT8 CPU profile",
     },
+    "parakeet-primeline-de": {
+        "hf_id": "Buttermilk03/parakeet-primeline-onnx",
+        "quantization": "int8",
+        "description": "German fine-tune of parakeet-tdt-0.6b-v3 (primeline), INT8",
+    },
     "istupakov/parakeet-tdt-0.6b-v3-onnx": {
         "hf_id": "istupakov/parakeet-tdt-0.6b-v3-onnx",
         "quantization": None,
