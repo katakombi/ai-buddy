@@ -173,11 +173,16 @@
             "rgba(127,127,127,.14));color:var(--secondary-foreground,inherit);cursor:pointer;",
             "line-height:1;transition:background .15s,border-color .15s,opacity .15s;",
             "-webkit-tap-highlight-color:transparent;touch-action:none;",
-            "user-select:none;-webkit-user-select:none}",
+            "user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}",
+            ".aib-mic-btn:active{transform:scale(.92)}",
             ".aib-mic-btn:hover{background:var(--secondary-hover,rgba(127,127,127,.26))}",
             ".aib-mic-btn:focus-visible{outline:2px solid currentColor;outline-offset:2px}",
             ".aib-mic-btn[data-state=recording]{background:#c62828;border-color:#c62828;",
             "color:#fff;animation:aib-mic-pulse 1.2s ease-in-out infinite}",
+            ".aib-mic-btn[data-state=recording]::after{content:\"\";position:absolute;",
+            "inset:-7px;border-radius:14px;border:2px solid rgba(198,40,40,.6);",
+            "animation:aib-mic-halo 1.2s ease-out infinite;pointer-events:none}",
+            ".aib-mic-btn[data-state=recording][data-ptt=yes]::after{border-color:rgba(198,40,40,.9)}",
             ".aib-mic-btn[data-state=transcribing]{cursor:wait;opacity:.75}",
             ".aib-mic-btn[data-ptt=yes]{outline:3px solid rgba(198,40,40,.45);outline-offset:2px}",
             ".aib-mic-btn[data-blocked=yes]{opacity:.5}",
@@ -197,6 +202,8 @@
             ".aib-mic-btn[data-state=transcribing] .aib-mic-spinring{display:block}",
             "@keyframes aib-mic-pulse{0%,100%{box-shadow:0 0 0 0 rgba(198,40,40,.45)}",
             "50%{box-shadow:0 0 0 7px rgba(198,40,40,0)}}",
+            "@keyframes aib-mic-halo{0%{transform:scale(.92);opacity:.85}",
+            "100%{transform:scale(1.28);opacity:0}}",
             "@keyframes aib-mic-spin{to{transform:rotate(360deg)}}"
         ].join("");
         var style = document.createElement("style");
@@ -405,6 +412,16 @@
         button.addEventListener("pointercancel", onPointerCancel);
         // Long-press on touch screens would open the context menu instead.
         button.addEventListener("contextmenu", function (event) { event.preventDefault(); });
+        if (!("PointerEvent" in window)) {
+            // Touch-only browsers: same flow through touch events.
+            button.addEventListener("touchstart", onTouchStart, { passive: false });
+            button.addEventListener("touchend", onPointerUp);
+            button.addEventListener("touchcancel", onPointerCancel);
+        }
+        // Safety net: a release anywhere ends the hold, because pointer
+        // capture can fail on some mobile browsers.
+        window.addEventListener("pointerup", onPointerUp, true);
+        window.addEventListener("pointercancel", onPointerCancel, true);
         document.body.appendChild(button);
 
         pill = document.createElement("div");
@@ -956,6 +973,18 @@
      * quick press-and-release keeps the toggle recording running. The click
      * listener stays for keyboard activation and ignores pointer-driven
      * clicks so nothing toggles twice. */
+    /* Shared press core for pointer and touch input. */
+    function beginHold(pointerId) {
+        holdActive = true;
+        pttActive = false;
+        autoSend = false;
+        cancelled = false;
+        holdStartedAt = Date.now();
+        try { button.setPointerCapture(pointerId); } catch (err) { /* best effort */ }
+        startRecording();
+        holdTimer = window.setTimeout(armPtt, PTT_HOLD_MS);
+    }
+
     function onPointerDown(event) {
         lastPointerActionAt = Date.now();
         if (event.isPrimary === false) return;
@@ -966,14 +995,21 @@
             stopRecording();
             return;
         }
-        holdActive = true;
-        pttActive = false;
-        autoSend = false;
-        cancelled = false;
-        holdStartedAt = Date.now();
-        try { button.setPointerCapture(event.pointerId); } catch (err) { /* best effort */ }
-        startRecording();
-        holdTimer = window.setTimeout(armPtt, PTT_HOLD_MS);
+        beginHold(event.pointerId);
+    }
+
+    /* Touch-only fallback for browsers without PointerEvent: same flow,
+     * with the browser gesture interpretation cancelled explicitly. */
+    function onTouchStart(event) {
+        lastPointerActionAt = Date.now();
+        if (event.touches && event.touches.length > 1) return;
+        event.preventDefault();
+        if (state === "transcribing") return;
+        if (state === "recording") {
+            stopRecording();
+            return;
+        }
+        beginHold(undefined);
     }
 
     function onPointerUp() {

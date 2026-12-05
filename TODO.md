@@ -131,3 +131,11 @@ unter `/props` tatsächlich funktioniert.
       Toggle ohne Auto-Send, PTT mit Auto-Send (POST
       `/llm/v1/chat/completions`, Eingabefeld geleert), Pill-Hinweis
       „Loslassen zum Senden".
+- [x] Mobile/Touch: Tap = Toggle, Halten = PTT per Touch-Pointer; dazu
+      Touch-Event-Fallback für Browser ohne Pointer-Events, Window-Release-
+      Safety-Net (Pointer-Capture kann auf Mobile versagen), Press-Feedback
+      (`:active`-Scale) und Halo-Ring + Zeit-Pille während der Aufnahme als
+      Sichtbarkeits-Feedback. Headless per CDP-Touch im 390×844-Viewport
+      verifiziert (Tap ohne Auto-Send, Hold mit Auto-Send). Der Nutzer-Report
+      „Hold wird auf dem Handy ignoriert" bleibt offen, falls der neue Stand
+      dort weiter nicht greift (dann Browser/OS des Handys erfragen).

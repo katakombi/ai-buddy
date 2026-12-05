@@ -94,7 +94,10 @@ Mic-Button wird vom Proxy zur Laufzeit ins servierte HTML injiziert.
   aktiviert Push-to-Talk: Beim Loslassen wird transkribiert und der
   Send-Button sofort geklickt (wartet kurz, falls das Modell beschäftigt ist;
   sonst bleibt das Transkript im Feld). `Esc` bricht ab, Auto-Stop nach 60 s
-  (im PTT-Modus wird dann automatisch gesendet). Status-/Fehlermeldungen laufen in eine
+  (im PTT-Modus wird dann automatisch gesendet). Auf Touch-Geräten gilt
+  dasselbe per Touch-Pointer (plus Touch-Event-Fallback für Browser ohne
+  Pointer-Events); während der Aufnahme pulsieren Halo-Ring und Zeit-Pille um
+  den Button als Sichtbarkeits-Feedback. Status-/Fehlermeldungen laufen in eine
   Pille neben dem Button (mit HTTP-Status + Body-Snippet); Diagnosen per
   Konsole (`?micdebug=1` oder `localStorage aib:micdebug=1`). Deutsche Oberfläche
   über `proxy/mic/strings.de.json` (Locale-Katalog), englische Fallbacks in `mic.js`.
