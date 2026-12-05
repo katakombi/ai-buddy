@@ -108,3 +108,8 @@ unter `/props` tatsächlich funktioniert.
   key-gated Weg ist `/asr` über den Proxy. Optional kann der Backend-Eintrag später
   entfernt werden — entscheidet der Nutzer, nicht im Scope.
 - Latenz auf der VM: 20 Kerne, int8; kurze Clips ~1–3 s (`bench.py` für Messungen).
+## Offen (nach Wunsch des Nutzers, später)
+
+- [ ] Mic-Button-Platzierung weiter optimieren (aktuell: links neben der
+      Send-Button-Gruppe, vertikal zentriert) — „geht fürs erste, später,
+      wenn der Rest gelöst ist" (2026-12-05)
