@@ -2,6 +2,17 @@
   "seedVersion": 1,
   "appName": "AIBuddy",
   "defaultModel": "gemma4",
+  "mcp": {
+    "servers": [
+      {
+        "id": "images",
+        "label": "Image generation",
+        "url": "/mcp",
+        "transport": "auto",
+        "enabled": true
+      }
+    ]
+  },
   "models": [
     {
       "id": "gemma4",
@@ -15,7 +26,6 @@
       "tools": true,
       "supportsToolChoice": true,
       "runtimeProps": true,
-      "mcpServers": [],
       "effort": {
         "default": "off",
         "levels": [

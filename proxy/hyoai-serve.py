@@ -711,6 +711,130 @@ def inject_defaults(html, script):
             return html[:at] + script + html[at:]
     return script + html
 
+# ---------- image generation (stub tool over MCP) ----------
+
+# MCP streamable-HTTP subset the browser client needs: initialize handshake,
+# tool listing and tool calls. Written by hand so the proxy stays dependency-free.
+MCP_SUPPORTED_PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
+MCP_DEFAULT_PROTOCOL = "2025-03-26"
+MCP_SERVER_INFO = {"name": "aibuddy-images", "version": "0.1.0"}
+MCP_BODY_LIMIT = 1_000_000
+
+IMAGE_TOOL = {
+    "name": "generate_image",
+    "description": "Generate an image from a text prompt; accepts an optional input "
+                   "image for edits. Returns a link to the generated image.",
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "prompt": {"type": "string",
+                       "description": "What the image should show"},
+            "image": {"type": "object",
+                      "description": "Optional input image, shaped like a chat "
+                                     "content part for edits",
+                      "properties": {
+                          "data": {"type": "string",
+                                   "description": "base64 payload or data URL"},
+                          "url": {"type": "string",
+                                  "description": "image URL"},
+                      },
+                      "additionalProperties": False},
+        },
+        "required": ["prompt"],
+        "additionalProperties": False,
+    },
+}
+
+
+class ImageJobs:
+    """Job records of the generate_image tool.
+
+    The stub completes every job at once; the record shape (status, url, created)
+    stays so a real generator can fill it in later without touching callers.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._jobs = {}
+        self._seq = 0
+
+    def create(self, prompt, image):
+        with self._lock:
+            self._seq += 1
+            job_id = "%s-%04d" % (uuid.uuid4().hex[:8], self._seq)
+            job = {"id": job_id, "prompt": prompt, "image": image,
+                   "created": time.time(), "status": "done",
+                   "url": "/img/%s.png" % job_id}
+            self._jobs[job_id] = job
+            return job
+
+    def get(self, job_id):
+        with self._lock:
+            return self._jobs.get(job_id)
+
+
+def _mcp_ok(msg_id, result):
+    return {"jsonrpc": "2.0", "id": msg_id, "result": result}
+
+
+def _mcp_error(msg_id, code, message):
+    return {"jsonrpc": "2.0", "id": msg_id,
+            "error": {"code": code, "message": message}}
+
+
+def mcp_handle_message(message, jobs, sessions, session_id=None):
+    """Handle one JSON-RPC message of the MCP subset.
+
+    @param message - Parsed request, notification or batch entry
+    @param jobs - ImageJobs store the tool call records into
+    @param sessions - Set of issued session ids
+    @param session_id - Session id from the request header, or None
+    @returns (http status, extra headers, payload or None for a notification)
+    """
+    if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
+        return 400, {}, _mcp_error(None, -32600, "invalid request")
+    method = message.get("method")
+    msg_id = message.get("id")
+    if not isinstance(method, str):
+        return 400, {}, _mcp_error(msg_id, -32600, "invalid request")
+    if msg_id is None:
+        # Notifications (initialized, cancelled, ...) are fire-and-forget.
+        return 202, {}, None
+    if method == "initialize":
+        params = message.get("params") or {}
+        requested = params.get("protocolVersion")
+        version = requested if requested in MCP_SUPPORTED_PROTOCOLS else MCP_DEFAULT_PROTOCOL
+        session_id = uuid.uuid4().hex
+        sessions.add(session_id)
+        result = {"protocolVersion": version,
+                  "capabilities": {"tools": {"listChanged": False}},
+                  "serverInfo": MCP_SERVER_INFO}
+        return 200, {"mcp-session-id": session_id}, _mcp_ok(msg_id, result)
+    if method.startswith("notifications/"):
+        return 202, {}, None
+    if session_id is None or session_id not in sessions:
+        return 404, {}, _mcp_error(msg_id, -32001, "session not found")
+    if method == "ping":
+        return 200, {}, _mcp_ok(msg_id, {})
+    if method == "tools/list":
+        return 200, {}, _mcp_ok(msg_id, {"tools": [IMAGE_TOOL]})
+    if method == "tools/call":
+        params = message.get("params") or {}
+        if params.get("name") != IMAGE_TOOL["name"]:
+            return 200, {}, _mcp_error(msg_id, -32602, "unknown tool")
+        args = params.get("arguments") or {}
+        prompt = args.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip():
+            return 200, {}, _mcp_error(msg_id, -32602, "prompt is required")
+        job = jobs.create(prompt.strip(), args.get("image"))
+        text = ("Generated image (placeholder stub until a real generator is "
+                "wired in): ![generated image](%s)\nPrompt: %s" % (job["url"],
+                                                                  prompt[:500]))
+        return 200, {}, _mcp_ok(msg_id, {"content": [{"type": "text", "text": text}],
+                                         "isError": False})
+    return 200, {}, _mcp_error(msg_id, -32601, "method not found: %s" % method)
+
+
 def stream_paced(resp, wfile, interval_s, max_backlog=6):
     """Re-time server-sent events onto an even clock.
 
@@ -787,7 +911,7 @@ def stream_paced(resp, wfile, interval_s, max_backlog=6):
 
 
 def make_handler(site, config_path, upstream, max_tokens_default, props, stream_pace_s,
-                  cli_prompt, prompt_if_absent, keys_file=None, mic=None):
+                  cli_prompt, prompt_if_absent, keys_file=None, mic=None, imggen=None):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -983,6 +1107,8 @@ def make_handler(site, config_path, upstream, max_tokens_default, props, stream_
                 script = ui_defaults(config_path)
                 if mic:
                     script = (script or "") + mic["tag"]
+                if imggen:
+                    script = (script or "") + imggen["tag"]
                 data = inject_defaults(data.decode("utf-8"), script).encode("utf-8")
             ctype = mimetypes.guess_type(target)[0] or "application/octet-stream"
             if ctype in TEXT_TYPES and "charset" not in ctype:
@@ -1043,6 +1169,106 @@ def make_handler(site, config_path, upstream, max_tokens_default, props, stream_
                 return
             self._respond(status, payload, upstream_ctype, {"cache-control": "no-store"})
 
+        def _mcp(self):
+            """Serve the MCP streamable-HTTP endpoint of the image stub tool."""
+            if self.command == "GET":
+                # No server-to-client stream: 405 is the spec-sanctioned answer.
+                self._respond(405, b"no server stream", "text/plain; charset=utf-8",
+                              {"allow": "POST, DELETE"})
+                return
+            if self.command == "DELETE":
+                sid = self.headers.get("mcp-session-id")
+                if sid:
+                    imggen["sessions"].discard(sid)
+                self._respond(202, b"", "text/plain")
+                return
+            if self.command != "POST":
+                self._respond(405, b"method not allowed", "text/plain; charset=utf-8",
+                              {"allow": "POST, DELETE"})
+                return
+            ctype = (self.headers.get("content-type") or "").split(";")[0].strip()
+            if ctype != "application/json":
+                self._respond(415, b"content type must be application/json",
+                              "text/plain; charset=utf-8")
+                return
+            length = self.headers.get("content-length")
+            try:
+                length_int = int(length) if length else 0
+            except ValueError:
+                length_int = 0
+            if length_int > MCP_BODY_LIMIT:
+                self._respond(413, b"request too large", "text/plain; charset=utf-8")
+                return
+            body = self.rfile.read(length_int) if length_int else b""
+            try:
+                parsed = json.loads(body.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                self._respond(400, b'{"jsonrpc":"2.0","id":null,'
+                                    b'"error":{"code":-32700,"message":"parse error"}}',
+                              "application/json")
+                return
+            if isinstance(parsed, list):
+                responses = []
+                status, extra = 200, {}
+                session_header = self.headers.get("mcp-session-id")
+                for entry in parsed:
+                    status, extra, payload = mcp_handle_message(
+                        entry, imggen["jobs"], imggen["sessions"], session_header)
+                    if payload is not None:
+                        responses.append(payload)
+                self._respond(status, json.dumps(responses).encode(),
+                              "application/json", {"cache-control": "no-store"})
+                return
+            status, extra, payload = mcp_handle_message(
+                parsed, imggen["jobs"], imggen["sessions"],
+                self.headers.get("mcp-session-id"))
+            if payload is None:
+                self._respond(status, b"", "text/plain", extra)
+                return
+            headers = dict(extra)
+            headers["cache-control"] = "no-store"
+            self._respond(status, json.dumps(payload).encode(), "application/json",
+                          headers)
+
+        def _img(self):
+            """Serve one generated image job; unknown ids are 404."""
+            path, _, query = self.path.partition("?")
+            job_id = path[len("/img/"):]
+            if job_id.endswith(".png"):
+                job_id = job_id[:-4]
+            job = imggen["jobs"].get(job_id)
+            if job is None:
+                self._respond(404, b"unknown image id", "text/plain; charset=utf-8")
+                return
+            if self.command not in ("GET", "HEAD"):
+                self._respond(405, b"method not allowed", "text/plain; charset=utf-8",
+                              {"allow": "GET, HEAD"})
+                return
+            headers = {"cache-control": "no-store"}
+            if "download" in query:
+                headers["content-disposition"] = (
+                    'attachment; filename="aibuddy-image-%s.png"' % job_id)
+            self._respond(200, imggen["stub"], "image/png", headers)
+
+        def _imgview_static(self):
+            """Serve the injected viewer assets: imgview.js plus locale catalogs."""
+            name = self.path[len("/imgview/"):].split("?")[0]
+            allowed = (name == "imgview.js" or
+                       re.fullmatch(r"strings\.[A-Za-z]{2}(-[A-Za-z0-9]+)?\.json", name))
+            if self.command not in ("GET", "HEAD") or not allowed:
+                self._respond(404, b"not found", "text/plain; charset=utf-8")
+                return
+            target = os.path.join(imggen["view_dir"], name)
+            if not os.path.isfile(target):
+                self._respond(404, b"not found", "text/plain; charset=utf-8")
+                return
+            with open(target, "rb") as handle:
+                data = handle.read()
+            ctype = mimetypes.guess_type(name)[0] or "application/octet-stream"
+            if ctype in TEXT_TYPES and "charset" not in ctype:
+                ctype += "; charset=utf-8"
+            self._respond(200, data, ctype, {"cache-control": "no-store"})
+
         def _mic_static(self):
             """Serve the injected mic assets: mic.js plus locale catalogs."""
             name = self.path[len("/mic/"):].split("?")[0]
@@ -1079,6 +1305,12 @@ def make_handler(site, config_path, upstream, max_tokens_default, props, stream_
                 self._asr()
             elif mic and self.path.startswith("/mic/"):
                 self._mic_static()
+            elif imggen and (self.path == "/mcp" or self.path.startswith("/mcp/")):
+                self._mcp()
+            elif imggen and self.path.startswith("/img/"):
+                self._img()
+            elif imggen and self.path.startswith("/imgview/"):
+                self._imgview_static()
             elif self.path.startswith("/healthz"):
                 keys, _unused = load_keys(keys_file)
                 probe = {"status": "ok", "site": site,
@@ -1087,6 +1319,8 @@ def make_handler(site, config_path, upstream, max_tokens_default, props, stream_
                 if mic:
                     scheme, host, port, base = mic["target"]
                     probe["asr"] = "%s://%s:%d%s" % (scheme, host, port, base or "/")
+                if imggen:
+                    probe["image_gen"] = "/mcp"
                 self._respond(200, json.dumps(probe).encode(), "application/json")
             else:
                 self._static()
@@ -1143,6 +1377,12 @@ def main():
                         help="base URL of the parakeet ASR service")
     parser.add_argument("--mic-max-seconds", type=int, default=60,
                         help="hard recording limit the injected button enforces")
+    parser.add_argument("--image-gen", action="store_true",
+                        help="serve the image stub tool over /mcp and inject the viewer")
+    parser.add_argument("--image-dir", default="",
+                        help="directory holding stub.png (default: <this script>/img)")
+    parser.add_argument("--image-view-dir", default="",
+                        help="directory holding imgview.js (default: <this script>/imgview)")
     args = parser.parse_args()
 
     if not os.path.isdir(args.site):
@@ -1168,9 +1408,25 @@ def main():
                "tag": '<script src="/mic/mic.js" defer '
                       'data-asr="/asr/v1/audio/transcriptions" '
                       'data-max-seconds="%d"></script>\n' % max(5, args.mic_max_seconds)}
+    imggen = None
+    if args.image_gen:
+        image_dir = args.image_dir or os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "img")
+        stub_path = os.path.join(image_dir, "stub.png")
+        if not os.path.isfile(stub_path):
+            parser.error("--image-gen needs a stub.png; looked in %s" % image_dir)
+        view_dir = args.image_view_dir or os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "imgview")
+        if not os.path.isfile(os.path.join(view_dir, "imgview.js")):
+            parser.error("--image-gen needs an imgview.js; looked in %s" % view_dir)
+        with open(stub_path, "rb") as handle:
+            stub_bytes = handle.read()
+        imggen = {"stub": stub_bytes, "jobs": ImageJobs(), "sessions": set(),
+                  "view_dir": view_dir,
+                  "tag": '<script src="/imgview/imgview.js" defer></script>\n'}
     handler = make_handler(os.path.abspath(args.site), args.config, upstream, cap, props, pace,
                            text.strip(), args.system_prompt_if_absent,
-                           args.keys_file or None, mic)
+                           args.keys_file or None, mic, imggen)
     server = ThreadingHTTPServer((args.listen_host, args.listen_port), handler)
     server.daemon_threads = True
     # Small SSE frames must leave immediately: with Nagle enabled the kernel
@@ -1202,6 +1458,8 @@ def main():
         scheme, host, port, base = mic["target"]
         print("  mic: button injected, /asr -> %s://%s:%d%s (key gate %s)" % (
             scheme, host, port, base or "/", "on" if args.keys_file else "off"), flush=True)
+    if imggen:
+        print("  image gen: stub tool over MCP at /mcp, viewer injected", flush=True)
     server.serve_forever()
     os._exit(0)
 

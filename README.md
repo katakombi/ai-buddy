@@ -134,6 +134,39 @@ Mic-Button wird vom Proxy zur Laufzeit ins servierte HTML injiziert.
 - **Rollback**: `HYOA_MIC=0 ./start-hyoai.sh` auf gpu25 — HyoAI-Quelltext und
   Build bleiben unberührt.
 
+## Bildgenerierung (Stub-Tool)
+
+Erster Ausbaustufe der Bildgenerierung: Ein Tool-Call liefert ein Stub-Bild,
+bevor echter Generator angebunden wird. Architektur festgelegt 2026-12-05:
+
+- **Tool-Route:** Der Proxy hostet einen handgeschriebenen Minimal-MCP-Server
+  (Streamable-HTTP-JSON-RPC: `initialize`, `tools/list`, `tools/call`,
+  Session-Header, `GET` = 405) unter `/mcp` — same-origin, ohne Key-Gate, weil
+  MCP-Header im Browser ausgeliefert würden und keinen geheimen Key tragen
+  können. Für einen echten Generator später absichern (Rate-Limit/Session-Token).
+- **Tool:** `generate_image` nimmt `prompt` (Pflicht) und optionalen Bild-Input
+  (`image.data` Base64/Data-URL oder `image.url`) — die Form einer Chatanfrage,
+  damit die später echte Anbindung nur den Stub ersetzt. Hyoai meldet das Tool
+  über den `mcp.servers`-Eintrag in `config.json` (`id: images`, `url: /mcp`);
+  Aufrufe laufen durch die Hyoai-Tool-UI mit Approval (Default: fragen).
+- **Async-Muster:** blockierender MCP-Call mit Live-Tool-UI (Runner-Limit 60 s);
+  im Proxy liegt die Job-Struktur (`ImageJobs`: id, prompt, image, status, url)
+  schon vor. Tool-Result-Text enthält den Markdown-Bildlink `/img/<id>.png`.
+- **Bild-View:** HyoAI rendert Tool-Result-Markdown als untrusted (Bilder nur als
+  Link). Das injizierte Skript `proxy/imgview/imgview.js` fängt Klicks auf
+  `/img/*` ab und öffnet eine Lightbox mit Bild **und Download-Link**
+  (`?download=1` setzt `Content-Disposition: attachment`); ESC/Backdrop schließen.
+- **Stub-Bild:** `proxy/img/stub.png`, erzeugt per `scripts/make-stub-png.py`
+  (reiner Python-PNG-Writer, 512×512, ~5,6 KB).
+- **Rollback:** `HYOA_IMAGE_GEN=0 ./start-hyoai.sh` auf gpu25; der Config-Eintrag
+  `mcp.servers` kann separat entfernt werden.
+- **Falle:** Ein Modell-Eintrag mit `"mcpServers": []` schließt ALLE MCP-Server
+  aus (leere Liste = Scope ohne Mitglieder, `undefined` = alle). Der Feldwert war
+  aus dem gemma4-Eintrag entfernt.
+- **Test:** Smoke-Test prüft initialize/tools/list/tools/call, Stub-PNG,
+  Download-Header und 404 auf fremde IDs; Headless-E2E (Chromium) hat den ganzen
+  Weg geprüft: Modell ruft Tool → Link → Lightbox mit Download.
+
 ## Sync zurück in die Produktion
 
 ```bash

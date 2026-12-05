@@ -371,6 +371,75 @@ def main():
                 record("asr transcription round-trip", False,
                        f"skipped, no audio file at {audio_path}", hard=False)
 
+    # ---- image generation (stub tool over MCP) -----------------------------
+    if not mic_probe.get("image_gen"):
+        record("image gen", True, "proxy runs without --image-gen", hard=False)
+    else:
+        def mcp_post(payload, session=None):
+            headers = {"content-type": "application/json"}
+            if session:
+                headers["mcp-session-id"] = session
+            req = urllib.request.Request(
+                f"{args.ui}/mcp", data=json.dumps(payload).encode(),
+                headers=headers, method="POST")
+            try:
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    return resp.status, dict(resp.headers), resp.read()
+            except urllib.error.HTTPError as exc:
+                return exc.code, dict(exc.headers or {}), exc.read()
+
+        status, headers, _data = mcp_post({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-03-26", "capabilities": {},
+                       "clientInfo": {"name": "smoke", "version": "0"}}})
+        session = headers.get("mcp-session-id") or headers.get("Mcp-Session-Id")
+        record("mcp initialize", status == 200 and bool(session),
+               f"http {status} session={bool(session)}")
+        status, _headers, data = mcp_post(
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, session)
+        names = []
+        if status == 200:
+            try:
+                names = [t.get("name") for t in json.loads(data.decode())
+                         .get("result", {}).get("tools", [])]
+            except ValueError:
+                pass
+        record("mcp lists generate_image", status == 200 and "generate_image" in names,
+               f"http {status} tools={names}")
+        status, _headers, data = mcp_post(
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+             "params": {"name": "generate_image",
+                        "arguments": {"prompt": "smoke test image"}}}, session)
+        job_url = ""
+        if status == 200:
+            try:
+                text = json.loads(data.decode())["result"]["content"][0]["text"]
+                job_url = re.search(r"/img/[^\)\s]+", text).group(0)
+            except (ValueError, AttributeError):
+                pass
+        record("mcp tool call returns image link", bool(job_url),
+               f"http {status} link={job_url}")
+        if job_url:
+            status, _headers, data = raw_get(f"{args.ui}{job_url}")
+            record("stub image served", status == 200 and
+                   data[:8] == b"\x89PNG\r\n\x1a\n",
+                   f"http {status} {len(data)} bytes")
+            req = urllib.request.Request(f"{args.ui}{job_url}?download=1",
+                                         method="HEAD")
+            disposition = ""
+            try:
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    disposition = resp.headers.get("content-disposition", "")
+            except urllib.error.HTTPError as exc:
+                disposition = (exc.headers or {}).get("content-disposition", "")
+            record("stub image downloadable", "attachment" in disposition,
+                   f"disposition={disposition!r}")
+        status, _headers, data = raw_get(f"{args.ui}/imgview/imgview.js")
+        record("viewer script served", status == 200 and b"aib-img-overlay" in data,
+               f"http {status}")
+        status, _headers, _data = raw_get(f"{args.ui}/img/nope-0000.png")
+        record("unknown image id is 404", status == 404, f"http {status}")
+
     # ---- reasoning and tools ----------------------------------------------
     body, _, status = http_json(
         f"{args.api}/v1/chat/completions",
