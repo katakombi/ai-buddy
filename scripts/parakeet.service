@@ -1,0 +1,28 @@
+# Parakeet ASR service as a user-level systemd unit (gpu25, no root needed).
+# Deploy with:
+#   mkdir -p ~/.config/systemd/user
+#   scp scripts/parakeet.service <host>:~/.config/systemd/user/parakeet.service
+#   ssh <host> 'systemctl --user daemon-reload && systemctl --user enable --now parakeet.service'
+# Logs: journalctl --user -u parakeet.service -f
+# The PARAKEET_* thread caps are mandatory: unbounded ORT sessions have been
+# OOM-killed on shared hosts during model load (see README).
+[Unit]
+Description=Parakeet ASR service (German primeline model, CPU)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/parakeet/parakeet-tdt-0.6b-v3-fastapi-openai
+Environment=PARAKEET_ORT_INTRA_THREADS=3
+Environment=PARAKEET_ORT_INTER_THREADS=1
+Environment=PARAKEET_WAITRESS_THREADS=1
+Environment=PARAKEET_USE_GPU=false
+Environment=PARAKEET_DEFAULT_MODEL=parakeet-primeline-de
+Environment=PARAKEET_MODELS_DIR=%h/parakeet/parakeet-tdt-0.6b-v3-fastapi-openai/models
+ExecStart=%h/venvs/parakeet/bin/python server.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

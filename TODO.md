@@ -136,6 +136,31 @@ unter `/props` tatsächlich funktioniert.
       Safety-Net (Pointer-Capture kann auf Mobile versagen), Press-Feedback
       (`:active`-Scale) und Halo-Ring + Zeit-Pille während der Aufnahme als
       Sichtbarkeits-Feedback. Headless per CDP-Touch im 390×844-Viewport
-      verifiziert (Tap ohne Auto-Send, Hold mit Auto-Send). Der Nutzer-Report
-      „Hold wird auf dem Handy ignoriert" bleibt offen, falls der neue Stand
-      dort weiter nicht greift (dann Browser/OS des Handys erfragen).
+      verifiziert (Tap ohne Auto-Send, Hold mit Auto-Send). Nutzer-Report
+      2026-12-05: Hold und Halo-Ring auf dem Handy funktionieren.
+
+## Nachtrag: ASR-Migration nach gpu25 mit User-Systemd (2026-12-05)
+
+Hintergrund: der parakeet-Dienst auf diphda starb erneut still (Log endet
+15:09 ohne Fehlerspur). Uberspace-7-Stack auf diphda kann kein
+User-Systemd (systemd 219, Manager startet nicht, Linger wirkungslos);
+gpu25 hat systemd 259 mit laufendem User-Manager und Linger=yes.
+
+- [x] Quelle `asr/` per rsync nach `gpu25:~/parakeet/parakeet-tdt-0.6b-v3-fastapi-openai/`
+      (ohne `__pycache__`/`temp_uploads`), Venv `~/venvs/parakeet` (Python 3.12,
+      onnx-asr 0.12.0, onnxruntime 1.32 CPU, fastapi/uvicorn/multipart/waitress).
+- [x] Modell `Buttermilk03/parakeet-primeline-onnx` per Stream-Relay
+      (tar `-h` gegen den HF-Blob-Symlink-Store von diphda) nach
+      `gpu25:.../models/` kopiert (891 MB, Byte-größe der Onnx-Dateien geprüft).
+- [x] User-Unit `scripts/parakeet.service` deployet
+      (`gpu25:~/.config/systemd/user/parakeet.service`), `enable --now`,
+      `Restart=always`/`RestartSec=5`, Logs via `journalctl --user -u
+      parakeet.service`. Kill-Test: SIGKILL auf den Main-PID ⇒ neuer PID in
+      ≤10 s, Health 200.
+- [x] Proxy umgestellt: `HYOA_ASR_URL`-Default in `start-hyoai.sh` jetzt
+      `http://127.0.0.1:5092` (kein Uberspace-Hopf mehr im ASR-Pfad), deployed,
+      Smoke-Test 24/24, DE- und EN-Transkription über `/asr` verifiziert.
+- [ ] Offene Entscheidung: öffentlicher `/parakeet`-Endpunkt auf diphda (502,
+      weil der Dienst dort ruht) — abschalten (`uberspace web backend delete
+      ai.kombrink.page/parakeet`) oder wiederbeleben; nichts davon bisher
+      angefasst. Die alte Fassung auf diphda bleibt unangetastet liegen.

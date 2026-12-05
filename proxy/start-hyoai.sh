@@ -82,7 +82,7 @@ fi
 # /mic serves the button assets. HYOA_MIC=0 rolls the whole feature back.
 if [[ "${HYOA_MIC:-1}" != "0" ]]; then
   extra_flags+=(--mic
-                --asr-url "${HYOA_ASR_URL:-https://ai.kombrink.page/parakeet}"
+                --asr-url "${HYOA_ASR_URL:-http://127.0.0.1:5092}"
                 --mic-max-seconds "${HYOA_MIC_MAX_SECONDS:-60}")
 fi
 
