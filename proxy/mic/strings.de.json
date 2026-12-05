@@ -1,0 +1,16 @@
+{
+  "pi-language": "de",
+  "start": "Sprachaufnahme starten",
+  "stop": "Aufnahme stoppen und transkribieren",
+  "recording": "nimmt auf — klicken stoppt, Esc bricht ab",
+  "transcribing": "transkribiere …",
+  "seconds": "s",
+  "noSpeech": "keine Sprache erkannt",
+  "micDenied": "Mikrofon nicht freigegeben",
+  "micMissing": "kein Mikrofon gefunden",
+  "noKey": "API-Key in den Einstellungen hinterlegen",
+  "asrUnreachable": "Transkription nicht erreichbar",
+  "failed": "Transkription fehlgeschlagen",
+  "insecure": "Mikrofon nur über https oder localhost verfügbar",
+  "unsupported": "Browser unterstützt keine Audioaufnahme"
+}

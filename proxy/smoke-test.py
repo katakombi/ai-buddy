@@ -86,6 +86,42 @@ def http_json(url, payload=None, timeout=120):
             return {"raw": raw}, dict(exc.headers), exc.code
 
 
+def raw_get(url, headers=None, timeout=20):
+    """GET returning (status, headers, body bytes); network errors give status 0."""
+    req = urllib.request.Request(url, headers=dict(headers or {}))
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, dict(resp.headers), resp.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, dict(exc.headers), exc.read()
+    except (urllib.error.URLError, OSError) as exc:
+        return 0, {}, str(exc).encode()
+
+
+def post_multipart(url, filename, data, headers=None, timeout=120):
+    """POST one file as multipart form data; return (status, body bytes)."""
+    boundary = b"aibuddySmokeBoundary7f3a9c"
+    parts = [b"--" + boundary + b"\r\n",
+             b'Content-Disposition: form-data; name="response_format"\r\n\r\njson\r\n',
+             b"--" + boundary + b"\r\n",
+             ('Content-Disposition: form-data; name="file"; filename="%s"\r\n' % filename).encode(),
+             b"Content-Type: application/octet-stream\r\n\r\n",
+             data + b"\r\n",
+             b"--" + boundary + b"--\r\n"]
+    body = b"".join(parts)
+    hdrs = {"content-type": "multipart/form-data; boundary=" + boundary.decode(),
+            "content-length": str(len(body))}
+    hdrs.update(headers or {})
+    req = urllib.request.Request(url, data=body, headers=hdrs)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read()
+    except (urllib.error.URLError, OSError) as exc:
+        return 0, str(exc).encode()
+
+
 def stream_once(url, payload, timeout=180):
     """Collect one SSE stream; return (content_deltas, finish, usage, seconds)."""
     req = urllib.request.Request(
@@ -120,6 +156,8 @@ def main():
     ap.add_argument("--model", default="gemma-4-31b-g32")
     ap.add_argument("--image", default=os.path.expanduser("~/a.jpg"),
                     help="image file for the vision check, skipped when missing")
+    ap.add_argument("--audio", default=os.path.expanduser("~/a.wav"),
+                    help="audio file for the ASR check, skipped when missing")
     ap.add_argument("--quick", action="store_true", help="skip vision and long prompt")
     ap.add_argument("--key", default=os.environ.get("AI_BUDDY_KEY", ""),
                     help="api key accepted by the proxy (default: $AI_BUDDY_KEY)")
@@ -149,6 +187,7 @@ def main():
 
     body, _, status = http_json(f"{args.ui}/healthz", timeout=10)
     record("proxy /healthz", status == 200, f"http {status} {body}")
+    mic_probe = body if isinstance(body, dict) else {}
 
     # ---- the proxy api gate ------------------------------------------------
     status = _anonymous(f"{args.ui}/llm/v1/models")
@@ -293,6 +332,44 @@ def main():
         derived = ((cap_bytes - 445_648_000) // 26_240) // 256 * 256
         record("n_ctx matches KV gauges", abs(derived - n_ctx) <= 256,
                f"derived={derived} reported={n_ctx}", hard=False)
+
+    # ---- voice input --------------------------------------------------------
+    if not mic_probe.get("asr"):
+        record("voice input", True, "proxy runs without --mic (HYOA_MIC=0)", hard=False)
+    else:
+        status, _headers, data = raw_get(f"{args.ui}/mic/mic.js")
+        record("mic.js is served", status == 200 and b"mediaDevices" in data,
+               f"http {status} {len(data)} bytes")
+        # The locale catalog is public like the script itself (no key needed).
+        status, _headers, data = raw_get(f"{args.ui}/mic/strings.de.json")
+        record("mic locale catalog is served", status == 200 and b"Sprachaufnahme" in data,
+               f"http {status} {len(data)} bytes")
+        status, _headers, _data = raw_get(f"{args.ui}/asr/health")
+        record("asr gate turns anonymous away", status == 401,
+               f"http {status}", hard=bool(AUTH))
+        if AUTH:
+            status, _headers, data = raw_get(f"{args.ui}/asr/health", AUTH, timeout=30)
+            ready = b'"ready":true' in data.replace(b" ", b"")
+            record("asr health passes through", status == 200 and ready,
+                   f"http {status} {data[:80]!r}")
+            audio_path = os.path.expanduser(args.audio)
+            if os.path.exists(audio_path):
+                with open(audio_path, "rb") as fh:
+                    wav = fh.read()
+                status, data = post_multipart(
+                    f"{args.ui}/asr/v1/audio/transcriptions", "smoke.wav", wav,
+                    AUTH, timeout=120)
+                text = ""
+                if status == 200:
+                    try:
+                        text = json.loads(data.decode()).get("text", "")
+                    except ValueError:
+                        pass
+                record("asr transcription round-trip", status == 200 and bool(text.strip()),
+                       f"http {status} text={text.strip()[:60]!r}")
+            else:
+                record("asr transcription round-trip", False,
+                       f"skipped, no audio file at {audio_path}", hard=False)
 
     # ---- reasoning and tools ----------------------------------------------
     body, _, status = http_json(

@@ -30,9 +30,17 @@ browser the same way rather than bolted onto every request: the served HTML
 seeds it into lc:settings, where HYOAI shows and edits it under Settings ->
 Behaviour. A prompt nobody can read in the interface is a prompt nobody can
 correct, so server-side injection is left to --system-prompt.
+
+Voice input: with --mic the served HTML carries a small injected script that
+records the microphone and posts it to an OpenAI-compatible ASR service
+(--asr-url, default the parakeet endpoint on the web host) through /asr, which
+uses the same api-key gate as /llm. The same flag lets this proxy transcribe
+input_audio attachments inline: every audio part is replaced by its transcript
+before the request reaches gewell, which cannot hear.
 """
 
 import argparse
+import base64
 import hashlib
 import hmac
 import http.client
@@ -41,10 +49,14 @@ import mimetypes
 import os
 import re
 import signal
+import socket
+import ssl
 import sys
 import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
 
 HOP_BY_HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
               "te", "trailers", "transfer-encoding", "upgrade"}
@@ -169,6 +181,135 @@ def normalize_max_tokens(body, default):
 def budget_error(resp_body):
     """True when gewell refused because prompt plus output exceed the KV budget."""
     return b"exceed the configured GPU KV capacity" in resp_body or b"budget" in resp_body
+
+
+# ---------- voice input: ASR forwarding and audio attachment transcription ----------
+
+ASR_MAX_BODY_BYTES = 64 * 1024 * 1024     # upload cap for forwarded /asr requests
+ASR_CONNECT_TIMEOUT = 5.0                 # seconds to establish the ASR connection
+ASR_READ_TIMEOUT = 120.0                  # seconds to wait for one transcription
+ASR_MAX_AUDIO_BYTES = 20 * 1024 * 1024   # decoded size of a single attachment
+
+
+class AsrError(Exception):
+    """An ASR failure that should reach the client as an HTTP error."""
+
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+def parse_asr_url(url):
+    """Split --asr-url into (scheme, host, port, base_path)."""
+    parts = urlsplit(url if "://" in url else "https://" + url)
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    return parts.scheme, parts.hostname, port, parts.path.rstrip("/")
+
+
+def asr_exchange(mic, method, rest, headers, body):
+    """Send one request to the ASR service, return (status, content_type, payload).
+
+    The service answers in one piece, so the response is read fully here. The
+    caller's credentials are never forwarded: /asr was gated here already, and
+    the service only ever sees this proxy's connection.
+    """
+    scheme, host, port, base = mic["target"]
+    raw = socket.create_connection((host, port), timeout=ASR_CONNECT_TIMEOUT)
+    if scheme == "https":
+        sock = ssl.create_default_context().wrap_socket(raw, server_hostname=host)
+    else:
+        sock = raw
+    sock.settimeout(ASR_READ_TIMEOUT)
+    factory = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+    conn = factory(host, port)
+    conn.sock = sock
+    try:
+        conn.putrequest(method, base + rest, skip_host=False)
+        conn.putheader("connection", "close")
+        for name, value in headers.items():
+            if name.lower() in HOP_BY_HOP:
+                continue
+            if name.lower() in ("host", "authorization", "x-api-key", "cookie"):
+                continue
+            conn.putheader(name, value)
+        conn.endheaders(body)
+        resp = conn.getresponse()
+        payload = resp.read()
+        return resp.status, resp.getheader("content-type") or "application/json", payload
+    finally:
+        conn.close()
+
+
+def build_multipart(boundary, filename, data):
+    """Multipart body with the two fields the transcription endpoint expects.
+
+    The model field stays out: the service falls back to its configured default
+    model, so switching languages means restarting the service, not editing
+    clients.
+    """
+    head = b"--" + boundary + b"\r\n"
+    out = [head,
+           b'Content-Disposition: form-data; name="response_format"\r\n\r\njson\r\n',
+           head,
+           ('Content-Disposition: form-data; name="file"; filename="%s"\r\n' % filename).encode(),
+           b"Content-Type: application/octet-stream\r\n\r\n",
+           data + b"\r\n",
+           b"--" + boundary + b"--\r\n"]
+    return b"".join(out)
+
+
+def transcribe_bytes(mic, data, ext):
+    """One ASR call returning the transcript text, or an AsrError."""
+    if len(data) > ASR_MAX_AUDIO_BYTES:
+        raise AsrError(413, "audio too large: %d MB exceeds the %d MB limit"
+                       % (len(data) // (1024 * 1024), ASR_MAX_AUDIO_BYTES // (1024 * 1024)))
+    boundary = uuid.uuid4().hex.encode()
+    body = build_multipart(boundary, "audio." + ext, data)
+    headers = {"content-type": "multipart/form-data; boundary=" + boundary.decode(),
+               "content-length": str(len(body)), "accept": "application/json"}
+    status, _ctype, payload = asr_exchange(mic, "POST", "/v1/audio/transcriptions",
+                                           headers, body)
+    if status != 200:
+        raise AsrError(502, "asr service answered %d: %s"
+                       % (status, payload[:160].decode("utf-8", "replace")))
+    try:
+        text = json.loads(payload.decode("utf-8", "replace")).get("text", "")
+    except ValueError:
+        raise AsrError(502, "asr service answered with invalid json")
+    text = text.strip()
+    if not text:
+        raise AsrError(502, "asr service returned an empty transcript")
+    return text
+
+
+def transcribe_input_audio(mic, body):
+    """Replace every input_audio part in a chat body with its transcript.
+
+    Returns (new_body, count). The first failure raises AsrError so the client
+    sees a clear error instead of a silently dropped attachment.
+    """
+    payload = json.loads(body)
+    count = 0
+    for message in payload.get("messages") or []:
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list):
+            continue
+        for index, part in enumerate(content):
+            if not isinstance(part, dict) or part.get("type") != "input_audio":
+                continue
+            audio = part.get("input_audio") or {}
+            try:
+                raw = base64.b64decode(audio.get("data") or "")
+            except (ValueError, TypeError):
+                raise AsrError(400, "input_audio part is not valid base64")
+            ext = (audio.get("format") or "wav").strip().lower() or "wav"
+            text = transcribe_bytes(mic, raw, ext)
+            content[index] = {"type": "text", "text": "(Audio transcript) " + text}
+            count += 1
+    if not count:
+        return body, 0
+    return json.dumps(payload, ensure_ascii=False).encode("utf-8"), count
 
 
 class Upstream:
@@ -646,7 +787,7 @@ def stream_paced(resp, wfile, interval_s, max_backlog=6):
 
 
 def make_handler(site, config_path, upstream, max_tokens_default, props, stream_pace_s,
-                  cli_prompt, prompt_if_absent, keys_file=None):
+                  cli_prompt, prompt_if_absent, keys_file=None, mic=None):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -678,6 +819,21 @@ def make_handler(site, config_path, upstream, max_tokens_default, props, stream_
             injected = 0
             if self.command == "POST" and "/completions" in rest and max_tokens_default:
                 body, injected = normalize_max_tokens(body, max_tokens_default)
+            audio_transcribed = 0
+            if mic and self.command == "POST" and "/completions" in rest and body \
+                    and b'"input_audio"' in body:
+                try:
+                    body, audio_transcribed = transcribe_input_audio(mic, body)
+                except AsrError as exc:
+                    self._respond(exc.status, json.dumps({"error": {
+                        "message": exc.message, "type": "server_error"}}).encode(),
+                        "application/json")
+                    self.log_message("asr failed for %s: %s", rest, exc.message)
+                    return
+                except ValueError:
+                    self._respond(400, b'{"error":"request body is not valid json"}\n',
+                                  "application/json")
+                    return
             system_action = "none"
             # Resolved per request: config.json is mtime-cached, so editing the
             # prompt takes effect on the next request without a restart.
@@ -699,6 +855,8 @@ def make_handler(site, config_path, upstream, max_tokens_default, props, stream_
                 self.send_header(name, value)
             if getattr(self, "injected_cap", 0):
                 self.send_header("x-gewell-max-tokens", "%d (injected)" % self.injected_cap)
+            if audio_transcribed:
+                self.send_header("x-gewell-audio-transcripts", str(audio_transcribed))
             if system_action != "none":
                 self.send_header("x-gewell-system-prompt",
                                  "%s (%d chars)" % (system_action, len(prompt_text)))
@@ -822,7 +980,10 @@ def make_handler(site, config_path, upstream, max_tokens_default, props, stream_
             with open(target, "rb") as handle:
                 data = handle.read()
             if target.endswith(".html"):
-                data = inject_defaults(data.decode("utf-8"), ui_defaults(config_path)).encode("utf-8")
+                script = ui_defaults(config_path)
+                if mic:
+                    script = (script or "") + mic["tag"]
+                data = inject_defaults(data.decode("utf-8"), script).encode("utf-8")
             ctype = mimetypes.guess_type(target)[0] or "application/octet-stream"
             if ctype in TEXT_TYPES and "charset" not in ctype:
                 ctype += "; charset=utf-8"
@@ -834,6 +995,72 @@ def make_handler(site, config_path, upstream, max_tokens_default, props, stream_
             #elif ctype.startswith("text/html") or target.endswith("config.json"):
             #    headers["cache-control"] = "no-cache"
             #self._respond(200, data, ctype, headers)
+
+        # ---------- voice input ----------
+
+        def _asr(self):
+            """Forward /asr/* to the ASR service behind the same key gate as /llm."""
+            keys, _default_label = load_keys(keys_file)
+            if keys:
+                label = match_key(provided_key(self.headers), keys)
+                if label is None:
+                    self._respond(401, json.dumps({"error": {
+                        "message": "missing or unknown api key",
+                        "type": "invalid_request_error",
+                        "code": "invalid_api_key"}}).encode(), "application/json",
+                        {"www-authenticate": 'Bearer realm="ai-buddy"'})
+                    self.log_message("rejected %s %s from %s: no valid api key",
+                                     self.command, self.path, self.client_address[0])
+                    return
+            if self.command not in ("GET", "POST"):
+                self._respond(405, b'{"error":"method not allowed"}\n', "application/json",
+                              {"allow": "GET, POST"})
+                return
+            length = self.headers.get("content-length")
+            try:
+                length_int = int(length) if length else 0
+            except ValueError:
+                length_int = 0
+            if length_int > ASR_MAX_BODY_BYTES:
+                self._respond(413, b'{"error":"upload too large"}\n', "application/json")
+                return
+            body = self.rfile.read(length_int) if length_int else None
+            rest = self.path[len("/asr"):] or "/"
+            headers = {}
+            ctype = self.headers.get("content-type")
+            if ctype:
+                headers["content-type"] = ctype
+            if body is not None:
+                headers["content-length"] = str(len(body))
+            try:
+                status, upstream_ctype, payload = asr_exchange(
+                    mic, self.command, rest, headers, body)
+            except (OSError, ssl.SSLError) as exc:
+                self._respond(502, json.dumps({"error": {
+                    "message": "asr service unreachable: %s" % exc}}).encode(),
+                    "application/json")
+                self.log_message("asr unreachable for %s: %s", rest, exc)
+                return
+            self._respond(status, payload, upstream_ctype, {"cache-control": "no-store"})
+
+        def _mic_static(self):
+            """Serve the injected mic assets: mic.js plus locale catalogs."""
+            name = self.path[len("/mic/"):].split("?")[0]
+            allowed = (name == "mic.js" or
+                       re.fullmatch(r"strings\.[A-Za-z]{2}(-[A-Za-z0-9]+)?\.json", name))
+            if self.command not in ("GET", "HEAD") or not allowed:
+                self._respond(404, b"not found", "text/plain; charset=utf-8")
+                return
+            target = os.path.join(mic["dir"], name)
+            if not os.path.isfile(target):
+                self._respond(404, b"not found", "text/plain; charset=utf-8")
+                return
+            with open(target, "rb") as handle:
+                data = handle.read()
+            ctype = mimetypes.guess_type(name)[0] or "application/octet-stream"
+            if ctype in TEXT_TYPES and "charset" not in ctype:
+                ctype += "; charset=utf-8"
+            self._respond(200, data, ctype, {"cache-control": "no-store"})
 
         def _respond(self, status, body, ctype, extra=None):
             self.send_response(status)
@@ -848,11 +1075,18 @@ def make_handler(site, config_path, upstream, max_tokens_default, props, stream_
         def _route(self):
             if self.path.startswith(upstream.prefix):
                 self._proxy()
+            elif mic and (self.path == "/asr" or self.path.startswith("/asr/")):
+                self._asr()
+            elif mic and self.path.startswith("/mic/"):
+                self._mic_static()
             elif self.path.startswith("/healthz"):
                 keys, _unused = load_keys(keys_file)
                 probe = {"status": "ok", "site": site,
                          "upstream": "%s:%d" % (upstream.host, upstream.port),
                          "api_keys": len(keys)}
+                if mic:
+                    scheme, host, port, base = mic["target"]
+                    probe["asr"] = "%s://%s:%d%s" % (scheme, host, port, base or "/")
                 self._respond(200, json.dumps(probe).encode(), "application/json")
             else:
                 self._static()
@@ -901,6 +1135,14 @@ def main():
     parser.add_argument("--props-ttl", type=float, default=15.0, help="seconds to cache /props")
     parser.add_argument("--max-tokens", type=int, default=2048,
                         help="output cap injected when the request has none (0: never inject)")
+    parser.add_argument("--mic", action="store_true",
+                        help="inject the voice-input button and serve /asr and /mic")
+    parser.add_argument("--mic-dir", default="",
+                        help="directory holding mic.js (default: <this script>/mic)")
+    parser.add_argument("--asr-url", default="https://ai.kombrink.page/parakeet",
+                        help="base URL of the parakeet ASR service")
+    parser.add_argument("--mic-max-seconds", type=int, default=60,
+                        help="hard recording limit the injected button enforces")
     args = parser.parse_args()
 
     if not os.path.isdir(args.site):
@@ -916,9 +1158,19 @@ def main():
                 text = handle.read()
         except OSError as exc:
             parser.error("cannot read --system-prompt file: %s" % exc)
+    mic = None
+    if args.mic:
+        mic_dir = args.mic_dir or os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "mic")
+        if not os.path.isfile(os.path.join(mic_dir, "mic.js")):
+            parser.error("--mic needs a mic.js; looked in %s" % mic_dir)
+        mic = {"dir": mic_dir, "target": parse_asr_url(args.asr_url),
+               "tag": '<script src="/mic/mic.js" defer '
+                      'data-asr="/asr/v1/audio/transcriptions" '
+                      'data-max-seconds="%d"></script>\n' % max(5, args.mic_max_seconds)}
     handler = make_handler(os.path.abspath(args.site), args.config, upstream, cap, props, pace,
                            text.strip(), args.system_prompt_if_absent,
-                           args.keys_file or None)
+                           args.keys_file or None, mic)
     server = ThreadingHTTPServer((args.listen_host, args.listen_port), handler)
     server.daemon_threads = True
     # Small SSE frames must leave immediately: with Nagle enabled the kernel
@@ -946,6 +1198,10 @@ def main():
         print("  /props: ctx=%s vision=%s audio=%s tools=%s slots=%d" % (
             derive_context_tokens(upstream) or args.ctx_fallback, args.vision, args.audio, args.tools,
             args.slots), flush=True)
+    if mic:
+        scheme, host, port, base = mic["target"]
+        print("  mic: button injected, /asr -> %s://%s:%d%s (key gate %s)" % (
+            scheme, host, port, base or "/", "on" if args.keys_file else "off"), flush=True)
     server.serve_forever()
     os._exit(0)
 

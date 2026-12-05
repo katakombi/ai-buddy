@@ -14,10 +14,13 @@
 # on a 5.5 s answer. Set it to 20 to try the even rhythm.
 # HYOA_SLOTS reports gewell's --max-batch in /props, HYOA_CTX overrides the
 # context size reported there (0 derives it from gewell's own KV metrics).
-# HYOA_AUDIO reports audio input in /props although gewell cannot handle it, to
-# try the audio attachment UI (HYOA_AUDIO=0 for the truthful answer).
+# HYOA_AUDIO reports audio input in /props; with HYOA_MIC=1 the proxy also
+# transcribes audio attachments via parakeet, so the report is honest again
+# (HYOA_AUDIO=0 for the truthful answer without transcription).
+# HYOA_MIC=1 (default) injects the voice-input mic button, serves the key-gated
+# /asr route and /mic assets, and enables attachment transcription.
 # Tunables (environment): HYOA_HOST, HYOA_PORT, HYOA_SITE, HYOA_CONFIG,
-#   HYOA_KEYS_FILE,
+#   HYOA_KEYS_FILE, HYOA_MIC, HYOA_ASR_URL, HYOA_MIC_MAX_SECONDS,
 #   GEWELL_HOST, GEWELL_PORT, HYOA_RESTART_DELAY, HYOA_LOG_DIR
 set -euo pipefail
 
@@ -65,13 +68,22 @@ if [[ "${HYOA_SYSTEM_PROMPT_IF_ABSENT:-0}" == "1" ]]; then
   extra_flags+=(--system-prompt-if-absent)
 fi
 
-# HYOA_AUDIO reports audio input in /props. gewell has no audio path at all, so
-# this is a deliberate lie to open the audio entry of the chat UI: HyoAI then
-# sends a base64 input_audio part and gewell answers with an error. That is the
-# honest end of a model that cannot listen, and it is what makes the button
-# testable. HYOA_AUDIO=0 reports the truth again.
+# HYOA_AUDIO reports audio input in /props and opens the audio attachment UI.
+# gewell itself cannot hear; with HYOA_MIC=1 the proxy transcribes input_audio
+# attachments via parakeet before forwarding, so the attachment path works.
+# With HYOA_MIC=0 and HYOA_AUDIO=1 the flag remains a deliberate lie that lets
+# the UI be tested. HYOA_AUDIO=0 reports the truth.
 if [[ "${HYOA_AUDIO:-1}" != "0" ]]; then
   extra_flags+=(--audio)
+fi
+
+# Voice input: the mic button is injected into the served HTML, /asr forwards
+# to the parakeet service on the web host behind the same key gate as /llm, and
+# /mic serves the button assets. HYOA_MIC=0 rolls the whole feature back.
+if [[ "${HYOA_MIC:-1}" != "0" ]]; then
+  extra_flags+=(--mic
+                --asr-url "${HYOA_ASR_URL:-https://ai.kombrink.page/parakeet}"
+                --mic-max-seconds "${HYOA_MIC_MAX_SECONDS:-60}")
 fi
 
 # Api keys gate the /llm API for anyone reaching this port from outside. The
