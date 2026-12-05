@@ -21,7 +21,7 @@
 # /asr route and /mic assets, and enables attachment transcription.
 # Tunables (environment): HYOA_HOST, HYOA_PORT, HYOA_SITE, HYOA_CONFIG,
 #   HYOA_KEYS_FILE, HYOA_MIC, HYOA_ASR_URL, HYOA_MIC_MAX_SECONDS,
-#   HYOA_IMAGE_GEN, HYOA_IMAGE_BACKEND,
+#   HYOA_IMAGE_GEN, HYOA_IMAGE_BACKEND, HYOA_MCP_RATE, HYOA_MCP_EXEMPT,
 #   GEWELL_HOST, GEWELL_PORT, HYOA_RESTART_DELAY, HYOA_LOG_DIR
 set -euo pipefail
 
@@ -92,10 +92,15 @@ fi
 # up through the mcp.servers entry of config.json pointing at /mcp. The flux
 # backend orchestrates the strata elastic VRAM around each image (see fluxctl
 # .py); HYOA_IMAGE_BACKEND=stub falls back to the placeholder image, and
-# HYOA_IMAGE_GEN=0 rolls the whole feature back.
+# HYOA_IMAGE_GEN=0 rolls the whole feature back. /mcp is open (no key possible
+# in browser-visible config), so tools/call is rate limited per IP:
+# HYOA_MCP_RATE=6 by default, HYOA_MCP_RATE=0 disables it, and HYOA_MCP_EXEMPT
+# lists IPs that skip the limit (default: the maintainer's egress IP for tests).
 if [[ "${HYOA_IMAGE_GEN:-1}" != "0" ]]; then
   extra_flags+=(--image-gen)
   extra_flags+=(--image-backend "${HYOA_IMAGE_BACKEND:-flux}")
+  extra_flags+=(--mcp-rate "${HYOA_MCP_RATE:-6}")
+  extra_flags+=(--mcp-exempt "${HYOA_MCP_EXEMPT:-92.209.213.197}")
 fi
 
 # Api keys gate the /llm API for anyone reaching this port from outside. The

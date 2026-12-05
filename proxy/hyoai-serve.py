@@ -730,13 +730,14 @@ MCP_RATE_WINDOW_S = 3600.0
 class McpRateLimiter:
     """Fixed-window counter of tools/call messages per client IP."""
 
-    def __init__(self, limit):
+    def __init__(self, limit, exempt=None):
         self.limit = int(limit or 0)
+        self.exempt = set(exempt or ())
         self.lock = threading.Lock()
         self.hits = {}
 
     def allow(self, ip):
-        if not self.limit:
+        if not self.limit or ip in self.exempt:
             return True
         now = time.time()
         with self.lock:
@@ -1379,9 +1380,11 @@ def make_handler(site, config_path, upstream, max_tokens_default, props, stream_
                 return
             # Only real generations cost GPU time, so only tools/call counts.
             if mcp_rate and _has_tool_call(parsed):
-                print("mcp tools/call from %s (%s/h limit)" % (
-                    _client_ip(self), mcp_rate.limit), flush=True)
-                if not mcp_rate.allow(_client_ip(self)):
+                client = _client_ip(self)
+                if client in mcp_rate.exempt:
+                    print("mcp tools/call from %s (exempt from rate limit)"
+                          % client, flush=True)
+                elif not mcp_rate.allow(client):
                     self._respond(
                         429,
                         json.dumps(_mcp_error(_first_rpc_id(parsed), -32029,
@@ -1536,6 +1539,7 @@ def make_handler(site, config_path, upstream, max_tokens_default, props, stream_
                     probe["image_gen"] = "/mcp"
                     probe["image_backend"] = imggen["backend"]
                     probe["mcp_rate"] = mcp_rate.limit if mcp_rate else 0
+                    probe["mcp_exempt"] = sorted(mcp_rate.exempt) if mcp_rate else []
                 self._respond(200, json.dumps(probe).encode(), "application/json")
             else:
                 self._static()
@@ -1603,6 +1607,9 @@ def main():
     parser.add_argument("--mcp-rate", type=int, default=6,
                         help="tools/call messages per hour per IP on /mcp "
                              "(0 disables the limit)")
+    parser.add_argument("--mcp-exempt", default="",
+                        help="comma-separated IPs exempt from the /mcp rate "
+                             "limit (maintenance and testing)")
     parser.add_argument("--flux-dir", default=fluxctl.DEFAULT_STUDIO_DIR,
                         help="directory of the flux studio checkout")
     parser.add_argument("--flux-port", type=int, default=fluxctl.DEFAULT_STUDIO_PORT,
@@ -1663,7 +1670,9 @@ def main():
                   "view_dir": view_dir, "backend": args.image_backend,
                   "orchestrator": orchestrator, "artifact_dir": image_dir,
                   "tag": '<script src="/imgview/imgview.js" defer></script>\n'}
-    mcp_limiter = McpRateLimiter(args.mcp_rate)
+    mcp_limiter = McpRateLimiter(
+        args.mcp_rate,
+        [part.strip() for part in args.mcp_exempt.split(",") if part.strip()])
     handler = make_handler(os.path.abspath(args.site), args.config, upstream, cap, props, pace,
                            text.strip(), args.system_prompt_if_absent,
                            args.keys_file or None, mic, imggen, mcp_limiter)

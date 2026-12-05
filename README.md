@@ -184,11 +184,13 @@ bevor echter Generator angebunden wird. Architektur festgelegt 2026-12-05:
   1024×1024 ~1,4 MB; strata danach wieder bei reserve 512 / 9767 Slots.
 - **Rate-Limit:** `/mcp` ist offen (die MCP-Header aus `config.json` liegen im
   Browser und können daher keinen Geheimnis-Key tragen); deshalb zählt pro IP
-  ein fixes Fenster von 6 `tools/call`-Messages pro Stunde
-  (`--mcp-rate`, 0 = aus), danach HTTP 429 mit JSON-RPC-Fehler -32029.
-  Gezählt werden nur echte Generierungen; die IP kommt aus
-  `X-Forwarded-For` (Uberspace setzt das Header, verifiziert 2026-12-05).
-  Jeder `tools/call` wird mit der berechneten IP geloggt.
+  ein fixes Fenster von 6 `tools/call`-Messages pro Stunde, danach HTTP 429
+  mit JSON-RPC-Fehler -32029. Gezählt werden nur echte Generierungen; die IP
+  kommt aus `X-Forwarded-For` (Uberspace setzt das Header, verifiziert
+  2026-12-05); jeder `tools/call` wird mit der berechneten IP geloggt.
+  Schalter im Start-Skript: `HYOA_MCP_RATE` (Default 6, `0` = aus) und
+  `HYOA_MCP_EXEMPT` (kommagetrennte IPs ohne Limit; Default ist die
+  Egress-IP des Maintainers zum Testen — bei Wechsel der IP anpassen).
 - **Rollback:** `HYOA_IMAGE_GEN=0 ./start-hyoai.sh` auf gpu25; der Config-Eintrag
   `mcp.servers` kann separat entfernt werden.
 - **Falle 1:** Ein Modell-Eintrag mit `"mcpServers": []` schließt ALLE MCP-Server

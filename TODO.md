@@ -127,3 +127,11 @@ der Generierung stoppt der Dienst und strata bekommt sein VRAM zurück.
       Download-Button).
 - [x] Headless-Tests: swap.js (Stub-Job pending→done, Reopen-Regression) und
       fluge2e.js (echte flux-Generierung, Inline-Swap, Lightbox, Reopen).
+
+## Nachtrag: Rate-Limit-Schalter und IP-Exempt (2026-12-05)
+
+- [x] /mcp-Rate-Limit um Allowlist ergänzt (--mcp-exempt bzw. HYOA_MCP_EXEMPT,
+      Default: Egress-IP des Nutzers zum Testen) und HYOA_MCP_RATE=0 als
+      kompletter Kill-Switch im Start-Skript verdrahtet.
+- [x] Lokal verifiziert (exempt-IP 3x200 bei Limit 2, fremde IP ab 3. Call
+      429) und live bestätigt (Public-Probe loggt "exempt from rate limit").
