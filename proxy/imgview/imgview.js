@@ -17,6 +17,7 @@
         download: "Download",
         openImage: "Open generated image",
         placeholder: "Placeholder image (stub)",
+        inlineImage: "Generated image",
         pending: "Generating...",
         failed: "Generation failed",
         timeout: "Timed out waiting for the image",
@@ -78,7 +79,9 @@
             "text-decoration:none;}" +
             ".aib-img-bar a:hover,.aib-img-bar button:hover{filter:brightness(1.15);}" +
             ".aib-img-status{color:#eee;font-size:14px;padding:16px 20px;text-align:" +
-            "center;min-width:240px;max-width:70vw;}";
+            "center;min-width:240px;max-width:70vw;}" +
+            "img.aib-img-inline{display:block;max-width:100%;margin:4px 0;" +
+            "border-radius:12px;border:1px solid var(--border, #444);cursor:pointer;}";
         document.head.appendChild(style);
     }
 
@@ -214,18 +217,115 @@
         stopPolling();
         currentHref = null;
         if (overlay && overlay.parentNode) overlay.parentNode.removeChild(overlay);
+        // The variable must die with the element, otherwise the next open
+        // would render into the detached div and show nothing.
+        overlay = null;
     }
 
     document.addEventListener("keydown", function (event) {
         if (event.key === "Escape" && overlay) closeLightbox();
     });
 
+    // --------------------------------------------------------------- inline swap
+    // Watch the chat for links to /img/*.png, poll the job status and replace
+    // the link with a real <img> once the generation is done. React may
+    // recreate the link later (conversation switch); the observer re-swaps.
+    var jobs = {};
+
+    function jobIdFromHref(href) {
+        var match = href.match(/\/img\/([A-Za-z0-9._-]+?)\.png/);
+        return match ? match[1] : null;
+    }
+
+    function swapToImage(jobId, url) {
+        var anchors = document.querySelectorAll('a[href*="/img/"]');
+        Array.prototype.forEach.call(anchors, function (anchor) {
+            // Never touch the lightbox's own download link or anything inside
+            // the overlay: only message links get swapped.
+            if (anchor.closest(".aib-img-overlay")) return;
+            var href = anchor.getAttribute("href") || "";
+            if (href.indexOf("download=1") !== -1) return;
+            if (jobIdFromHref(href) !== jobId) return;
+            var img = document.createElement("img");
+            img.src = url;
+            img.alt = STRINGS.inlineImage;
+            img.className = "aib-img-inline";
+            img.setAttribute("data-aib-img", jobId);
+            if (anchor.parentNode) anchor.parentNode.replaceChild(img, anchor);
+        });
+    }
+
+    function watchJob(jobId) {
+        var entry = jobs[jobId];
+        if (!entry) entry = jobs[jobId] = {polls: 0, timer: null, status: "pending"};
+        if (entry.status === "done") {
+            swapToImage(jobId, entry.url);
+            return;
+        }
+        if (entry.timer || entry.status === "failed") return;
+        var schedule = function () {
+            entry.polls += 1;
+            if (entry.polls > 240) {
+                entry.status = "failed";
+                return;
+            }
+            entry.timer = setTimeout(tick, 3000);
+        };
+        var tick = function () {
+            entry.timer = null;
+            fetch("/img/" + jobId + ".json", {cache: "no-store"}).then(function (resp) {
+                if (!resp.ok) return null;
+                return resp.json();
+            }).then(function (job) {
+                if (!job) {
+                    schedule();
+                    return;
+                }
+                entry.status = job.status;
+                if (job.status === "done") {
+                    entry.url = job.url || ("/img/" + jobId + ".png");
+                    swapToImage(jobId, entry.url);
+                    return;
+                }
+                if (job.status === "failed") return;
+                schedule();
+            }).catch(function () {
+                schedule();
+            });
+        };
+        tick();
+    }
+
+    function scanAnchors() {
+        var anchors = document.querySelectorAll('a[href*="/img/"]');
+        Array.prototype.forEach.call(anchors, function (anchor) {
+            var jobId = jobIdFromHref(anchor.getAttribute("href") || "");
+            if (jobId) watchJob(jobId);
+        });
+    }
+
+    var observer = new MutationObserver(scanAnchors);
+    function startObserver() {
+        observer.observe(document.body, {childList: true, subtree: true});
+        scanAnchors();
+    }
+    if (document.readyState === "loading") {
+        document.addEventListener("DOMContentLoaded", startObserver);
+    } else {
+        startObserver();
+    }
+
     document.addEventListener("click", function (event) {
         var target = event.target;
         if (!target || typeof target.closest !== "function") return;
-        var link = target.closest('a[href*="/img/"]');
+        var link = target.closest('a[href*="/img/"], img[data-aib-img]');
         if (!link) return;
-        var href = link.getAttribute("href") || "";
+        var href;
+        if (link.tagName === "IMG") {
+            href = "/img/" + link.getAttribute("data-aib-img") + ".png";
+        } else {
+            href = link.getAttribute("href") || "";
+        }
         if (href.indexOf("/img/") === -1) return;
         event.preventDefault();
         openLightbox(href);

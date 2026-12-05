@@ -115,3 +115,15 @@ der Generierung stoppt der Dienst und strata bekommt sein VRAM zurück.
       X-Forwarded-For (von Uberspace gesetzt, live verifiziert).
 - [x] Inaktive flux-studio-Instanz auf gpu25 Port 12345 (Start 13:28,
       360 MiB CUDA-Kontext) auf Anweisung des Nutzers gestoppt.
+
+## Nachtrag: Inline-Bild und Lightbox-Fix (2026-12-05)
+
+- [x] Der Link zum fertigen Bild wird durch ein echtes Inline-Bild ersetzt
+      (MutationObserver + Job-Polling), mit Self-Healing bei React-Re-Render.
+- [x] Lightbox-reopen-Bug behoben: die overlay-Variable wurde beim Schließen
+      nicht geleert, dadurch blieb der nächste Öffnungsversuch unsichtbar.
+- [x] Swap überspringt den Download-Link der Lightbox (er matchte vorher das
+      Link-Muster und wurde selbst ersetzt, dadurch verschwand der
+      Download-Button).
+- [x] Headless-Tests: swap.js (Stub-Job pending→done, Reopen-Regression) und
+      fluge2e.js (echte flux-Generierung, Inline-Swap, Lightbox, Reopen).

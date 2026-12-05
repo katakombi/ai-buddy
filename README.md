@@ -172,6 +172,13 @@ bevor echter Generator angebunden wird. Architektur festgelegt 2026-12-05:
 - **Viewer-Polling:** `imgview.js` pollt `GET /img/<id>.json` (status/phase/
   seed/error) und zeigt bis zum Done den deutschen Phasentext aus
   `strings.de.json`; Download-Link erst bei Done.
+- **Inline-Swap:** Ein MutationObserver watched den Chat, pollt jeden
+  `/img/<id>.png`-Link und ersetzt ihn, sobald das Job `done` ist, durch ein
+  echtes `<img>` — Feedback ohne Klick. Baut React den Link später neu auf
+  (Konversationswechsel), tauscht der Observer wieder. Die Lightbox lässt
+  sich von Link und Inline-Bild öffnen und öffnet nach dem Schließen korrekt
+  erneut (Fix: die `overlay`-Variable wurde beim Schließen nicht geleert).
+  Der Swap überspringt bewusst den Download-Link der Lightbox selbst.
 - **Gemessen (2026-12-05, gpu25):** kompletter Zyklus ~24 s (shrink 5 s,
   Studio-Cold-Start aus dem Page-Cache, 16 Steps, restore sofort); Bild
   1024×1024 ~1,4 MB; strata danach wieder bei reserve 512 / 9767 Slots.
