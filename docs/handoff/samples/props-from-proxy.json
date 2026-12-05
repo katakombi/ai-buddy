@@ -1,0 +1,16 @@
+{
+    "model_path": "/home/holu/models/gewell/gemma4-31b-g32",
+    "model_alias": "gemma-4-31b-g32",
+    "total_slots": 1,
+    "build_info": "gewell (see build/gewell --version)",
+    "default_generation_settings": {
+        "n_ctx": 105472
+    },
+    "chat_template_caps": {
+        "supports_tool_calls": true
+    },
+    "modalities": {
+        "vision": true,
+        "audio": false
+    }
+}

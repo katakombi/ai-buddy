@@ -1,0 +1,35 @@
+# Secrets — never commit real keys (only *.example.json is tracked)
+auth/keys.json
+*.key
+*.pem
+
+# Model weights and binary blobs stay on the servers
+models/
+*.gguf
+*.safetensors
+*.onnx
+*.bin
+*.pt
+*.tar.gz
+*.zip
+
+# Frontend build artifacts and dependencies
+node_modules/
+.next/
+out/
+dist/
+
+# Engine build artifacts
+engine/build/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Test audio recordings
+*.wav
+
+# Editor / OS
+*.swp
+.DS_Store

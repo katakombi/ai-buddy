@@ -1,0 +1,149 @@
+{
+  "seedVersion": 1,
+  "appName": "AIBuddy",
+  "defaultModel": "gemma4",
+  "models": [
+    {
+      "id": "gemma4",
+      "name": "Gemma-4 31B (gewell@3090)",
+      "shortName": "Gemma-4 31B",
+      "baseUrl": "/llm",
+      "type": "llama.cpp",
+      "model": "gemma-4-31b-g32",
+      "streaming": true,
+      "sendContext": true,
+      "tools": true,
+      "supportsToolChoice": true,
+      "runtimeProps": true,
+      "mcpServers": [],
+      "effort": {
+        "default": "off",
+        "levels": [
+          {
+            "id": "off",
+            "label": "Aus",
+            "body": {
+              "reasoning_effort": "none"
+            }
+          },
+          {
+            "id": "low",
+            "label": "Niedrig",
+            "body": {
+              "reasoning_effort": "low"
+            }
+          },
+          {
+            "id": "medium",
+            "label": "Mittel",
+            "body": {
+              "reasoning_effort": "medium"
+            }
+          },
+          {
+            "id": "high",
+            "label": "Hoch",
+            "body": {
+              "reasoning_effort": "high"
+            }
+          }
+        ]
+      },
+      "thinking": {
+        "disabled": true
+      }
+    }
+  ],
+  "tools": {
+    "enabledByDefault": true
+  },
+  "suggestions": {
+    "de": [
+      {
+        "label": "Schreiben",
+        "icon": "pen-line",
+        "items": [
+          {
+            "title": "Text zusammenfassen",
+            "prompt": "Fasse den folgenden Text in fünf Stichpunkten zusammen:"
+          },
+          {
+            "title": "Antwort formulieren",
+            "prompt": "Formuliere eine freundliche, knappe Antwort auf die folgende Nachricht:"
+          },
+          {
+            "title": "Bild beschreiben",
+            "send": false,
+            "prompt": "Beschreibe das hochgeladene Bild in zwei Sätzen."
+          }
+        ]
+      },
+      {
+        "label": "Technik",
+        "icon": "code",
+        "items": [
+          {
+            "title": "Fehlermeldung erklären",
+            "send": false,
+            "prompt": "Erkläre die folgende Fehlermeldung und schlage eine Lösung vor:"
+          },
+          {
+            "title": "Datum und Uhrzeit",
+            "prompt": "Nenne mir das aktuelle Datum mit Wochentag und Uhrzeit."
+          }
+        ]
+      }
+    ],
+    "en": [
+      {
+        "label": "Writing",
+        "icon": "pen-line",
+        "items": [
+          {
+            "title": "Summarize a text",
+            "prompt": "Summarize the following text in five bullet points:"
+          },
+          {
+            "title": "Describe an image",
+            "send": false,
+            "prompt": "Describe the uploaded picture in two sentences."
+          }
+        ]
+      },
+      {
+        "label": "Technical",
+        "icon": "code",
+        "items": [
+          {
+            "title": "Explain an error",
+            "send": false,
+            "prompt": "Explain the following error message and suggest a fix:"
+          }
+        ]
+      }
+    ]
+  },
+  "uiDefaults": {
+    "skin": "warm",
+    "lang": "de",
+    "theme": "system",
+    "chatWidth": "xlarge",
+    "tools": {
+      "policies": {
+        "clock/current_time": "allow"
+      }
+    },
+    "sampling": {
+      "temperature": 0.6,
+      "topP": 0.95,
+      "topK": 40,
+      "minP": 0.0
+    },
+    "penalties": {
+      "repeatPenalty": 1.0,
+      "presencePenalty": 0.0,
+      "frequencyPenalty": 0.0
+    }
+  },
+  "systemPrompt": "Antworte auf Deutsch, auch wenn die Frage auf Englisch ist. Keine Einleitung, keine Wiederholung der Frage. Nutze das Uhrzeit-Tool. Bevorzuge tabellarische Darstellung, splitte sie auf, wenn sie mehr als vier oder fünf Einträge haben, und sich das organisatorisch anbietet"
+}

@@ -1,0 +1,12 @@
+# Cost of the current workaround (same host, same build, RTX 3090 GPU1)
+
+Mode                              Decode tok/s   Prefill tok/s   Sampled?  Concurrent?
+MTP depth 5 + temperature 0       54.1 - 54.5    1014 (9.5k)     no        one in flight
+MTP off (--mtp-depth 0)           31.7 - 32.5    1014 (9.5k)     yes       yes (max-batch 2)
+Two parallel requests, MTP off    ~30 each       -               yes       ~60 tok/s total
+Long context 59k-64k tokens       -              702 - 713       -         -
+Prefix-cache hit                  -              TTFT 0.014-0.023 s        -
+
+MTP acceptance at depth 5, greedy: 47 accepted of 100 draft tokens, median 2.5/step.
+So MTP is worth about +70 percent decode throughput; losing it on Ampere whenever
+temperature > 0 is the practical impact of this bug.

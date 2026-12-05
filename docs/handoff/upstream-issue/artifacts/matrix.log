@@ -1,0 +1,29 @@
+
+=== A default MTP, fp8 KV (mtp-depth=5 kv=fp8) ===
+  greedy temperature=0     OK   completion_tokens=35
+  sampled temperature=0.6  FAIL {"error":{"code":"execution_failed","message":"guard batch MTP proposal: no kernel image is available for execution on the device","param":null,"type"
+  log: HTTP 500 | POST /v1/chat/completions | request req-12833977637278-6 | guard batch MTP proposal: no kernel image is available for execution on the device
+
+=== B MTP depth 1, fp8 KV (mtp-depth=1 kv=fp8) ===
+  greedy temperature=0     OK   completion_tokens=35
+  sampled temperature=0.6  FAIL {"error":{"code":"execution_failed","message":"guard batch MTP proposal: no kernel image is available for execution on the device","param":null,"type"
+  log: HTTP 500 | POST /v1/chat/completions | request req-12845132476351-9 | guard batch MTP proposal: no kernel image is available for execution on the device
+
+=== C MTP depth 2, fp8 KV (mtp-depth=2 kv=fp8) ===
+  greedy temperature=0     OK   completion_tokens=35
+  sampled temperature=0.6  FAIL {"error":{"code":"execution_failed","message":"guard batch MTP proposal: no kernel image is available for execution on the device","param":null,"type"
+  log: HTTP 500 | POST /v1/chat/completions | request req-12860621132118-9 | guard batch MTP proposal: no kernel image is available for execution on the device
+
+=== D MTP depth 3, fp8 KV (mtp-depth=3 kv=fp8) ===
+  greedy temperature=0     OK   completion_tokens=33
+  sampled temperature=0.6  FAIL {"error":{"code":"execution_failed","message":"guard batch MTP proposal: no kernel image is available for execution on the device","param":null,"type"
+  log: HTTP 500 | POST /v1/chat/completions | request req-12876704377163-9 | guard batch MTP proposal: no kernel image is available for execution on the device
+
+=== E default MTP, bf16 KV (mtp-depth=5 kv=bf16) ===
+  greedy temperature=0     OK   completion_tokens=35
+  sampled temperature=0.6  FAIL {"error":{"code":"execution_failed","message":"guard batch MTP proposal: no kernel image is available for execution on the device","param":null,"type"
+  log: HTTP 500 | POST /v1/chat/completions | request req-12892412907978-9 | guard batch MTP proposal: no kernel image is available for execution on the device
+
+=== F no MTP (control) (mtp-depth=0 kv=fp8) ===
+  greedy temperature=0     OK   completion_tokens=30
+  sampled temperature=0.6  OK   completion_tokens=30
