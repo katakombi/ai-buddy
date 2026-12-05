@@ -178,7 +178,10 @@ bevor echter Generator angebunden wird. Architektur festgelegt 2026-12-05:
   (Konversationswechsel), tauscht der Observer wieder. Die Lightbox lässt
   sich von Link und Inline-Bild öffnen und öffnet nach dem Schließen korrekt
   erneut (Fix: die `overlay`-Variable wurde beim Schließen nicht geleert).
-  Der Swap überspringt bewusst den Download-Link der Lightbox selbst.
+  Der Swap überspringt bewusst den Download-Link der Lightbox selbst. Solange
+  die Lightbox offen ist, bleibt die Inline-Kopie per `body.aib-img-open`
+  ausgeblendet und der Hintergrund fast deckend (85 % Schwarz): sonst war man
+  mit einem hellen, versetzten Zweitelexemplar konfrontiert („doppeltes Bild“).
 - **Gemessen (2026-12-05, gpu25):** kompletter Zyklus ~24 s (shrink 5 s,
   Studio-Cold-Start aus dem Page-Cache, 16 Steps, restore sofort); Bild
   1024×1024 ~1,4 MB; strata danach wieder bei reserve 512 / 9767 Slots.

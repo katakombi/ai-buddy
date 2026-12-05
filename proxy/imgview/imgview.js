@@ -67,8 +67,9 @@
         style.id = "aib-imgview-style";
         style.textContent =
             ".aib-img-overlay{position:fixed;inset:0;z-index:100;display:flex;" +
-            "align-items:center;justify-content:center;background:rgba(0,0,0,.65);" +
+            "align-items:center;justify-content:center;background:rgba(0,0,0,.85);" +
             "backdrop-filter:blur(2px);}" +
+            "body.aib-img-open img.aib-img-inline{visibility:hidden;}" +
             ".aib-img-box{display:flex;flex-direction:column;gap:8px;max-width:92vw;}" +
             ".aib-img-box img{max-width:92vw;max-height:78vh;border-radius:12px;" +
             "border:1px solid var(--border, #444);object-fit:contain;background:#000;}" +
@@ -178,6 +179,9 @@
 
     function openLightbox(href) {
         ensureStyle();
+        // Hide the inline copy while the lightbox is open: two visible copies
+        // of the same image (one offset behind the backdrop) read as a bug.
+        document.body.classList.add("aib-img-open");
         stopPolling();
         currentHref = href;
         if (!overlay) {
@@ -215,6 +219,7 @@
 
     function closeLightbox() {
         stopPolling();
+        document.body.classList.remove("aib-img-open");
         currentHref = null;
         if (overlay && overlay.parentNode) overlay.parentNode.removeChild(overlay);
         // The variable must die with the element, otherwise the next open
@@ -299,6 +304,7 @@
     function scanAnchors() {
         var anchors = document.querySelectorAll('a[href*="/img/"]');
         Array.prototype.forEach.call(anchors, function (anchor) {
+            if (anchor.closest(".aib-img-overlay")) return;
             var jobId = jobIdFromHref(anchor.getAttribute("href") || "");
             if (jobId) watchJob(jobId);
         });

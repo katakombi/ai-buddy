@@ -135,3 +135,14 @@ der Generierung stoppt der Dienst und strata bekommt sein VRAM zurück.
       kompletter Kill-Switch im Start-Skript verdrahtet.
 - [x] Lokal verifiziert (exempt-IP 3x200 bei Limit 2, fremde IP ab 3. Call
       429) und live bestätigt (Public-Probe loggt "exempt from rate limit").
+
+## Nachtrag: Doppelbild in der Lightbox (2026-12-05)
+
+- [x] Ursache: der Overlay-Hintergrund war nur 65 % deckend, das Inline-Bild
+      dahinter blieb klar erkennbar und wirkte als zweites, versetztes Exemplar
+      (Pixelprobe: Helligkeit 70 vs. 202 ohne Overlay).
+- [x] Fix: Inline-Kopie per body-Klasse ausgeblendet, solange die Lightbox
+      offen ist; Hintergrund auf 85 % deckend; Pixelprobe danach 37 vs. 245.
+- [x] Hinweis für offene Tabs: imgview.js wird mit no-store ausgeliefert, aber
+      ein bereits offener Tab hält das alte Skript im Speicher — einmal neu
+      laden.
