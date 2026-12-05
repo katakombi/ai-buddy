@@ -87,11 +87,14 @@ Mic-Button wird vom Proxy zur Laufzeit ins servierte HTML injiziert.
   kann, wiederholt der Warm-up sich bei Klick/Taste/Focus/Visibility (max. 5).
   Blockierte Erlaubnis → Button im Blockiert-Zustand mit Hinweis. Öffnet ein
   Modal-Dialog (`role="dialog"`, z. B. Einstellungen), verschwindet der Button
-  (z-40 unter hyoais z-50-Overlays + expliziter Dialog-Check). Toggle-Klick
-  startet/stoppt die
-  Aufnahme (`MediaRecorder`, webm/opus), `Esc` bricht ab, Auto-Stop nach 60 s.
-  Das Transkript wird per React-kompatiblem Value-Setter + `input`-Event in das
-  Textfeld eingefügt — **kein Auto-Send**. Status-/Fehlermeldungen laufen in eine
+  (z-40 unter hyoais z-50-Overlays + expliziter Dialog-Check). Zwei Modi:
+  **Klick** startet/stoppt die Aufnahme (`MediaRecorder`, webm/opus) — das
+  Transkript wird per React-kompatiblem Value-Setter + `input`-Event in das
+  Textfeld eingefügt, **kein Auto-Send**. **Gedrückt halten** (ab 400 ms)
+  aktiviert Push-to-Talk: Beim Loslassen wird transkribiert und der
+  Send-Button sofort geklickt (wartet kurz, falls das Modell beschäftigt ist;
+  sonst bleibt das Transkript im Feld). `Esc` bricht ab, Auto-Stop nach 60 s
+  (im PTT-Modus wird dann automatisch gesendet). Status-/Fehlermeldungen laufen in eine
   Pille neben dem Button (mit HTTP-Status + Body-Snippet); Diagnosen per
   Konsole (`?micdebug=1` oder `localStorage aib:micdebug=1`). Deutsche Oberfläche
   über `proxy/mic/strings.de.json` (Locale-Katalog), englische Fallbacks in `mic.js`.

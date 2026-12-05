@@ -113,3 +113,21 @@ unter `/props` tatsächlich funktioniert.
 - [ ] Mic-Button-Platzierung weiter optimieren (aktuell: links neben der
       Send-Button-Gruppe, vertikal zentriert) — „geht fürs erste, später,
       wenn der Rest gelöst ist" (2026-12-05)
+- [ ] Audio-Anhang-Output prüfen: kleine WAV-Datei wird korrekt transkribiert,
+      aber die Modell-Antwort wirkt „ein bisschen weird" — prüfen, ob der
+      `(Audio transcript)`-Marker, der Systemprompt oder das Modell selbst
+      interferieren (2026-12-05)
+
+## Nachtrag: Push-to-Talk (2026-12-05)
+
+- [x] Mic-Button-Zweiter Modus: gedrückt halten (ab 400 ms) aktiviert
+      Push-to-Talk; beim Loslassen wird transkribiert und der Send-Button
+      sofort geklickt (wartet kurz bei beschäftigtem Modell — Label-Check
+      `Senden`/`Send` vs. `Generierung stoppen`/`Stop generation` —, sonst
+      bleibt das Transkript im Feld). Click-Toggle unverändert (kein
+      Auto-Send), Keyboard-Aktivierung über den Click-Listener erhalten,
+      `pointercancel` verwirft die PTT-Aufnahme, 60-s-Cap sendet im PTT-Modus.
+      Headless-getestet (Chromium, Fake-Mikrofon, gestubbter `/asr`):
+      Toggle ohne Auto-Send, PTT mit Auto-Send (POST
+      `/llm/v1/chat/completions`, Eingabefeld geleert), Pill-Hinweis
+      „Loslassen zum Senden".

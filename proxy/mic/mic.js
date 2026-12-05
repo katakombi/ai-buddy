@@ -4,9 +4,13 @@
  *   <script src="/mic/mic.js" defer
  *           data-asr="/asr/v1/audio/transcriptions" data-max-seconds="60">
  * The HyoAI source and build are never modified; everything here is added at
- * runtime from the proxy. The transcript lands in the composer textarea
- * (React-safe via the native value setter + input event) and is NOT sent
- * automatically.
+ * runtime from the proxy. Two input modes share the button:
+ * - Click (press and release quickly): toggle recording. The transcript
+ *   lands in the composer textarea (React-safe via the native value setter
+ *   + input event) and is NOT sent automatically.
+ * - Hold (press and keep for at least PTT_HOLD_MS): push-to-talk. The pill
+ *   hints "release to send"; releasing transcribes the clip and clicks the
+ *   composer's send button right away (waiting briefly if the model is busy).
  *
  * Design notes:
  * - The button mirrors the HyoAI icon-button geometry: 32x32 (size-8),
@@ -40,7 +44,7 @@
      * Fallback strings (English; the German catalog overrides these)
      * ------------------------------------------------------------------ */
     var STRINGS = {
-        start: "Start voice recording",
+        start: "Start voice recording (hold for push-to-talk)",
         stop: "Stop recording and transcribe",
         recording: "Recording — click to stop, Esc cancels",
         transcribing: "Transcribing …",
@@ -57,7 +61,9 @@
         recordFailed: "Recording could not be started",
         badResponse: "Transcription service returned an unreadable reply",
         insertFailed: "Transcript could not be placed into the input field",
-        emptyChunks: "Recorder delivered no audio data"
+        emptyChunks: "Recorder delivered no audio data",
+        pttHint: "Release to send",
+        sendBlocked: "Not sent automatically — the transcript is in the input field"
     };
 
     var script = document.currentScript;
@@ -65,6 +71,9 @@
         "/asr/v1/audio/transcriptions";
     var maxSeconds = parseInt((script && script.getAttribute("data-max-seconds")) || "60", 10);
     if (!(maxSeconds > 0)) maxSeconds = 60;
+
+    // How long the button must be held before push-to-talk engages.
+    var PTT_HOLD_MS = 400;
 
     var DEBUG = false;
     try {
@@ -137,6 +146,12 @@
     var recorder = null;
     var chunks = [];
     var cancelled = false;
+    var holdActive = false;      // pointer is down on the button, PTT undecided
+    var holdTimer = 0;           // fires armPtt PTT_HOLD_MS after pointerdown
+    var holdStartedAt = 0;       // when the current press began
+    var pttActive = false;       // hold passed the threshold: release will send
+    var autoSend = false;        // transcribe, then click the composer's send button
+    var lastPointerActionAt = 0; // clicks right after pointer work are ignored
     var timerId = 0;
     var startedAt = 0;
     var button = null;
@@ -157,12 +172,14 @@
             "border:1px solid var(--border,rgba(127,127,127,.4));background:var(--secondary,",
             "rgba(127,127,127,.14));color:var(--secondary-foreground,inherit);cursor:pointer;",
             "line-height:1;transition:background .15s,border-color .15s,opacity .15s;",
-            "-webkit-tap-highlight-color:transparent}",
+            "-webkit-tap-highlight-color:transparent;touch-action:none;",
+            "user-select:none;-webkit-user-select:none}",
             ".aib-mic-btn:hover{background:var(--secondary-hover,rgba(127,127,127,.26))}",
             ".aib-mic-btn:focus-visible{outline:2px solid currentColor;outline-offset:2px}",
             ".aib-mic-btn[data-state=recording]{background:#c62828;border-color:#c62828;",
             "color:#fff;animation:aib-mic-pulse 1.2s ease-in-out infinite}",
             ".aib-mic-btn[data-state=transcribing]{cursor:wait;opacity:.75}",
+            ".aib-mic-btn[data-ptt=yes]{outline:3px solid rgba(198,40,40,.45);outline-offset:2px}",
             ".aib-mic-btn[data-blocked=yes]{opacity:.5}",
             ".aib-mic-pill{position:fixed;z-index:40;display:none;align-items:center;",
             "gap:6px;max-width:340px;padding:5px 9px;border-radius:8px;font-size:12px;",
@@ -383,6 +400,11 @@
         button.innerHTML = '<span class="aib-mic-glyph">' + ICON_MIC + '</span>' +
             '<span class="aib-mic-spinring"></span>';
         button.addEventListener("click", onClick);
+        button.addEventListener("pointerdown", onPointerDown);
+        button.addEventListener("pointerup", onPointerUp);
+        button.addEventListener("pointercancel", onPointerCancel);
+        // Long-press on touch screens would open the context menu instead.
+        button.addEventListener("contextmenu", function (event) { event.preventDefault(); });
         document.body.appendChild(button);
 
         pill = document.createElement("div");
@@ -658,9 +680,17 @@
         }
         log("requesting getUserMedia for recording");
         navigator.mediaDevices.getUserMedia({ audio: true }).then(function (media) {
+            if (cancelled) {
+                // Cancelled while the permission prompt was still open.
+                releaseStream();
+                setState("idle");
+                hidePill();
+                return;
+            }
             stream = media;
             applyPermState("granted");
             cancelled = false;
+            autoSend = false;
             chunks = [];
             var mimeType = pickMimeType();
             log("recorder mime type:", mimeType || "(browser default)");
@@ -714,12 +744,21 @@
 
     function tick() {
         var elapsed = Math.floor((Date.now() - startedAt) / 1000);
-        if (pill && pill.getAttribute("data-show") === "yes" &&
+        if (!pttActive && pill && pill.getAttribute("data-show") === "yes" &&
                 pill.getAttribute("data-tone") === "info" && !pillTimeout) {
             pill.textContent = elapsed + STRINGS.seconds;
         }
         if (elapsed >= maxSeconds) {
             log("max seconds reached, stopping");
+            holdActive = false;
+            if (holdTimer) { clearTimeout(holdTimer); holdTimer = 0; }
+            if (pttActive) {
+                // A held clip that hits the cap is sent like a PTT release.
+                pttActive = false;
+                autoSend = true;
+                log("push-to-talk cap reached — send");
+            }
+            if (button) button.setAttribute("data-ptt", "no");
             stopRecording();
         }
     }
@@ -742,6 +781,11 @@
         if (event.key === "Escape") {
             event.preventDefault();
             log("cancelled via Esc");
+            holdActive = false;
+            if (holdTimer) { clearTimeout(holdTimer); holdTimer = 0; }
+            pttActive = false;
+            autoSend = false;
+            if (button) button.setAttribute("data-ptt", "no");
             cancelled = true;
             stopRecording();
         }
@@ -756,6 +800,11 @@
 
     function stopEverything() {
         cancelled = true;
+        holdActive = false;
+        if (holdTimer) { clearTimeout(holdTimer); holdTimer = 0; }
+        pttActive = false;
+        autoSend = false;
+        if (button) button.setAttribute("data-ptt", "no");
         if (timerId) {
             clearInterval(timerId);
             timerId = 0;
@@ -774,6 +823,8 @@
      * Upload and insertion
      * ------------------------------------------------------------------ */
     function upload() {
+        var shouldSend = autoSend;
+        autoSend = false;
         setState("transcribing");
         var mimeType = (recorder && recorder.mimeType) || "audio/webm";
         var blob;
@@ -834,6 +885,7 @@
                 if (!placed) showError(STRINGS.insertFailed);
                 setState("idle");
                 hidePill();
+                if (placed && shouldSend) sendFromComposer();
             })
             .catch(function (err) {
                 showError((err && err.hint) || (STRINGS.asrUnreachable + ": " + (err && err.message)));
@@ -878,7 +930,124 @@
     /* ------------------------------------------------------------------ *
      * Wiring
      * ------------------------------------------------------------------ */
+    /* Push-to-talk: the hold passed PTT_HOLD_MS. Recording is already running
+     * (it starts on pointerdown); the pill hints that release will send.
+     * While a permission prompt keeps the recorder from starting, re-check
+     * briefly instead of dropping the hold. */
+    function armPtt() {
+        holdTimer = 0;
+        if (!holdActive) return;
+        if (state === "recording") {
+            pttActive = true;
+            if (button) button.setAttribute("data-ptt", "yes");
+            log("push-to-talk armed");
+            showPill(STRINGS.pttHint, "info", 0);
+            return;
+        }
+        if (!cancelled && Date.now() - holdStartedAt < 10000) {
+            holdTimer = window.setTimeout(armPtt, 100);
+            return;
+        }
+        holdActive = false; // recording failed or was cancelled: no push-to-talk
+    }
+
+    /* Pointer flow: a press starts recording immediately; holding past
+     * PTT_HOLD_MS engages push-to-talk (release transcribes and sends); a
+     * quick press-and-release keeps the toggle recording running. The click
+     * listener stays for keyboard activation and ignores pointer-driven
+     * clicks so nothing toggles twice. */
+    function onPointerDown(event) {
+        lastPointerActionAt = Date.now();
+        if (event.isPrimary === false) return;
+        if (event.pointerType === "mouse" && event.button !== 0) return;
+        if (state === "transcribing") return;
+        if (state === "recording") {
+            // Pressing again while toggle recording runs stops it, like the click.
+            stopRecording();
+            return;
+        }
+        holdActive = true;
+        pttActive = false;
+        autoSend = false;
+        cancelled = false;
+        holdStartedAt = Date.now();
+        try { button.setPointerCapture(event.pointerId); } catch (err) { /* best effort */ }
+        startRecording();
+        holdTimer = window.setTimeout(armPtt, PTT_HOLD_MS);
+    }
+
+    function onPointerUp() {
+        if (!holdActive) return;
+        lastPointerActionAt = Date.now();
+        holdActive = false;
+        if (holdTimer) { clearTimeout(holdTimer); holdTimer = 0; }
+        if (!pttActive) return; // quick press: the toggle recording keeps running
+        pttActive = false;
+        autoSend = true;
+        if (button) button.setAttribute("data-ptt", "no");
+        log("push-to-talk released — transcribe and send");
+        if (state === "recording") stopRecording();
+        else cancelled = true; // getUserMedia still pending: discard once it resolves
+    }
+
+    function onPointerCancel() {
+        if (!holdActive) return;
+        holdActive = false;
+        if (holdTimer) { clearTimeout(holdTimer); holdTimer = 0; }
+        if (!pttActive) return;
+        pttActive = false;
+        autoSend = false;
+        if (button) button.setAttribute("data-ptt", "no");
+        log("push-to-talk cancelled (pointer cancel)");
+        cancelled = true;
+        if (state === "recording") stopRecording();
+        hidePill();
+    }
+
+    // The composer's stop control while the model is busy (de + en labels).
+    var STOP_LABELS = ["generierung stoppen", "stop generation", "stopp", "stop"];
+
+    /* Auto-send after a push-to-talk release: click the composer's send
+     * button once it is the active control. While the model is busy the same
+     * button is the stop control (its aria-label flips), so wait briefly for
+     * it to come back; if it never does, the transcript stays in the
+     * composer. An unrecognized aria-label (other locale) is trusted as the
+     * send control when it is enabled. */
+    function sendFromComposer() {
+        if (!textarea || !textarea.isConnected) textarea = findTextarea();
+        if (!textarea) {
+            warn("auto-send: no composer textarea found");
+            showPill(STRINGS.sendBlocked, "info", 5000);
+            return;
+        }
+        var deadline = Date.now() + 2500;
+        var poll = function () {
+            var send = findSendButton(textarea.getBoundingClientRect());
+            if (send && !send.disabled) {
+                var label = (send.getAttribute("aria-label") || "").toLowerCase().trim();
+                var i;
+                for (i = 0; i < STOP_LABELS.length; i++) {
+                    if (label === STOP_LABELS[i]) {
+                        if (Date.now() < deadline) { window.requestAnimationFrame(poll); return; }
+                        warn("auto-send: model still busy; transcript stays in the composer");
+                        showPill(STRINGS.sendBlocked, "info", 5000);
+                        return;
+                    }
+                }
+                log("auto-send: clicking send (aria-label:", label || "(none)", ")");
+                send.click();
+                return;
+            }
+            if (Date.now() < deadline) { window.requestAnimationFrame(poll); return; }
+            warn("auto-send: send button never became clickable");
+            showPill(STRINGS.sendBlocked, "info", 5000);
+        };
+        window.requestAnimationFrame(poll);
+    }
+
     function onClick() {
+        // Pointer events already handled presses; a click only acts for keyboard.
+        if (Date.now() - lastPointerActionAt < 700) return;
         if (state === "transcribing") return;
         if (state === "recording") {
             stopRecording();

@@ -1,6 +1,6 @@
 {
   "pi-language": "de",
-  "start": "Sprachaufnahme starten",
+  "start": "Sprachaufnahme starten (gedrückt halten = Push-to-Talk)",
   "stop": "Aufnahme stoppen und transkribieren",
   "recording": "nimmt auf — klicken stoppt, Esc bricht ab",
   "transcribing": "transkribiere …",
@@ -17,5 +17,7 @@
   "recordFailed": "Aufnahme konnte nicht gestartet werden",
   "badResponse": "Transkriptionsdienst lief unlesbare Antwort",
   "insertFailed": "Transkript konnte nicht ins Eingabefeld eingefügt werden",
-  "emptyChunks": "Aufnehmer hat keine Audiodaten geliefert"
+  "emptyChunks": "Aufnehmer hat keine Audiodaten geliefert",
+  "pttHint": "Loslassen zum Senden",
+  "sendBlocked": "Nicht automatisch gesendet — Transkript liegt im Eingabefeld"
 }
