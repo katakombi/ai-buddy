@@ -8,9 +8,14 @@
   "noSpeech": "keine Sprache erkannt",
   "micDenied": "Mikrofon nicht freigegeben",
   "micMissing": "kein Mikrofon gefunden",
-  "noKey": "API-Key in den Einstellungen hinterlegen",
+  "noKey": "API-Key unter Einstellungen → Models hinterlegen",
   "asrUnreachable": "Transkription nicht erreichbar",
   "failed": "Transkription fehlgeschlagen",
   "insecure": "Mikrofon nur über https oder localhost verfügbar",
-  "unsupported": "Browser unterstützt keine Audioaufnahme"
+  "unsupported": "Browser unterstützt keine Audioaufnahme",
+  "blocked": "Mikrofon ist blockiert — in den Browser-Seiteneinstellungen erlauben",
+  "recordFailed": "Aufnahme konnte nicht gestartet werden",
+  "badResponse": "Transkriptionsdienst lief unlesbare Antwort",
+  "insertFailed": "Transkript konnte nicht ins Eingabefeld eingefügt werden",
+  "emptyChunks": "Aufnehmer hat keine Audiodaten geliefert"
 }

@@ -8,6 +8,21 @@
  * (React-safe via the native value setter + input event) and is NOT sent
  * automatically.
  *
+ * Design notes:
+ * - The button mirrors the HyoAI icon-button geometry: 32x32 (size-8),
+ *   16x16 glyph (size-4), 8px corner radius, secondary colors from the
+ *   theme's CSS variables. It is anchored to the LEFT of the composer's
+ *   right controls group (the send button and its siblings) and vertically
+ *   centered on the send button, so it sits flush with the native row.
+ * - Microphone permission is requested once at page load (warm-up) so the
+ *   browser prompt never interrupts a recording. A denied permission puts
+ *   the button into a blocked state with an explanatory hint.
+ * - Diagnostics: every step logs to the console under the "[aib-mic]"
+ *   prefix when debug mode is on (URL contains ?micdebug or
+ *   localStorage "aib:micdebug" is "1"); failures always warn and are shown
+ *   in a status pill next to the button, including HTTP status and a body
+ *   snippet so remote debugging does not need devtools.
+ *
  * No dependencies, no build step. Plain ES5-compatible DOM code.
  * User-facing strings live in the locale catalog strings.de.json next to this
  * file (German is the product UI language); the literals below are English
@@ -21,22 +36,49 @@
      * ------------------------------------------------------------------ */
     var STRINGS = {
         start: "Start voice recording",
-        stop: "stop recording and transcribe",
-        recording: "recording — click to stop, Esc cancels",
-        transcribing: "transcribing …",
+        stop: "Stop recording and transcribe",
+        recording: "Recording — click to stop, Esc cancels",
+        transcribing: "Transcribing …",
         seconds: "s",
-        noSpeech: "no speech recognized",
-        micDenied: "microphone access denied",
-        micMissing: "no microphone found",
-        noKey: "enter the API key under Settings first",
-        asrUnreachable: "transcription service unreachable",
-        failed: "transcription failed",
-        insecure: "microphone needs https or localhost",
-        unsupported: "this browser cannot record audio"
+        noSpeech: "No speech recognized",
+        micDenied: "Microphone access denied",
+        micMissing: "No microphone found",
+        noKey: "Enter the API key under Settings → Models first",
+        asrUnreachable: "Transcription service unreachable",
+        failed: "Transcription failed",
+        insecure: "The microphone needs https or localhost",
+        unsupported: "This browser cannot record audio",
+        blocked: "Microphone is blocked — allow it in the browser site settings",
+        recordFailed: "Recording could not be started",
+        badResponse: "Transcription service returned an unreadable reply",
+        insertFailed: "Transcript could not be placed into the input field",
+        emptyChunks: "Recorder delivered no audio data"
     };
 
+    var script = document.currentScript;
+    var asrUrl = (script && script.getAttribute("data-asr")) ||
+        "/asr/v1/audio/transcriptions";
+    var maxSeconds = parseInt((script && script.getAttribute("data-max-seconds")) || "60", 10);
+    if (!(maxSeconds > 0)) maxSeconds = 60;
+
+    var DEBUG = false;
+    try {
+        DEBUG = /[?&]micdebug\b/.test(window.location.search) ||
+            window.localStorage.getItem("aib:micdebug") === "1";
+    } catch (err) { /* private mode: keep debug off */ }
+
+    function log() {
+        if (!DEBUG) return;
+        var args = ["[aib-mic]"].concat(Array.prototype.slice.call(arguments));
+        console.log.apply(console, args);
+    }
+
+    function warn() {
+        var args = ["[aib-mic]"].concat(Array.prototype.slice.call(arguments));
+        console.warn.apply(console, args);
+    }
+
     function loadLocale() {
-        var script = document.currentScript;
         if (!script || !script.src) return;
         var url;
         try {
@@ -55,34 +97,34 @@
                     STRINGS[key] = catalog[key];
                 }
             }
+            log("locale catalog loaded");
             // Refresh whatever is already on screen with the new language.
-            if (state === "idle") {
-                setState("idle");
-            } else if (state === "recording") {
-                setState("recording");
-            } else if (state === "transcribing") {
-                setState("transcribing");
-            }
+            if (state === "idle") setState("idle");
+            else if (state === "recording") setState("recording");
+            else if (state === "transcribing") setState("transcribing");
         }).catch(function () { /* keep the English fallbacks */ });
     }
 
-    var script = document.currentScript;
-    var asrUrl = (script && script.getAttribute("data-asr")) ||
-        "/asr/v1/audio/transcriptions";
-    var maxSeconds = parseInt((script && script.getAttribute("data-max-seconds")) || "60", 10);
-    if (!(maxSeconds > 0)) maxSeconds = 60;
-
-    var ICON_MIC = '<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" ' +
+    /* ------------------------------------------------------------------ *
+     * Icons (16x16 glyphs inside a 32x32 button, matching size-8/size-4)
+     * ------------------------------------------------------------------ */
+    var ICON_MIC = '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" ' +
         'fill="currentColor"><path d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 ' +
         '0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 ' +
         '11h-2z"/></svg>';
-    var ICON_STOP = '<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" ' +
+    var ICON_STOP = '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" ' +
         'fill="currentColor"><rect x="7" y="7" width="10" height="10" rx="2"/></svg>';
+    var ICON_BLOCKED = '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" ' +
+        'fill="currentColor"><rect x="9" y="3" width="6" height="11" rx="3"/>' +
+        '<path d="M5 11a7 7 0 0 0 14 0" fill="none" stroke="currentColor" ' +
+        'stroke-width="2"/><line x1="4.2" y1="20.5" x2="20.5" y2="4" stroke="currentColor" ' +
+        'stroke-width="2"/></svg>';
 
     /* ------------------------------------------------------------------ *
      * State
      * ------------------------------------------------------------------ */
     var state = "idle"; // idle | recording | transcribing
+    var permState = "unknown"; // unknown | granted | prompt | denied
     var stream = null;
     var recorder = null;
     var chunks = [];
@@ -90,9 +132,9 @@
     var timerId = 0;
     var startedAt = 0;
     var button = null;
-    var timerBadge = null;
+    var pill = null;
     var textarea = null;
-    var errorTimeout = 0;
+    var pillTimeout = 0;
     var observer = null;
     var repositionScheduled = false;
 
@@ -103,18 +145,31 @@
         if (document.getElementById("aib-mic-style")) return;
         var css = [
             ".aib-mic-btn{position:fixed;z-index:9999;display:flex;align-items:center;",
-            "gap:6px;height:42px;min-width:42px;padding:0 10px;border-radius:21px;border:",
-            "1px solid rgba(127,127,127,.45);background:rgba(127,127,127,.16);color:inherit;",
-            "cursor:pointer;font:inherit;line-height:1;transition:background .15s,border-color .15s;",
+            "justify-content:center;width:32px;height:32px;padding:0;border-radius:8px;",
+            "border:1px solid var(--border,rgba(127,127,127,.4));background:var(--secondary,",
+            "rgba(127,127,127,.14));color:var(--secondary-foreground,inherit);cursor:pointer;",
+            "line-height:1;transition:background .15s,border-color .15s,opacity .15s;",
             "-webkit-tap-highlight-color:transparent}",
-            ".aib-mic-btn:hover{background:rgba(127,127,127,.28)}",
+            ".aib-mic-btn:hover{background:var(--secondary-hover,rgba(127,127,127,.26))}",
             ".aib-mic-btn:focus-visible{outline:2px solid currentColor;outline-offset:2px}",
             ".aib-mic-btn[data-state=recording]{background:#c62828;border-color:#c62828;",
             "color:#fff;animation:aib-mic-pulse 1.2s ease-in-out infinite}",
-            ".aib-mic-btn[data-state=transcribing]{background:rgba(127,127,127,.3);cursor:wait}",
-            ".aib-mic-badge{font-size:12px;font-variant-numeric:tabular-nums;white-space:nowrap}",
-            ".aib-mic-spinner{width:18px;height:18px;border-radius:50%;border:2px solid",
-            "rgba(127,127,127,.35);border-top-color:currentColor;animation:aib-mic-spin .8s linear infinite}",
+            ".aib-mic-btn[data-state=transcribing]{cursor:wait;opacity:.75}",
+            ".aib-mic-btn[data-blocked=yes]{opacity:.5}",
+            ".aib-mic-pill{position:fixed;z-index:9999;display:none;align-items:center;",
+            "gap:6px;max-width:340px;padding:5px 9px;border-radius:8px;font-size:12px;",
+            "line-height:1.3;background:rgba(20,20,20,.88);color:#fff;",
+            "box-shadow:0 2px 10px rgba(0,0,0,.25);pointer-events:none}",
+            ".aib-mic-pill[data-show=yes]{display:flex}",
+            ".aib-mic-pill[data-tone=error]{background:#b3261e}",
+            ".aib-mic-pill[data-tone=info]{background:rgba(20,20,20,.88)}",
+            ".aib-mic-spinner{width:14px;height:14px;border-radius:50%;border:2px solid",
+            "rgba(255,255,255,.35);border-top-color:#fff;animation:aib-mic-spin .8s linear infinite}",
+            ".aib-mic-btn[data-state=transcribing] .aib-mic-glyph{display:none}",
+            ".aib-mic-btn .aib-mic-spinring{display:none;width:14px;height:14px;border-radius:50%;",
+            "border:2px solid rgba(127,127,127,.35);border-top-color:currentColor;",
+            "animation:aib-mic-spin .8s linear infinite}",
+            ".aib-mic-btn[data-state=transcribing] .aib-mic-spinring{display:block}",
             "@keyframes aib-mic-pulse{0%,100%{box-shadow:0 0 0 0 rgba(198,40,40,.45)}",
             "50%{box-shadow:0 0 0 7px rgba(198,40,40,0)}}",
             "@keyframes aib-mic-spin{to{transform:rotate(360deg)}}"
@@ -126,31 +181,116 @@
     }
 
     /* ------------------------------------------------------------------ *
-     * API key discovery: HyoAI stores the key the owner typed under
-     * Settings -> Models as a differential config override in lc:config.
+     * API key discovery, in order of trust:
+     * 1. lc:config — the differential config override that stores the key
+     *    typed under Settings -> Models (plain JSON, models[] entries with
+     *    an apiKey field; prefer the default model's entry).
+     * 2. Any other lc:* value containing a buddy key (abk_ prefix) — covers
+     *    drafts and alternative editors without knowing their schema.
      * ------------------------------------------------------------------ */
+    function maskKey(key) {
+        if (!key) return "none";
+        return key.slice(0, 8) + "…" + key.slice(-4);
+    }
+
     function findApiKey() {
         try {
-            var raw = localStorage.getItem("lc:config");
-            if (!raw) return null;
-            var cfg = JSON.parse(raw);
-            var models = (cfg && Array.isArray(cfg.models)) ? cfg.models : [];
-            var def = cfg && cfg.defaultModel;
-            var i;
-            for (i = 0; i < models.length; i++) {
-                if (models[i] && def && models[i].id === def && models[i].apiKey) {
-                    return models[i].apiKey;
+            var raw = window.localStorage.getItem("lc:config");
+            if (raw) {
+                var cfg = JSON.parse(raw);
+                var models = (cfg && Array.isArray(cfg.models)) ? cfg.models : [];
+                var def = cfg && cfg.defaultModel;
+                var i;
+                for (i = 0; i < models.length; i++) {
+                    if (models[i] && def && models[i].id === def && models[i].apiKey) {
+                        log("key source: lc:config default model", maskKey(models[i].apiKey));
+                        return models[i].apiKey;
+                    }
+                }
+                for (i = 0; i < models.length; i++) {
+                    if (models[i] && models[i].apiKey) {
+                        log("key source: lc:config first entry", maskKey(models[i].apiKey));
+                        return models[i].apiKey;
+                    }
                 }
             }
-            for (i = 0; i < models.length; i++) {
-                if (models[i] && models[i].apiKey) return models[i].apiKey;
+        } catch (err) {
+            warn("lc:config unreadable:", err && err.message);
+        }
+        try {
+            var re = /abk_[A-Za-z0-9_\-]{8,}/;
+            for (var i = 0; i < window.localStorage.length; i++) {
+                var name = window.localStorage.key(i);
+                if (!name || name.indexOf("lc:") !== 0) continue;
+                var value = window.localStorage.getItem(name) || "";
+                var found = value.match(re);
+                if (found) {
+                    log("key source: scan hit in", name, maskKey(found[0]));
+                    return found[0];
+                }
             }
-        } catch (err) { /* unreadable storage: fall through to no key */ }
+        } catch (err2) { /* storage unreadable: no key */ }
+        warn("no API key found in localStorage (lc:config and abk_ scan)");
         return null;
     }
 
     /* ------------------------------------------------------------------ *
-     * Button lifecycle
+     * Microphone permission warm-up (page load, before any recording)
+     * ------------------------------------------------------------------ */
+    function applyPermState(next) {
+        permState = next;
+        log("permission state:", next);
+        if (!button) return;
+        var blocked = next === "denied";
+        button.setAttribute("data-blocked", blocked ? "yes" : "no");
+        if (blocked && state === "idle") {
+            var glyph = button.querySelector(".aib-mic-glyph");
+            if (glyph) glyph.outerHTML = ICON_BLOCKED;
+            button.title = STRINGS.blocked;
+            button.setAttribute("aria-label", STRINGS.blocked);
+        }
+    }
+
+    function warmupRecording() {
+        return navigator.mediaDevices.getUserMedia({ audio: true }).then(function (media) {
+            media.getTracks().forEach(function (track) { track.stop(); });
+            applyPermState("granted");
+        }).catch(function (err) {
+            var name = err && err.name;
+            warn("warm-up getUserMedia failed:", name);
+            if (name === "NotAllowedError" || name === "SecurityError") {
+                applyPermState("denied");
+            } else {
+                applyPermState("unknown");
+            }
+        });
+    }
+
+    function warmupPermission() {
+        if (!window.isSecureContext) {
+            log("insecure context: skipping permission warm-up");
+            return;
+        }
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+            warn("getUserMedia unavailable in this browser");
+            return;
+        }
+        if (navigator.permissions && navigator.permissions.query) {
+            navigator.permissions.query({ name: "microphone" }).then(function (status) {
+                applyPermState(status.state);
+                status.onchange = function () { applyPermState(status.state); };
+                if (status.state === "prompt") warmupRecording();
+            }).catch(function () {
+                // Safari has no microphone permission query: warm up directly.
+                warmupRecording();
+            });
+        } else {
+            warmupRecording();
+        }
+    }
+
+    /* ------------------------------------------------------------------ *
+     * Button lifecycle and placement
      * ------------------------------------------------------------------ */
     function ensureButton() {
         if (button && button.isConnected) return;
@@ -159,13 +299,20 @@
         button.type = "button";
         button.className = "aib-mic-btn";
         button.setAttribute("data-state", "idle");
-        button.setAttribute("aria-label", STRINGS.start);
+        button.setAttribute("data-blocked", "no");
         button.setAttribute("aria-pressed", "false");
-        button.title = STRINGS.start;
-        button.innerHTML = ICON_MIC + '<span class="aib-mic-badge" hidden></span>';
-        timerBadge = button.querySelector(".aib-mic-badge");
+        button.innerHTML = '<span class="aib-mic-glyph">' + ICON_MIC + '</span>' +
+            '<span class="aib-mic-spinring"></span>';
         button.addEventListener("click", onClick);
         document.body.appendChild(button);
+
+        pill = document.createElement("div");
+        pill.className = "aib-mic-pill";
+        pill.setAttribute("data-show", "no");
+        pill.setAttribute("data-tone", "info");
+        pill.setAttribute("role", "status");
+        document.body.appendChild(pill);
+        log("button attached");
         reposition();
     }
 
@@ -174,26 +321,87 @@
             if (state !== "idle") stopEverything();
             button.remove();
             button = null;
-            timerBadge = null;
+        }
+        if (pill) {
+            pill.remove();
+            pill = null;
         }
     }
 
+    /* Find the send button: the right-most small button sharing the
+     * textarea's row band. Returns null when nothing plausible exists. */
+    function findSendButton(taRect) {
+        var buttons = document.querySelectorAll("button");
+        var best = null;
+        var bestRight = -1;
+        var taCenterY = taRect.top + taRect.height / 2;
+        for (var i = 0; i < buttons.length; i++) {
+            var b = buttons[i];
+            if (button && (b === button || button.contains(b) || b.contains(button))) continue;
+            var r = b.getBoundingClientRect();
+            if (!r.width || !r.height) continue;
+            if (r.width > 64 || r.height > 64) continue; // icon-scale controls only
+            var centerY = r.top + r.height / 2;
+            if (Math.abs(centerY - taCenterY) > taRect.height / 2 + 56) continue;
+            if (r.left < taRect.left - 8) continue; // right of the textarea only
+            if (r.right > bestRight) {
+                bestRight = r.right;
+                best = b;
+            }
+        }
+        return best;
+    }
+
     function reposition() {
-        if (!button || !textarea || !textarea.isConnected) return;
-        var rect = textarea.getBoundingClientRect();
-        // Sit inside the composer's bottom-right corner, clear of the send row.
-        var top = rect.bottom - 48;
-        var left = rect.right - 54;
-        if (top < 8) top = 8;
+        if (!button || !button.isConnected) return;
+        if (!textarea || !textarea.isConnected) textarea = findTextarea();
+        if (!textarea) {
+            button.style.visibility = "hidden";
+            if (pill) pill.setAttribute("data-show", "no");
+            return;
+        }
+        button.style.visibility = "";
+        var taRect = textarea.getBoundingClientRect();
+        var send = findSendButton(taRect);
+        var left, top;
+        if (send) {
+            var sendRect = send.getBoundingClientRect();
+            // Anchor group: the send button's controls container, so the mic
+            // sits left of the whole group instead of covering it.
+            var group = (send.parentElement && send.parentElement.tagName === "DIV")
+                ? send.parentElement : send;
+            var groupRect = group.getBoundingClientRect();
+            left = groupRect.left - 32 - 6;
+            top = sendRect.top + (sendRect.height - 32) / 2;
+        } else {
+            // Fallback: bottom-right inside the composer row (the visible
+            // card extends ~8px below the textarea because of its padding).
+            var row = textarea.parentElement && textarea.parentElement.parentElement;
+            var rowRect = row ? row.getBoundingClientRect() : taRect;
+            left = rowRect.right - 32 - 10;
+            top = rowRect.bottom - 32 - 4;
+        }
         if (left < 8) left = 8;
-        button.style.top = top + "px";
+        if (top < 8) top = 8;
         button.style.left = left + "px";
+        button.style.top = top + "px";
+        positionPill(left, top);
+    }
+
+    function positionPill(left, top) {
+        if (!pill) return;
+        if (pill.getAttribute("data-show") !== "yes") return;
+        var pillTop = top + (32 - pill.offsetHeight) / 2;
+        var pillLeft = left - pill.offsetWidth - 8;
+        if (pillLeft < 8) pillLeft = left + 32 + 8; // flip to the right side
+        pill.style.top = Math.max(8, pillTop) + "px";
+        pill.style.left = Math.max(8, pillLeft) + "px";
     }
 
     function scheduleReposition() {
         if (repositionScheduled) return;
         repositionScheduled = true;
-        requestAnimationFrame(function () {
+        window.requestAnimationFrame(function () {
             repositionScheduled = false;
             reposition();
         });
@@ -258,40 +466,72 @@
         if (!button) return;
         button.setAttribute("data-state", next);
         button.setAttribute("aria-pressed", next === "recording" ? "true" : "false");
-        var icon = button.firstChild;
+        var glyph = button.querySelector(".aib-mic-glyph");
+        if (glyph) {
+            if (next === "recording") glyph.outerHTML = '<span class="aib-mic-glyph">' + ICON_STOP + "</span>";
+            else if (next === "transcribing") glyph.outerHTML = '<span class="aib-mic-glyph">' + ICON_MIC + "</span>";
+            else if (permState === "denied") glyph.outerHTML = '<span class="aib-mic-glyph">' + ICON_BLOCKED + "</span>";
+            else glyph.outerHTML = '<span class="aib-mic-glyph">' + ICON_MIC + "</span>";
+        }
         var label, title;
         if (next === "recording") {
-            icon.outerHTML = ICON_STOP;
             label = STRINGS.recording;
             title = STRINGS.stop;
         } else if (next === "transcribing") {
-            icon.outerHTML = '<span class="aib-mic-spinner"></span>';
             label = STRINGS.transcribing;
             title = STRINGS.transcribing;
         } else {
-            icon.outerHTML = ICON_MIC;
             label = STRINGS.start;
             title = STRINGS.start;
         }
         button.setAttribute("aria-label", label);
         button.title = title;
-        if (timerBadge) timerBadge.hidden = next !== "recording";
+        if (next === "recording") {
+            showPill("0" + STRINGS.seconds, "info", 0); // replaced by the tick
+        } else if (next === "transcribing") {
+            showPill(STRINGS.transcribing, "info", 0);
+        } else if (!pillTimeout || pill.getAttribute("data-tone") !== "error") {
+            hidePill();
+        }
+    }
+
+    function showPill(message, tone, autoHideMs) {
+        if (!pill) return;
+        if (pillTimeout) {
+            clearTimeout(pillTimeout);
+            pillTimeout = 0;
+        }
+        pill.textContent = message;
+        pill.setAttribute("data-tone", tone || "info");
+        pill.setAttribute("data-show", "yes");
+        repositionPillOnly();
+        if (autoHideMs > 0) {
+            pillTimeout = setTimeout(function () {
+                pillTimeout = 0;
+                hidePill();
+            }, autoHideMs);
+        }
+    }
+
+    function repositionPillOnly() {
+        if (!button || !pill) return;
+        var left = parseFloat(button.style.left) || 8;
+        var top = parseFloat(button.style.top) || 8;
+        positionPill(left, top);
+    }
+
+    function hidePill() {
+        if (!pill) return;
+        pill.setAttribute("data-show", "no");
     }
 
     function showError(message) {
-        if (!button) return;
-        if (errorTimeout) clearTimeout(errorTimeout);
-        button.title = message;
-        button.setAttribute("aria-label", message);
-        if (timerBadge) {
-            timerBadge.hidden = false;
-            timerBadge.textContent = message;
+        warn(message);
+        showPill(message, "error", 8000);
+        if (button) {
+            button.title = message;
+            button.setAttribute("aria-label", message);
         }
-        errorTimeout = setTimeout(function () {
-            errorTimeout = 0;
-            setState(state === "recording" ? "recording" : "idle");
-            if (timerBadge && state !== "recording") timerBadge.hidden = true;
-        }, 4000);
     }
 
     /* ------------------------------------------------------------------ *
@@ -316,21 +556,44 @@
             showError(STRINGS.unsupported);
             return;
         }
+        if (permState === "denied") {
+            showError(STRINGS.blocked);
+            return;
+        }
+        log("requesting getUserMedia for recording");
         navigator.mediaDevices.getUserMedia({ audio: true }).then(function (media) {
             stream = media;
+            applyPermState("granted");
             cancelled = false;
             chunks = [];
             var mimeType = pickMimeType();
-            recorder = mimeType ? new MediaRecorder(media, { mimeType: mimeType })
-                                : new MediaRecorder(media);
+            log("recorder mime type:", mimeType || "(browser default)");
+            try {
+                recorder = mimeType ? new MediaRecorder(media, { mimeType: mimeType })
+                                    : new MediaRecorder(media);
+            } catch (err) {
+                releaseStream();
+                showError(STRINGS.recordFailed + " (" + (err && err.name) + ")");
+                return;
+            }
             recorder.ondataavailable = function (event) {
-                if (event.data && event.data.size) chunks.push(event.data);
+                if (event.data && event.data.size) {
+                    chunks.push(event.data);
+                    log("chunk", event.data.size, "bytes");
+                }
+            };
+            recorder.onerror = function (event) {
+                var name = (event && event.error && event.error.name) || "unknown";
+                releaseStream();
+                showError(STRINGS.recordFailed + " (recorder: " + name + ")");
+                setState("idle");
             };
             recorder.onstop = function () {
                 releaseStream();
                 if (cancelled) {
                     cancelled = false;
                     setState("idle");
+                    hidePill();
                     return;
                 }
                 upload();
@@ -340,17 +603,29 @@
             setState("recording");
             timerId = setInterval(tick, 1000);
             document.addEventListener("keydown", onEsc, true);
+            log("recording started");
         }).catch(function (err) {
             releaseStream();
             var name = err && err.name;
-            showError(name === "NotFoundError" ? STRINGS.micMissing : STRINGS.micDenied);
+            warn("getUserMedia failed:", name, err && err.message);
+            if (name === "NotFoundError") showError(STRINGS.micMissing);
+            else if (name === "NotAllowedError" || name === "SecurityError") {
+                applyPermState("denied");
+                showError(STRINGS.micDenied);
+            } else showError(STRINGS.recordFailed + " (" + name + ")");
         });
     }
 
     function tick() {
         var elapsed = Math.floor((Date.now() - startedAt) / 1000);
-        if (timerBadge) timerBadge.textContent = elapsed + STRINGS.seconds;
-        if (elapsed >= maxSeconds) stopRecording();
+        if (pill && pill.getAttribute("data-show") === "yes" &&
+                pill.getAttribute("data-tone") === "info" && !pillTimeout) {
+            pill.textContent = elapsed + STRINGS.seconds;
+        }
+        if (elapsed >= maxSeconds) {
+            log("max seconds reached, stopping");
+            stopRecording();
+        }
     }
 
     function stopRecording() {
@@ -370,6 +645,7 @@
     function onEsc(event) {
         if (event.key === "Escape") {
             event.preventDefault();
+            log("cancelled via Esc");
             cancelled = true;
             stopRecording();
         }
@@ -395,6 +671,7 @@
         }
         recorder = null;
         setState("idle");
+        hidePill();
     }
 
     /* ------------------------------------------------------------------ *
@@ -402,9 +679,10 @@
      * ------------------------------------------------------------------ */
     function upload() {
         setState("transcribing");
+        var mimeType = (recorder && recorder.mimeType) || "audio/webm";
         var blob;
         try {
-            blob = new Blob(chunks, { type: (recorder && recorder.mimeType) || "audio/webm" });
+            blob = new Blob(chunks, { type: mimeType });
         } catch (err) {
             showError(STRINGS.failed);
             setState("idle");
@@ -412,39 +690,57 @@
         }
         chunks = [];
         recorder = null;
+        log("recording finished:", blob.size, "bytes", mimeType);
         if (!blob.size) {
-            showError(STRINGS.noSpeech);
+            showError(STRINGS.emptyChunks);
             setState("idle");
             return;
         }
-        var mime = blob.type || "";
-        var ext = mime.indexOf("webm") !== -1 ? "webm"
-                : mime.indexOf("mp4") !== -1 ? "mp4"
-                : mime.indexOf("ogg") !== -1 ? "ogg" : "wav";
+        var ext = mimeType.indexOf("webm") !== -1 ? "webm"
+                : mimeType.indexOf("mp4") !== -1 ? "mp4"
+                : mimeType.indexOf("ogg") !== -1 ? "ogg" : "wav";
         var form = new FormData();
         form.append("file", blob, "mic." + ext);
         form.append("response_format", "json");
         var headers = {};
         var key = findApiKey();
         if (key) headers["Authorization"] = "Bearer " + key;
+        else warn("uploading without an API key — the proxy will answer 401");
+        log("POST", asrUrl);
         fetch(asrUrl, { method: "POST", body: form, headers: headers })
             .then(function (resp) {
-                if (resp.status === 401) throw { hint: STRINGS.noKey };
-                if (!resp.ok) throw { hint: STRINGS.failed + " (" + resp.status + ")" };
-                return resp.json();
+                log("asr response:", resp.status, resp.statusText);
+                if (resp.status === 401) {
+                    throw { hint: STRINGS.noKey };
+                }
+                return resp.text().then(function (body) {
+                    if (!resp.ok) {
+                        warn("asr error body:", body.slice(0, 200));
+                        throw { hint: STRINGS.failed + " (" + resp.status + "): " + body.slice(0, 120) };
+                    }
+                    try {
+                        return JSON.parse(body);
+                    } catch (err) {
+                        warn("asr body not JSON:", body.slice(0, 200));
+                        throw { hint: STRINGS.badResponse };
+                    }
+                });
             })
             .then(function (data) {
                 var text = ((data && data.text) || "").trim();
+                log("transcript length:", text.length);
                 if (!text) {
                     showError(STRINGS.noSpeech);
                     setState("idle");
                     return;
                 }
-                insertText(text);
+                var placed = insertText(text);
+                if (!placed) showError(STRINGS.insertFailed);
                 setState("idle");
+                hidePill();
             })
             .catch(function (err) {
-                showError((err && err.hint) || STRINGS.asrUnreachable);
+                showError((err && err.hint) || (STRINGS.asrUnreachable + ": " + (err && err.message)));
                 setState("idle");
             });
     }
@@ -454,9 +750,16 @@
      * the change. The caret lands after the inserted text; nothing is sent. */
     function insertText(text) {
         if (!textarea || !textarea.isConnected) textarea = findTextarea();
-        if (!textarea) return;
+        if (!textarea) {
+            warn("insert failed: no composer textarea found");
+            return false;
+        }
         var setter = Object.getOwnPropertyDescriptor(
             window.HTMLTextAreaElement.prototype, "value").set;
+        if (!setter) {
+            warn("insert failed: native value setter unavailable");
+            return false;
+        }
         var value = textarea.value;
         var start = typeof textarea.selectionStart === "number" ? textarea.selectionStart : value.length;
         var end = typeof textarea.selectionEnd === "number" ? textarea.selectionEnd : value.length;
@@ -472,6 +775,8 @@
             textarea.setSelectionRange(caret, caret);
             textarea.focus({ preventScroll: true });
         } catch (err) { /* selection is best effort */ }
+        log("transcript inserted into the composer");
+        return true;
     }
 
     /* ------------------------------------------------------------------ *
@@ -492,7 +797,9 @@
             return;
         }
         if (!document.body) return;
+        if (DEBUG) log("debug mode on — console logs are active");
         loadLocale();
+        warmupPermission();
         attachLoop();
         ensureObserver();
         setInterval(attachLoop, 2000); // safety net against missed mutations

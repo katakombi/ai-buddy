@@ -79,12 +79,18 @@ Implementiert (Dez 2026). Der HyoAI-Quelltext bleibt unangetastet — der
 Mic-Button wird vom Proxy zur Laufzeit ins servierte HTML injiziert.
 
 - **Button**: `proxy/mic/mic.js` (Vanilla JS, ohne Dependencies) hängt sich an
-  das Composer-Textfeld (größtes sichtbares `textarea`, Mutation-Observer).
-  Toggle-Klick startet/stoppt die Aufnahme (`getUserMedia` + `MediaRecorder`,
-  webm/opus), `Esc` bricht ab, Auto-Stop nach 60 s. Das Transkript wird per
-  React-kompatiblem Value-Setter + `input`-Event in das Textfeld eingefügt —
-  **kein Auto-Send**. Deutsche Oberfläche über `proxy/mic/strings.de.json`
-  (Locale-Katalog), englische Fallbacks in `mic.js`.
+  den Composer: 32×32 px (`size-8`-Geometrie wie die Send-Buttons), 16-px-Glyph,
+  verankert **links neben der Send-Button-Gruppe**, vertikal auf den Send-Button
+  zentriert (Fallback: Ecke der Composer-Zeile). Die Mikrofon-Erlaubnis wird
+  **beim Seitenladen** abgefragt (Warm-up via Permissions API + `getUserMedia`),
+  damit der Browser-Prompt nie dazwischenfunkt; blockierte Erlaubnis →
+  Button im Blockiert-Zustand mit Hinweis. Toggle-Klick startet/stoppt die
+  Aufnahme (`MediaRecorder`, webm/opus), `Esc` bricht ab, Auto-Stop nach 60 s.
+  Das Transkript wird per React-kompatiblem Value-Setter + `input`-Event in das
+  Textfeld eingefügt — **kein Auto-Send**. Status-/Fehlermeldungen laufen in eine
+  Pille neben dem Button (mit HTTP-Status + Body-Snippet); Diagnosen per
+  Konsole (`?micdebug=1` oder `localStorage aib:micdebug=1`). Deutsche Oberfläche
+  über `proxy/mic/strings.de.json` (Locale-Katalog), englische Fallbacks in `mic.js`.
 - **ASR-Route**: `/asr/*` leitet an `--asr-url` (Default
   `https://ai.kombrink.page/parakeet`) weiter — mit demselben Key-Gate wie
   `/llm` (Bearer `abk_…`). `mic.js` liest den Key aus `lc:config`
@@ -93,7 +99,11 @@ Mic-Button wird vom Proxy zur Laufzeit ins servierte HTML injiziert.
   parakeet-tdt-0.6b-v3 (`Buttermilk03/parakeet-primeline-onnx`, ~930 MB int8,
   CC-BY-4.0; ~2,95 % WER Deutsch). Im HF-Cache der VM, per Symlink im
   Service-Modellverzeichnis registriert (`asr/parakeet_service/config.py`).
-  Englisch ist vom Fine-Tune nicht garantiert (nicht gemessen).
+  Englisch per curl gemessen: funktioniert einwandfrei (JFK-Sample), ebenso
+  Deutsch — beide Pfade (öffentlich `/parakeet` und proxy `/asr` mit Key).
+- **Betriebshinweis**: Startete der Service ohne `PARAKEET_*`-Variablen, stirbt
+er beim Laden (SIGKILL); das erklärt auch 502er am Mic-Button. immer
+  `~/parakeet/start-asr.sh` auf der VM verwenden.
 - **Audio-Anhänge**: Mit `--mic` transkribiert der Proxy `input_audio`-Parts
   in Chat-Requests (Base64 → Parakeet → `(Audio transcript)`-Textpart), bevor
   sie zu gewell gehen. Die `/props`-Ankündigung `modalities.audio` wird damit

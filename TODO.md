@@ -31,8 +31,8 @@ unter `/props` tatsächlich funktioniert.
       (aktuell läuft er interaktiv per `python server.py`; Startbefehl + Restart
       im README dokumentieren, alten Prozess kontrolliert beenden)
 - [x] Test: deutsche Äußerung → korrektes Transkript (fehlerfrei, ~2 s Inferenz)
-- [ ] Englische Äußerung prüfen — kein englisches Sample vorhanden; vom
-      Fine-Tune nicht garantiert, in README dokumentiert
+- [x] Englische Äußerung geprüft — JFK-Sample via curl, beide Pfade
+      (öffentlich + /asr mit Key): einwandfrei; im README dokumentiert
 
 ### 2. Proxy: ASR-Route, Key-Gate, Injektion (`proxy/hyoai-serve.py`)
 - [x] Flags: `--mic` (aktiviert alles), `--mic-dir` (default `<skript>/mic`),
