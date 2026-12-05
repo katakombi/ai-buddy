@@ -13,7 +13,6 @@ dorthin wird per `scripts/sync-to-gpu25.sh` zurückgespielt.
 ```
 Browser ── https://ai.kombrink.page ──► diphda.uberspace.de (CentOS-VM, User "kombrink")
                                           │  uberspace web backend: /          → localhost:8888
-                                          │                  /parakeet → 127.0.0.1:5092 (Legacy, Dienst dort ruht)
                                           ▲  autossh -R 8888 (Tunnel gpu25 → VM, läuft seit Dez 2026)
                                           │
 gpu25 (192.168.0.37, Ubuntu, RTX 3090):  ▼
@@ -34,7 +33,7 @@ und Seed des globalen Systemprompts ins Browser-Lokalstorage.
 | `proxy/` | `hyoai-serve.py` (Proxy), Start/Stopp/Benchmark-Skripte, `buddy-keys.py`, `mic/` (Mic-Button `mic.js` + deutscher String-Katalog), Betriebsdoku (`README.md`), Entstehungshistorie (`TODO.md`) | `gpu25:~/ai-buddy/gewell-setup/` (Arbeitsstand inkl. offener Änderungen, `--audio`-Flag) |
 | `config/` | Produktive HyoAI-`config.json`, deutscher UI-Katalog `messages/de.json` (876 Schlüssel), Locale-Patch, Übersetzungs-Cache | `gpu25:~/ai-buddy/hyoai/` |
 | `frontend/` | HyoAI-Quelltext (Next.js, v1.7.3) inkl. Branch-Info | `gpu25:~/hyoai/` — Fork von `zenetys/hyoai`, deutscher Locale auf Branch `add-german-locale`, gepusht zu `katakombi/hyoai` |
-| `asr/` | Parakeet TDT 0.6b v3 FastAPI-Service, OpenAI-kompatible `/v1/audio/transcriptions` (Whisper-API), ONNX int8 CPU; lokaler Zusatz: Eintrag `parakeet-primeline-de` in `MODEL_CONFIGS` | `gpu25:~/parakeet/parakeet-tdt-0.6b-v3-fastapi-openai/` als systemd-User-Service; auf diphda liegt die alte Fassung noch (Deprecated, nichts gelöscht) — upstream `groxaxo/parakeet-tdt-0.6b-v3-fastapi-openai` |
+| `asr/` | Parakeet TDT 0.6b v3 FastAPI-Service, OpenAI-kompatible `/v1/audio/transcriptions` (Whisper-API), ONNX int8 CPU; lokaler Zusatz: Eintrag `parakeet-primeline-de` in `MODEL_CONFIGS` | `gpu25:~/parakeet/parakeet-tdt-0.6b-v3-fastapi-openai/` als systemd-User-Service; auf diphda sind Service und Modell am 2026-12-05 entfernt — upstream `groxaxo/parakeet-tdt-0.6b-v3-fastapi-openai` |
 | `engine/` | gewell-Inferenz-Engine (C++/CUDA) | `gpu25:~/gewell-main/` — `leDissolution/gewell`, Stand identisch mit `origin/main` (`305b28c`); `build/` (556 MB) bleibt auf gpu25 |
 | `auth/` | Nur `keys.example.json` — echte `keys.json` liegt auf gpu25 (`~/ai-buddy/auth/`, Mode 0600) und ist per `.gitignore` ausgeschlossen | `gpu25:~/ai-buddy/auth/` |
 | `docs/` | `ai-buddy-README.md` (betriebsalte Fassung), `handoff/` (Machine-Migration, Samples, CUDA-Defekt-Fallstudie) | `gpu25:~/ai-buddy/` |
@@ -52,10 +51,10 @@ und Seed des globalen Systemprompts ins Browser-Lokalstorage.
 ## Betriebliches Wissen (Snapshot 2026-12-05)
 
 - **Uberspace-Backends** (VM diphda): `ai.kombrink.page/ → http:8888` (Tunnel zum Proxy).
-  `ai.kombrink.page/parakeet → http:5092 --remove-prefix` ist Legacy: der ASR-Dienst
-  läuft seit der Migration nicht mehr auf der VM, der Endpunkt antwortet 502;
-  Abschalten oder Wiederbeleben ist eine offene Entscheidung. Ein toter
-  `ai-test.kombrink.page`-Eintrag existiert noch.
+  Der Legacy-Backend-Eintrag `ai.kombrink.page/parakeet → http:5092` wurde am
+  2026-12-05 abgeschaltet (antwortet 404); zugleich wurden `~/parakeet`,
+  `~/parakeet.broken`, der HF-Hub-Cache und `~/logs/parakeet.log` gelöscht.
+  Ein toter `ai-test.kombrink.page`-Eintrag existiert noch.
 - **Tunnel**: `autossh -N -R 0.0.0.0:8888:localhost:8888 kombrink@diphda.uberspace.de` von gpu25.
 - **Parakeet-API**: `POST /v1/audio/transcriptions` (OpenAI-Whisper-kompatibel) auf
   gpu25 `:5092`, außen nur über den Proxy `/asr/*` (Key-Gate); das `model`-Feld wird
@@ -75,8 +74,9 @@ und Seed des globalen Systemprompts ins Browser-Lokalstorage.
   `PARAKEET_ORT_INTER_THREADS=1`, `PARAKEET_WAITRESS_THREADS=1`,
   `PARAKEET_USE_GPU=false`) und `PARAKEET_DEFAULT_MODEL=parakeet-primeline-de`.
   Python-Umgebung: `~/venvs/parakeet` (Python 3.12, onnx-asr 0.12.0, onnxruntime
-  1.32 CPU). Historischer Fallback auf diphda: `~/parakeet/start-asr.sh`
-  (`scripts/start-asr-vm.sh`); dort ruht der Dienst.
+  1.32 CPU). Die alte Fassung auf diphda wurde am 2026-12-05 entfernt
+  (Verzeichnisse und HF-Cache gelöscht); `scripts/start-asr-vm.sh` bleibt als
+  historisches Dokument bestehen.
 - **Keys**: `proxy/buddy-keys.py add|list|rotate|remove|show` verwaltet die
   Proxy-Keys; gewell selbst bleibt unauthentifiziert auf Loopback.
 
@@ -130,7 +130,7 @@ Mic-Button wird vom Proxy zur Laufzeit ins servierte HTML injiziert.
 - **Limitationen**: `getUserMedia` verlangt einen Secure Context — auf
   `http://192.168.0.37:8888` (LAN) ist der Mic blockiert, nutzbar nur über
   `https://ai.kombrink.page` (oder localhost). Der öffentliche `/parakeet`-
-  pfad ist Legacy (Dienst ruht, Endpunkt 502); key-gated ist der `/asr`-Weg.
+  pfad wurde am 2026-12-05 abgeschaltet (404); key-gated ist der `/asr`-Weg.
 - **Rollback**: `HYOA_MIC=0 ./start-hyoai.sh` auf gpu25 — HyoAI-Quelltext und
   Build bleiben unberührt.
 

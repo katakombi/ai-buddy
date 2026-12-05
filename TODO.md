@@ -160,7 +160,9 @@ gpu25 hat systemd 259 mit laufendem User-Manager und Linger=yes.
 - [x] Proxy umgestellt: `HYOA_ASR_URL`-Default in `start-hyoai.sh` jetzt
       `http://127.0.0.1:5092` (kein Uberspace-Hopf mehr im ASR-Pfad), deployed,
       Smoke-Test 24/24, DE- und EN-Transkription über `/asr` verifiziert.
-- [ ] Offene Entscheidung: öffentlicher `/parakeet`-Endpunkt auf diphda (502,
-      weil der Dienst dort ruht) — abschalten (`uberspace web backend delete
-      ai.kombrink.page/parakeet`) oder wiederbeleben; nichts davon bisher
-      angefasst. Die alte Fassung auf diphda bleibt unangetastet liegen.
+- [x] Offene Entscheidung erledigt (Nutzer-Anweisung 2026-12-05):
+      `uberspace web backend del ai.kombrink.page/parakeet` (antwortet jetzt 404)
+      und Aufräumen auf diphda: `~/parakeet`, `~/parakeet.broken`,
+      `~/.cache/huggingface/hub` (parakeet-exklusiv) und `~/logs/parakeet.log`
+      gelöscht. Die frühere Regel „nichts löschen" gilt für diese Pfade nicht
+      mehr; sonst bleibt sie bestehen.
