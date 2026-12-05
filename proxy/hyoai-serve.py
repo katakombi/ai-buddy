@@ -724,6 +724,31 @@ MCP_SUPPORTED_PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 MCP_DEFAULT_PROTOCOL = "2025-03-26"
 MCP_SERVER_INFO = {"name": "aibuddy-images", "version": "0.1.0"}
 MCP_BODY_LIMIT = 1_000_000
+MCP_RATE_WINDOW_S = 3600.0
+
+
+class McpRateLimiter:
+    """Fixed-window counter of tools/call messages per client IP."""
+
+    def __init__(self, limit):
+        self.limit = int(limit or 0)
+        self.lock = threading.Lock()
+        self.hits = {}
+
+    def allow(self, ip):
+        if not self.limit:
+            return True
+        now = time.time()
+        with self.lock:
+            if len(self.hits) > 512:
+                self.hits = {k: v for k, v in self.hits.items()
+                             if now - v[0] < MCP_RATE_WINDOW_S}
+            entry = self.hits.get(ip)
+            if entry is None or now - entry[0] >= MCP_RATE_WINDOW_S:
+                self.hits[ip] = [now, 1]
+                return True
+            entry[1] += 1
+            return entry[1] <= self.limit
 
 IMAGE_TOOL = {
     "name": "generate_image",
@@ -796,6 +821,34 @@ def _mcp_ok(msg_id, result):
 def _mcp_error(msg_id, code, message):
     return {"jsonrpc": "2.0", "id": msg_id,
             "error": {"code": code, "message": message}}
+
+
+def _rpc_items(message):
+    """Return every JSON-RPC item of a message or batch."""
+    return message if isinstance(message, list) else [message]
+
+
+def _has_tool_call(message):
+    """True when the message (or any batch entry) calls tools/call."""
+    return any(isinstance(item, dict) and item.get("method") == "tools/call"
+               for item in _rpc_items(message))
+
+
+def _first_rpc_id(message):
+    for item in _rpc_items(message):
+        if isinstance(item, dict) and "id" in item:
+            return item["id"]
+    return None
+
+
+def _client_ip(handler):
+    """Best-effort client IP: forwarded headers first, peer address last."""
+    forwarded = handler.headers.get("x-forwarded-for") or ""
+    first = forwarded.split(",")[0].strip()
+    if first:
+        return first
+    real = (handler.headers.get("x-real-ip") or "").strip()
+    return real or handler.client_address[0]
 
 
 IMAGE_MAX_INPUT_BYTES = 20 * 1024 * 1024
@@ -1027,7 +1080,8 @@ def stream_paced(resp, wfile, interval_s, max_backlog=6):
 
 
 def make_handler(site, config_path, upstream, max_tokens_default, props, stream_pace_s,
-                  cli_prompt, prompt_if_absent, keys_file=None, mic=None, imggen=None):
+                  cli_prompt, prompt_if_absent, keys_file=None, mic=None, imggen=None,
+                  mcp_rate=None):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -1323,6 +1377,19 @@ def make_handler(site, config_path, upstream, max_tokens_default, props, stream_
                                     b'"error":{"code":-32700,"message":"parse error"}}',
                               "application/json")
                 return
+            # Only real generations cost GPU time, so only tools/call counts.
+            if mcp_rate and _has_tool_call(parsed):
+                print("mcp tools/call from %s (%s/h limit)" % (
+                    _client_ip(self), mcp_rate.limit), flush=True)
+                if not mcp_rate.allow(_client_ip(self)):
+                    self._respond(
+                        429,
+                        json.dumps(_mcp_error(_first_rpc_id(parsed), -32029,
+                                              "rate limit exceeded, try again later")
+                                   ).encode("utf-8"),
+                        "application/json",
+                        {"retry-after": str(int(MCP_RATE_WINDOW_S))})
+                    return
             if isinstance(parsed, list):
                 responses = []
                 status, extra = 200, {}
@@ -1468,6 +1535,7 @@ def make_handler(site, config_path, upstream, max_tokens_default, props, stream_
                 if imggen:
                     probe["image_gen"] = "/mcp"
                     probe["image_backend"] = imggen["backend"]
+                    probe["mcp_rate"] = mcp_rate.limit if mcp_rate else 0
                 self._respond(200, json.dumps(probe).encode(), "application/json")
             else:
                 self._static()
@@ -1532,6 +1600,9 @@ def main():
                         help="directory holding imgview.js (default: <this script>/imgview)")
     parser.add_argument("--image-backend", choices=("stub", "flux"), default="stub",
                         help="image tool backend: stub image or the flux studio")
+    parser.add_argument("--mcp-rate", type=int, default=6,
+                        help="tools/call messages per hour per IP on /mcp "
+                             "(0 disables the limit)")
     parser.add_argument("--flux-dir", default=fluxctl.DEFAULT_STUDIO_DIR,
                         help="directory of the flux studio checkout")
     parser.add_argument("--flux-port", type=int, default=fluxctl.DEFAULT_STUDIO_PORT,
@@ -1592,9 +1663,10 @@ def main():
                   "view_dir": view_dir, "backend": args.image_backend,
                   "orchestrator": orchestrator, "artifact_dir": image_dir,
                   "tag": '<script src="/imgview/imgview.js" defer></script>\n'}
+    mcp_limiter = McpRateLimiter(args.mcp_rate)
     handler = make_handler(os.path.abspath(args.site), args.config, upstream, cap, props, pace,
                            text.strip(), args.system_prompt_if_absent,
-                           args.keys_file or None, mic, imggen)
+                           args.keys_file or None, mic, imggen, mcp_limiter)
     server = ThreadingHTTPServer((args.listen_host, args.listen_port), handler)
     server.daemon_threads = True
     # Small SSE frames must leave immediately: with Nagle enabled the kernel
@@ -1627,10 +1699,13 @@ def main():
         print("  mic: button injected, /asr -> %s://%s:%d%s (key gate %s)" % (
             scheme, host, port, base or "/", "on" if args.keys_file else "off"), flush=True)
     if imggen:
-        print("  image gen: backend %s, MCP tool at /mcp, viewer injected%s" % (
-            imggen["backend"],
-            "" if imggen["orchestrator"] is None else
-            " (flux studio port %s, strata %s)" % (args.flux_port, args.strata_launch)),
+        print("  image gen: backend %s, MCP tool at /mcp, viewer injected%s, "
+              "rate limit %s calls/h per IP" % (
+                  imggen["backend"],
+                  "" if imggen["orchestrator"] is None else
+                  " (flux studio port %s, strata %s)" % (args.flux_port,
+                                                         args.strata_launch),
+                  mcp_limiter.limit if mcp_limiter else "off"),
             flush=True)
     server.serve_forever()
     os._exit(0)

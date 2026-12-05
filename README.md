@@ -175,9 +175,13 @@ bevor echter Generator angebunden wird. Architektur festgelegt 2026-12-05:
 - **Gemessen (2026-12-05, gpu25):** kompletter Zyklus ~24 s (shrink 5 s,
   Studio-Cold-Start aus dem Page-Cache, 16 Steps, restore sofort); Bild
   1024×1024 ~1,4 MB; strata danach wieder bei reserve 512 / 9767 Slots.
-- **Betriebsnotiz:** auf gpu25 läuft zusätzlich eine inaktive Studio-Instanz
-  auf Port 12345 (360 MiB CUDA-Kontext, Modell nicht geladen, Start 13:28);
-  sie steht im Weg des Fensters nicht, da sie kein Modell hält.
+- **Rate-Limit:** `/mcp` ist offen (die MCP-Header aus `config.json` liegen im
+  Browser und können daher keinen Geheimnis-Key tragen); deshalb zählt pro IP
+  ein fixes Fenster von 6 `tools/call`-Messages pro Stunde
+  (`--mcp-rate`, 0 = aus), danach HTTP 429 mit JSON-RPC-Fehler -32029.
+  Gezählt werden nur echte Generierungen; die IP kommt aus
+  `X-Forwarded-For` (Uberspace setzt das Header, verifiziert 2026-12-05).
+  Jeder `tools/call` wird mit der berechneten IP geloggt.
 - **Rollback:** `HYOA_IMAGE_GEN=0 ./start-hyoai.sh` auf gpu25; der Config-Eintrag
   `mcp.servers` kann separat entfernt werden.
 - **Falle 1:** Ein Modell-Eintrag mit `"mcpServers": []` schließt ALLE MCP-Server

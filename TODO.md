@@ -108,3 +108,10 @@ der Generierung stoppt der Dienst und strata bekommt sein VRAM zurück.
   IDs. Kein Fehler.
 - HyoAI-Quelltext bleibt unangetastet; Sprachregel: Proxy-Code englisch,
   UI-Texte des Viewers über Locale-Katalog.
+## Nachtrag: Absicherung und Aufräumen (2026-12-05)
+
+- [x] Rate-Limit pro IP auf /mcp: 6 tools/call pro Stunde (Fenster 3600 s),
+      danach HTTP 429 + JSON-RPC -32029; nur tools/call zählt, IP aus
+      X-Forwarded-For (von Uberspace gesetzt, live verifiziert).
+- [x] Inaktive flux-studio-Instanz auf gpu25 Port 12345 (Start 13:28,
+      360 MiB CUDA-Kontext) auf Anweisung des Nutzers gestoppt.
