@@ -160,9 +160,14 @@ bevor echter Generator angebunden wird. Architektur festgelegt 2026-12-05:
   (reiner Python-PNG-Writer, 512×512, ~5,6 KB).
 - **Rollback:** `HYOA_IMAGE_GEN=0 ./start-hyoai.sh` auf gpu25; der Config-Eintrag
   `mcp.servers` kann separat entfernt werden.
-- **Falle:** Ein Modell-Eintrag mit `"mcpServers": []` schließt ALLE MCP-Server
+- **Falle 1:** Ein Modell-Eintrag mit `"mcpServers": []` schließt ALLE MCP-Server
   aus (leere Liste = Scope ohne Mitglieder, `undefined` = alle). Der Feldwert war
   aus dem gemma4-Eintrag entfernt.
+- **Falle 2:** Ein gespeichertes Config-Override kann so ein leeres `mcpServers`
+  für ein Modell festhalten und schlägt die korrigierte Server-Config — der
+  Hinweis „Diesem Modell nicht angeboten“ erscheint dann im Composer.
+  Abhilfe: Einstellungen → Konfiguration (Raw-Editor) die Zeile entfernen, oder
+  Einstellungen → Daten das Override zurücksetzen.
 - **Test:** Smoke-Test prüft initialize/tools/list/tools/call, Stub-PNG,
   Download-Header und 404 auf fremde IDs; Headless-E2E (Chromium) hat den ganzen
   Weg geprüft: Modell ruft Tool → Link → Lightbox mit Download.
