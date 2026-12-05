@@ -82,9 +82,13 @@ Mic-Button wird vom Proxy zur Laufzeit ins servierte HTML injiziert.
   den Composer: 32×32 px (`size-8`-Geometrie wie die Send-Buttons), 16-px-Glyph,
   verankert **links neben der Send-Button-Gruppe**, vertikal auf den Send-Button
   zentriert (Fallback: Ecke der Composer-Zeile). Die Mikrofon-Erlaubnis wird
-  **beim Seitenladen** abgefragt (Warm-up via Permissions API + `getUserMedia`),
-  damit der Browser-Prompt nie dazwischenfunkt; blockierte Erlaubnis →
-  Button im Blockiert-Zustand mit Hinweis. Toggle-Klick startet/stoppt die
+  **beim Seitenladen** abgefragt (Warm-up via Permissions API + `getUserMedia`);
+  da Firefox den Prompt bis zur ersten User-Interaktion oder Fokus verzögern
+  kann, wiederholt der Warm-up sich bei Klick/Taste/Focus/Visibility (max. 5).
+  Blockierte Erlaubnis → Button im Blockiert-Zustand mit Hinweis. Öffnet ein
+  Modal-Dialog (`role="dialog"`, z. B. Einstellungen), verschwindet der Button
+  (z-40 unter hyoais z-50-Overlays + expliziter Dialog-Check). Toggle-Klick
+  startet/stoppt die
   Aufnahme (`MediaRecorder`, webm/opus), `Esc` bricht ab, Auto-Stop nach 60 s.
   Das Transkript wird per React-kompatiblem Value-Setter + `input`-Event in das
   Textfeld eingefügt — **kein Auto-Send**. Status-/Fehlermeldungen laufen in eine

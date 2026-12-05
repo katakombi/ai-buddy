@@ -14,9 +14,14 @@
  *   theme's CSS variables. It is anchored to the LEFT of the composer's
  *   right controls group (the send button and its siblings) and vertically
  *   centered on the send button, so it sits flush with the native row.
- * - Microphone permission is requested once at page load (warm-up) so the
- *   browser prompt never interrupts a recording. A denied permission puts
- *   the button into a blocked state with an explanatory hint.
+ * - Microphone permission is requested at page load (warm-up) so the browser
+ *   prompt never interrupts a recording. Firefox can defer or suppress the
+ *   prompt until the page has user activation or focus, so the warm-up
+ *   retries on pointer/key events, window focus and visibility changes.
+ *   A denied permission puts the button into a blocked state with a hint.
+ * - The button hides itself while a modal dialog is open (Radix portals in
+ *   at z-50; the button runs at z-40 and additionally checks for open
+ *   dialogs) so it never floats on top of the settings or any other dialog.
  * - Diagnostics: every step logs to the console under the "[aib-mic]"
  *   prefix when debug mode is on (URL contains ?micdebug or
  *   localStorage "aib:micdebug" is "1"); failures always warn and are shown
@@ -125,6 +130,9 @@
      * ------------------------------------------------------------------ */
     var state = "idle"; // idle | recording | transcribing
     var permState = "unknown"; // unknown | granted | prompt | denied
+    var warmupInProgress = false;
+    var warmupAttempts = 0;
+    var retryAttached = false;
     var stream = null;
     var recorder = null;
     var chunks = [];
@@ -144,7 +152,7 @@
     function ensureStyles() {
         if (document.getElementById("aib-mic-style")) return;
         var css = [
-            ".aib-mic-btn{position:fixed;z-index:9999;display:flex;align-items:center;",
+            ".aib-mic-btn{position:fixed;z-index:40;display:flex;align-items:center;",
             "justify-content:center;width:32px;height:32px;padding:0;border-radius:8px;",
             "border:1px solid var(--border,rgba(127,127,127,.4));background:var(--secondary,",
             "rgba(127,127,127,.14));color:var(--secondary-foreground,inherit);cursor:pointer;",
@@ -156,7 +164,7 @@
             "color:#fff;animation:aib-mic-pulse 1.2s ease-in-out infinite}",
             ".aib-mic-btn[data-state=transcribing]{cursor:wait;opacity:.75}",
             ".aib-mic-btn[data-blocked=yes]{opacity:.5}",
-            ".aib-mic-pill{position:fixed;z-index:9999;display:none;align-items:center;",
+            ".aib-mic-pill{position:fixed;z-index:40;display:none;align-items:center;",
             "gap:6px;max-width:340px;padding:5px 9px;border-radius:8px;font-size:12px;",
             "line-height:1.3;background:rgba(20,20,20,.88);color:#fff;",
             "box-shadow:0 2px 10px rgba(0,0,0,.25);pointer-events:none}",
@@ -251,17 +259,76 @@
         }
     }
 
+    function onUserInteraction() {
+        // Firefox can defer or suppress the microphone prompt until the page
+        // has user activation or focus; retry the warm-up in that case.
+        if (permState === "granted" || permState === "denied") {
+            detachWarmupRetry();
+            return;
+        }
+        if (warmupAttempts >= 5 || warmupInProgress) return;
+        warmupAttempts++;
+        log("warm-up retry", warmupAttempts, "after user interaction");
+        warmupRecording();
+    }
+
+    function onVisibilityChange() {
+        if (document.visibilityState === "visible") onUserInteraction();
+    }
+
+    function attachWarmupRetry() {
+        if (retryAttached) return;
+        retryAttached = true;
+        window.addEventListener("pointerdown", onUserInteraction, true);
+        window.addEventListener("keydown", onUserInteraction, true);
+        window.addEventListener("focus", onUserInteraction);
+        document.addEventListener("visibilitychange", onVisibilityChange);
+    }
+
+    function detachWarmupRetry() {
+        if (!retryAttached) return;
+        retryAttached = false;
+        window.removeEventListener("pointerdown", onUserInteraction, true);
+        window.removeEventListener("keydown", onUserInteraction, true);
+        window.removeEventListener("focus", onUserInteraction);
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+    }
+
+    /* A gating rejection (missing user activation, unfocused tab) keeps the
+     * permission at 'prompt'; only re-querying tells a real denial apart. */
+    function confirmPermissionAfterFailure() {
+        if (navigator.permissions && navigator.permissions.query) {
+            navigator.permissions.query({ name: "microphone" }).then(function (status) {
+                applyPermState(status.state);
+                if (status.state === "denied") detachWarmupRetry();
+                else attachWarmupRetry();
+            }).catch(function () {
+                applyPermState("denied");
+                detachWarmupRetry();
+            });
+        } else {
+            applyPermState("denied");
+            detachWarmupRetry();
+        }
+    }
+
     function warmupRecording() {
-        return navigator.mediaDevices.getUserMedia({ audio: true }).then(function (media) {
+        if (warmupInProgress) return;
+        warmupInProgress = true;
+        navigator.mediaDevices.getUserMedia({ audio: true }).then(function (media) {
+            warmupInProgress = false;
             media.getTracks().forEach(function (track) { track.stop(); });
             applyPermState("granted");
+            detachWarmupRetry();
         }).catch(function (err) {
+            warmupInProgress = false;
             var name = err && err.name;
             warn("warm-up getUserMedia failed:", name);
             if (name === "NotAllowedError" || name === "SecurityError") {
-                applyPermState("denied");
+                confirmPermissionAfterFailure();
             } else {
                 applyPermState("unknown");
+                attachWarmupRetry();
             }
         });
     }
@@ -278,13 +345,25 @@
         if (navigator.permissions && navigator.permissions.query) {
             navigator.permissions.query({ name: "microphone" }).then(function (status) {
                 applyPermState(status.state);
-                status.onchange = function () { applyPermState(status.state); };
-                if (status.state === "prompt") warmupRecording();
+                status.onchange = function () {
+                    applyPermState(status.state);
+                    if (status.state === "granted" || status.state === "denied") {
+                        detachWarmupRetry();
+                    } else {
+                        attachWarmupRetry();
+                    }
+                };
+                if (status.state === "prompt") {
+                    attachWarmupRetry();
+                    warmupRecording();
+                }
             }).catch(function () {
                 // Safari has no microphone permission query: warm up directly.
+                attachWarmupRetry();
                 warmupRecording();
             });
         } else {
+            attachWarmupRetry();
             warmupRecording();
         }
     }
@@ -352,8 +431,25 @@
         return best;
     }
 
+    /* Radix dialogs (settings, alerts, sheets) portal into the body with
+     * role="dialog"; while one is open the mic button stays out of the way. */
+    function isModalOpen() {
+        if (document.querySelector("dialog[open]")) return true;
+        var nodes = document.querySelectorAll('[role="dialog"], [role="alertdialog"]');
+        for (var i = 0; i < nodes.length; i++) {
+            var rect = nodes[i].getBoundingClientRect();
+            if (rect.width > 0 && rect.height > 0) return true;
+        }
+        return false;
+    }
+
     function reposition() {
         if (!button || !button.isConnected) return;
+        if (isModalOpen() && state === "idle") {
+            button.style.visibility = "hidden";
+            if (pill) pill.setAttribute("data-show", "no");
+            return;
+        }
         if (!textarea || !textarea.isConnected) textarea = findTextarea();
         if (!textarea) {
             button.style.visibility = "hidden";
