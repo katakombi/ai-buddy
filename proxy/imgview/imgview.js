@@ -326,6 +326,9 @@
         if (!target || typeof target.closest !== "function") return;
         var link = target.closest('a[href*="/img/"], img[data-aib-img]');
         if (!link) return;
+        // The download link inside the lightbox must run its browser default;
+        // preventDefault here would cancel the download entirely.
+        if (link.closest(".aib-img-overlay")) return;
         var href;
         if (link.tagName === "IMG") {
             href = "/img/" + link.getAttribute("data-aib-img") + ".png";
