@@ -192,6 +192,9 @@ bevor echter Generator angebunden wird. Architektur festgelegt 2026-12-05:
   die Lightbox offen ist, bleibt die Inline-Kopie per `body.aib-img-open`
   ausgeblendet und der Hintergrund fast deckend (85 % Schwarz): sonst war man
   mit einem hellen, versetzten Zweitelexemplar konfrontiert („doppeltes Bild“).
+  Solange das Job pending ist, ersetzt der Link seine Blocktext-Zeile durch
+  eine Shimmer-Pill „Bild wird erzeugt: <url>“; wird das Job failed oder
+  timeoutet, kehrt der Originaltext zurück.
 - **Gemessen (2026-12-05, gpu25):** kompletter Zyklus ~24 s (shrink 5 s,
   Studio-Cold-Start aus dem Page-Cache, 16 Steps, restore sofort); Bild
   1024×1024 ~1,4 MB; strata danach wieder bei reserve 512 / 9767 Slots.

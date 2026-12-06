@@ -13,5 +13,6 @@
   "phase_generate": "Erzeuge Bild…",
   "phase_copy": "Sichere das Bild…",
   "phase_restore": "Stelle den Video-Speicher wieder her…",
-  "inlineImage": "Generiertes Bild"
+  "inlineImage": "Generiertes Bild",
+  "generating": "Bild wird erzeugt: "
 }

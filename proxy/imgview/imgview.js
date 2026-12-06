@@ -18,6 +18,7 @@
         openImage: "Open generated image",
         placeholder: "Placeholder image (stub)",
         inlineImage: "Generated image",
+        generating: "Generating image: ",
         pending: "Generating...",
         failed: "Generation failed",
         timeout: "Timed out waiting for the image",
@@ -51,7 +52,10 @@
                         changed = true;
                     }
                 });
-                if (changed && overlay) renderOverlay();
+                if (changed) {
+                    if (overlay) renderOverlay();
+                    refreshPending();
+                }
             }).catch(function () { /* English fallback stays */ });
         }
     }
@@ -82,7 +86,16 @@
             ".aib-img-status{color:#eee;font-size:14px;padding:16px 20px;text-align:" +
             "center;min-width:240px;max-width:70vw;}" +
             "img.aib-img-inline{display:block;max-width:100%;margin:4px 0;" +
-            "border-radius:12px;border:1px solid var(--border, #444);cursor:pointer;}";
+            "border-radius:12px;border:1px solid var(--border, #444);cursor:pointer;}" +
+            "a.aib-img-pending{position:relative;display:inline-flex;align-items:center;" +
+            "gap:6px;overflow:hidden;border-radius:8px;padding:4px 8px;cursor:pointer;" +
+            "background:var(--secondary, #ececec);color:var(--secondary-foreground, #333);}" +
+            "a.aib-img-pending .aib-shimmer-url{overflow:hidden;text-overflow:ellipsis;" +
+            "white-space:nowrap;max-width:40ch;}" +
+            "a.aib-img-pending::after{content:'';position:absolute;inset:0;" +
+            "background:linear-gradient(90deg,transparent,rgba(255,255,255,.6),transparent);" +
+            "transform:translateX(-100%);animation:aib-shimmer 1.6s linear infinite;}" +
+            "@keyframes aib-shimmer{100%{transform:translateX(100%);}}";
         document.head.appendChild(style);
     }
 
@@ -242,6 +255,47 @@
         return match ? match[1] : null;
     }
 
+    function renderPending(anchor) {
+        if (anchor.getAttribute("data-aib-shimmer")) return;
+        ensureStyle();
+        anchor.setAttribute("data-aib-shimmer", "1");
+        anchor.setAttribute("data-aib-orig", anchor.innerHTML);
+        anchor.setAttribute("data-aib-origclass", anchor.className || "");
+        anchor.className = "aib-img-pending";
+        var label = document.createElement("span");
+        label.textContent = STRINGS.generating;
+        var url = document.createElement("span");
+        url.className = "aib-shimmer-url";
+        url.textContent = anchor.getAttribute("href") || "";
+        anchor.textContent = "";
+        anchor.appendChild(label);
+        anchor.appendChild(url);
+    }
+
+    function refreshPending() {
+        // Re-render pending anchors after the locale catalog arrived so the
+        // shimmer label switches from the English fallback to the catalog.
+        var anchors = document.querySelectorAll('a[data-aib-shimmer]');
+        Array.prototype.forEach.call(anchors, function (anchor) {
+            anchor.innerHTML = anchor.getAttribute("data-aib-orig") || "";
+            anchor.className = anchor.getAttribute("data-aib-origclass") || "";
+            anchor.removeAttribute("data-aib-shimmer");
+        });
+        scanAnchors();
+    }
+
+    function restorePending(jobId) {
+        var anchors = document.querySelectorAll('a[data-aib-shimmer]');
+        Array.prototype.forEach.call(anchors, function (anchor) {
+            if (jobIdFromHref(anchor.getAttribute("href") || "") !== jobId) return;
+            anchor.innerHTML = anchor.getAttribute("data-aib-orig") || "";
+            anchor.className = anchor.getAttribute("data-aib-origclass") || "";
+            anchor.removeAttribute("data-aib-shimmer");
+            anchor.removeAttribute("data-aib-orig");
+            anchor.removeAttribute("data-aib-origclass");
+        });
+    }
+
     function swapToImage(jobId, url) {
         var anchors = document.querySelectorAll('a[href*="/img/"]');
         Array.prototype.forEach.call(anchors, function (anchor) {
@@ -260,18 +314,24 @@
         });
     }
 
-    function watchJob(jobId) {
+    function watchJob(jobId, anchor) {
         var entry = jobs[jobId];
         if (!entry) entry = jobs[jobId] = {polls: 0, timer: null, status: "pending"};
         if (entry.status === "done") {
             swapToImage(jobId, entry.url);
             return;
         }
-        if (entry.timer || entry.status === "failed") return;
+        if (entry.status === "failed") {
+            if (anchor) restorePending(jobId);
+            return;
+        }
+        if (anchor) renderPending(anchor);
+        if (entry.timer) return;
         var schedule = function () {
             entry.polls += 1;
             if (entry.polls > 240) {
                 entry.status = "failed";
+                restorePending(jobId);
                 return;
             }
             entry.timer = setTimeout(tick, 3000);
@@ -306,7 +366,7 @@
         Array.prototype.forEach.call(anchors, function (anchor) {
             if (anchor.closest(".aib-img-overlay")) return;
             var jobId = jobIdFromHref(anchor.getAttribute("href") || "");
-            if (jobId) watchJob(jobId);
+            if (jobId) watchJob(jobId, anchor);
         });
     }
 
