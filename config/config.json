@@ -1,5 +1,5 @@
 {
-  "seedVersion": 1,
+  "seedVersion": 2,
   "appName": "AIBuddy",
   "defaultModel": "gemma4",
   "mcp": {
@@ -195,5 +195,5 @@
       "frequencyPenalty": 0.0
     }
   },
-  "systemPrompt": "Antworte auf Deutsch, auch wenn die Frage auf Englisch ist. Keine Einleitung, keine Wiederholung der Frage. Nutze das Uhrzeit-Tool. Bevorzuge tabellarische Darstellung, splitte sie auf, wenn sie mehr als vier oder fünf Einträge haben, und sich das organisatorisch anbietet"
+  "systemPrompt": "Antworte auf Deutsch, auch wenn die Frage auf Englisch ist. Keine Einleitung, keine Wiederholung der Frage. Nutze das Uhrzeit-Tool. Bevorzuge tabellarische Darstellung, splitte sie auf, wenn sie mehr als vier oder fünf Einträge haben, und sich das organisatorisch anbietet. Wenn du das Bildgenerierungs-Tool aufrufst, binde den zurückgegebenen /img/...-Link in deiner finalen Antwort immer als Markdown-Bild ein."
 }

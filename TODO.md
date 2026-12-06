@@ -160,11 +160,13 @@ der Generierung stoppt der Dienst und strata bekommt sein VRAM zurück.
 
 ## Offen: Bild-Link fehlt manchmal in der finalen Antwort (Analyse, noch nicht umgesetzt)
 
-- [ ] Tool-Result-Text im Proxy um eine explizite Anweisung ergänzen, den
+- [x] Tool-Result-Text im Proxy um eine explizite Anweisung ergänzen, den
       /img/-Link als Markdown-Bild in die finale Antwort zu aufnehmen
       (größter Hebel, proxy-only).
-- [ ] Optional ein Satz im systemPrompt (config.json): nach einem
-      generate_image-Aufruf den zurückgegebenen Link immer einbinden.
+- [x] Optional ein Satz im systemPrompt (config.json): nach einem
+      generate_image-Aufruf den zurückgegebenen Link immer einbinden
+      (beides umgesetzt: Echo-Zeile im Tool-Result-Text, systemPrompt-Satz
+      mit seedVersion-Bump auf 2, damit Bestandsnutzer neu seeden).
 - [ ] finish_reason im Proxy mitloggen, um Kürzung (4096-Token-Cap,
       v. a. bei thinking) von wirklichem Weglassen zu unterscheiden.
 - Befund: hyoai rendert Tool-Results im Transcript nie (MessageRow gibt bei

@@ -966,8 +966,10 @@ def _start_flux_job(msg_id, flux, jobs, prompt, args, base=None):
         daemon=True)
     thread.start()
     text = ("Image generation started (job %s). The image appears at %s once the "
-            "job reports done; progress is readable at /img/%s.json.\nPrompt: %s"
-            % (job["id"], job["url"], job["id"], prompt[:500]))
+            "job reports done; progress is readable at /img/%s.json.\n"
+            "Include this markdown image link in your final reply so the reader "
+            "sees the picture: ![generated image](%s)\nPrompt: %s"
+            % (job["id"], job["url"], job["id"], job["url"], prompt[:500]))
     return _mcp_ok(msg_id, {"content": [{"type": "text", "text": text}],
                             "isError": False})
 
