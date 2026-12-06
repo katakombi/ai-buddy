@@ -1457,7 +1457,7 @@ def make_handler(site, config_path, upstream, max_tokens_default, props, stream_
                 self._img_json(name[:-5])
                 return
             job_id = name[:-4] if name.endswith(".png") else name
-            job = imggen["jobs"].get(job_id)
+            job = imggen["jobs"].get(job_id) or self._disk_job(job_id)
             if job is None:
                 self._respond(404, b"unknown image id", "text/plain; charset=utf-8")
                 return
@@ -1484,9 +1484,26 @@ def make_handler(site, config_path, upstream, max_tokens_default, props, stream_
                     'attachment; filename="aibuddy-image-%s.png"' % job_id)
             self._respond(200, data, "image/png", headers)
 
+        def _disk_job(self, job_id):
+            """Rebuild a done-job record from a surviving artifact file.
+
+            The in-memory job store dies with the proxy process, but flux
+            artifacts stay on disk, so image links in reloaded chat history
+            must keep resolving after a restart.
+            """
+            if not job_id or not re.match(r"^[A-Za-z0-9_-]{1,64}$", job_id):
+                return None
+            artifact = os.path.join(imggen["artifact_dir"], job_id + ".png")
+            if not os.path.isfile(artifact):
+                return None
+            return {"id": job_id, "status": "done", "phase": "done",
+                    "backend": "flux", "seed": None, "error": None,
+                    "url": "/img/" + job_id + ".png", "created": None,
+                    "finished": None}
+
         def _img_json(self, job_id):
             """Job status of one image job, polled by the injected viewer."""
-            job = imggen["jobs"].get(job_id)
+            job = imggen["jobs"].get(job_id) or self._disk_job(job_id)
             if job is None or self.command not in ("GET", "HEAD"):
                 self._respond(404, b"unknown image id", "text/plain; charset=utf-8")
                 return
