@@ -94,17 +94,17 @@
           {
             "title": "Bild erzeugen",
             "send": false,
-            "prompt": "Erzeuge ein Bild von "
+            "prompt": "Generiere ein Bild eines freudigen Hundes, der in eine Pfütze springt, sodass Wassertropfen durch die Luft fliegen und das Sonnenlicht die Spritzer zum Leuchten bringt. Das Bild besticht durch lebendige Farben, eine geringe Schärfentiefe mit einem verschwommenen Naturhintergrund und ist als extreme Nahaufnahme eines Action-Moments gestaltet."
           },
           {
             "title": "Audiodatei zusammenfassen",
             "send": false,
-            "prompt": "Fasse die folgende Audioaufnahme (Diktat oder hochgeladene Datei) in fünf Stichpunkten zusammen:"
+            "prompt": "Ich lade dir eine Sprachaufnahme als Datei hoch, bitte fasse deren Inhalt zusammen!"
           },
           {
-            "title": "Diktat aufräumen",
+            "title": "Diktieren",
             "send": false,
-            "prompt": "Bringe den folgenden Diktat-Text in Ordnung und fasse ihn kurz zusammen:"
+            "prompt": "Benutze den Mic-Button, um mit AIBuddy zu sprechen, und er wird dir antworten. Wenn du den Button gedrückt hälst während der Aufnahme, wird die Anfrage automatisch abgeschickt."
           }
         ]
       },
