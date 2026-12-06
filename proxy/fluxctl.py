@@ -32,6 +32,9 @@ FREE_TARGET_MIB = 10240
 IDLE_TIMEOUT_S = 90
 HEALTH_TIMEOUT_S = 300
 JOB_TIMEOUT_S = 600
+# Reserve strata should keep free while no image job runs; the orchestrator
+# restores this value after every job so a shrunken reserve self-heals.
+DEFAULT_IDLE_RESERVE_MIB = 512
 STUDIO_GRACE_S = 15
 POLL_S = 2.0
 
@@ -141,13 +144,38 @@ def ensure_free(strata, target_mib=FREE_TARGET_MIB):
                     % (target_mib, view[1]))
 
 
+def _log(message):
+    """One orchestrator line in the proxy log, which otherwise stays silent."""
+    print("fluxctl: %s" % message, flush=True)
+
+
 def restore_reserve(strata, original_reserve):
-    """Give the VRAM back to strata."""
-    try:
-        vram_set_reserve(strata, original_reserve)
-    except FluxError as exc:
-        # Never hide a restore failure silently; the caller reports it.
-        raise FluxError("VRAM restore failed: %s" % exc)
+    """Give the VRAM back to strata and verify the change actually landed.
+
+    strata once answered HTTP 200 for a reserve change without applying it,
+    so a bare 200 is not enough: poll the metrics until the reserve matches,
+    re-issuing the POST a few times, and wait for idle first so a streaming
+    request cannot swallow the change.
+
+    @returns True once the metrics show the original reserve again
+    """
+    wait_idle(strata, timeout_s=90)
+    for attempt in range(6):
+        view = _vram_view(strata)
+        if view and view[0] == original_reserve:
+            _log("reserve restored to %s MiB (free %s MiB)"
+                 % (original_reserve, view[1]))
+            return True
+        try:
+            vram_set_reserve(strata, original_reserve)
+        except FluxError as exc:
+            _log("restore attempt %d refused: %s" % (attempt + 1, exc))
+        time.sleep(3)
+    view = _vram_view(strata)
+    _log("WARNING: reserve NOT restored, strata still at %s MiB (want %s, free %s)"
+         % (view[0] if view else "?", original_reserve,
+            view[1] if view else "?"))
+    return False
 
 
 def studio_start(studio_dir, port, gpu=DEFAULT_GPU, log_path=None):
@@ -276,7 +304,9 @@ class FluxOrchestrator:
 
     def __init__(self, strata_launch=DEFAULT_STRATA_LAUNCH,
                  studio_dir=DEFAULT_STUDIO_DIR, studio_port=DEFAULT_STUDIO_PORT,
-                 gpu=DEFAULT_GPU, artifact_dir=None, log_path=None):
+                 gpu=DEFAULT_GPU, artifact_dir=None, log_path=None,
+                 idle_reserve=DEFAULT_IDLE_RESERVE_MIB):
+        self.idle_reserve = idle_reserve
         self.strata = load_strata(strata_launch)
         self.studio_dir = studio_dir
         self.studio_port = studio_port
@@ -306,6 +336,8 @@ class FluxOrchestrator:
             job["phase"] = "shrink"
             view = _vram_view(self.strata)
             original_reserve = view[0] if view else None
+            _log("job %s: original reserve %s MiB, free %s MiB"
+                 % (job["id"], original_reserve, view[1] if view else "?"))
             ensure_free(self.strata)
             job["phase"] = "start"
             proc = studio_start(self.studio_dir, self.studio_port, self.gpu,
@@ -334,10 +366,12 @@ class FluxOrchestrator:
             job["status"] = "done"
             job["phase"] = "done"
             job["url"] = "/img/%s.png" % job["id"]
+            _log("job %s: image done" % job["id"])
         except FluxError as exc:
             job["status"] = "failed"
             job["phase"] = "failed"
             job["error"] = str(exc)
+            _log("job %s failed: %s" % (job["id"], exc))
         except Exception as exc:  # never leave the job hanging
             job["status"] = "failed"
             job["phase"] = "failed"
@@ -345,10 +379,18 @@ class FluxOrchestrator:
         finally:
             if proc is not None:
                 studio_stop(proc)
+                # Let the studio process release its CUDA memory before
+                # asking strata to grow the expert cache again.
+                time.sleep(2)
             if original_reserve is not None:
                 job["phase"] = "restore"
+                if original_reserve != self.idle_reserve:
+                    _log("job %s: inherited reserve %s MiB differs from the "
+                         "configured idle %s MiB, restoring the configured one"
+                         % (job["id"], original_reserve, self.idle_reserve))
                 try:
-                    restore_reserve(self.strata, original_reserve)
+                    if not restore_reserve(self.strata, self.idle_reserve):
+                        job["restore_applied"] = False
                 except FluxError as exc:
                     job["error"] = (job.get("error") or "") + " | " + str(exc)
             job["finished"] = time.time()

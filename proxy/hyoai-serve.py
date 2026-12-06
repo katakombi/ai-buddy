@@ -1648,6 +1648,10 @@ def main():
                         help="port the flux studio is started on")
     parser.add_argument("--flux-gpu", default=fluxctl.DEFAULT_GPU,
                         help="CUDA device index the flux studio uses")
+    parser.add_argument("--strata-idle-reserve", type=int,
+                        default=fluxctl.DEFAULT_IDLE_RESERVE_MIB,
+                        help="reserve MiB strata keeps free while idle; the "
+                             "image orchestrator restores it after every job")
     parser.add_argument("--strata-launch", default=fluxctl.DEFAULT_STRATA_LAUNCH,
                         help="strata launch config used for the elastic VRAM reserve")
     args = parser.parse_args()
@@ -1694,7 +1698,7 @@ def main():
                 orchestrator = fluxctl.FluxOrchestrator(
                     strata_launch=args.strata_launch, studio_dir=args.flux_dir,
                     studio_port=args.flux_port, gpu=args.flux_gpu,
-                    artifact_dir=image_dir,
+                    artifact_dir=image_dir, idle_reserve=args.strata_idle_reserve,
                     log_path=os.path.join(image_dir, "studio.log"))
             except fluxctl.FluxError as exc:
                 parser.error("--image-backend flux failed: %s" % exc)
