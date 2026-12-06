@@ -89,6 +89,26 @@
         ]
       },
       {
+        "label": "Multimedia",
+        "items": [
+          {
+            "title": "Bild erzeugen",
+            "send": false,
+            "prompt": "Erzeuge ein Bild von "
+          },
+          {
+            "title": "Audiodatei zusammenfassen",
+            "send": false,
+            "prompt": "Fasse die folgende Audioaufnahme (Diktat oder hochgeladene Datei) in fünf Stichpunkten zusammen:"
+          },
+          {
+            "title": "Diktat aufräumen",
+            "send": false,
+            "prompt": "Bringe den folgenden Diktat-Text in Ordnung und fasse ihn kurz zusammen:"
+          }
+        ]
+      },
+      {
         "label": "Technik",
         "icon": "code",
         "items": [
@@ -117,6 +137,26 @@
             "title": "Describe an image",
             "send": false,
             "prompt": "Describe the uploaded picture in two sentences."
+          }
+        ]
+      },
+      {
+        "label": "Multimedia",
+        "items": [
+          {
+            "title": "Generate an image",
+            "send": false,
+            "prompt": "Create an image of "
+          },
+          {
+            "title": "Summarize audio",
+            "send": false,
+            "prompt": "Summarize the following audio recording in five bullet points:"
+          },
+          {
+            "title": "Tidy a dictation",
+            "send": false,
+            "prompt": "Clean up the following dictated text and summarize it briefly:"
           }
         ]
       },

@@ -157,3 +157,18 @@ der Generierung stoppt der Dienst und strata bekommt sein VRAM zurück.
 - [x] Grundentscheidung: kein Fork der hyoai-Web-UI; alle proxy-injizierten
       Features (Mic, imgview, /mcp-Bildtool) bleiben additiv neben dem
       stock-Frontend. Falls irgendwann geforkt wird, bewusst anders aufsetzen.
+
+## Offen: Bild-Link fehlt manchmal in der finalen Antwort (Analyse, noch nicht umgesetzt)
+
+- [ ] Tool-Result-Text im Proxy um eine explizite Anweisung ergänzen, den
+      /img/-Link als Markdown-Bild in die finale Antwort zu aufnehmen
+      (größter Hebel, proxy-only).
+- [ ] Optional ein Satz im systemPrompt (config.json): nach einem
+      generate_image-Aufruf den zurückgegebenen Link immer einbinden.
+- [ ] finish_reason im Proxy mitloggen, um Kürzung (4096-Token-Cap,
+      v. a. bei thinking) von wirklichem Weglassen zu unterscheiden.
+- Befund: hyoai rendert Tool-Results im Transcript nie (MessageRow gibt bei
+      role === "tool" null), der Link ist also nur über die finale Antwort
+      sichtbar; in langen Conversations mit Bild-Uploads verdrängt das
+      Beschreibungs-Muster den Link-Echo, thinking verkürzt die Antwort
+      zusätzlich (geteilter 4096-Token-Budget).
