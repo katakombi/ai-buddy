@@ -1,0 +1,16 @@
+# AIBuddy strata LLM server (qwen4-35b-a3b MoE on GPU 0).
+# `strata launch --preset ...` stays in the foreground and owns the runtime
+# and engine children, so systemd supervises the whole tree. The preset name
+# must stay quoted: it contains spaces.
+[Unit]
+Description=AIBuddy strata LLM server (qwen4-35b-a3b MoE, GPU 0)
+Documentation=file:///home/holu/.local/state/strata/launch/qwen4-35b-moe-ud-iq4_xs-256k
+
+[Service]
+Type=simple
+ExecStart=/home/holu/.local/bin/strata launch --preset "Qwen4 35B MoE UD-IQ4_XS 256K"
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

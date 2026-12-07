@@ -232,3 +232,13 @@ scripts/sync-to-gpu25.sh             # Proxy + Config nach gpu25:~/ai-buddy/
 
 Das Skript überschreibt nur die Spiegelfile auf gpu25 (`~/ai-buddy/`), nie die
 Modelle oder `keys.json`. Auf der VM diphda wird nichts verändert.
+### Boot-Persistenz der Dienste (gpu25)
+
+Alle vier gpu25-Dienste laufen als User-S systemd-Units (Linger=yes, starten
+also schon vor dem Login nach dem Reboot): `parakeet.service` (ASR),
+`gewell.service` und `hyoai-proxy.service` (beide über die `--supervise`-Loops
+der Start-Skripte im Vordergrund) sowie `strata.service`
+(`strata launch --preset "Qwen4 35B MoE UD-IQ4_XS 256K"`, Preset-Name mit
+Leerzeichen muss quoted bleiben). Templates liegen in `scripts/*.service`;
+Deploy: `scp scripts/<unit> gpu25:.config/systemd/user/ &&
+systemctl --user daemon-reload && systemctl --user enable --now <unit>`.

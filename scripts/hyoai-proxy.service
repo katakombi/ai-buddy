@@ -1,0 +1,16 @@
+# AIBuddy web proxy (hyoai-serve.py): static site, /llm, /asr, /mcp, /img.
+# start-hyoai.sh --supervise runs the restart loop in the foreground and reads
+# the HYOA_* environment once per start; flag or env changes need a unit
+# restart (systemctl --user restart hyoai-proxy).
+[Unit]
+Description=AIBuddy web proxy (hyoai-serve)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/home/holu/ai-buddy/gewell-setup/start-hyoai.sh --supervise
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

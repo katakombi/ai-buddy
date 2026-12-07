@@ -1,0 +1,15 @@
+# AIBuddy gewell engine (gemma-4-31b-g32 on GPU 1, OpenAI-compatible on 8889).
+# start-gewell.sh --supervise runs the internal restart loop in the foreground;
+# Restart=always adds a second layer if the loop itself dies. The sampler is
+# not part of the unit (it only runs in the detached background mode).
+[Unit]
+Description=AIBuddy gewell engine (gemma-4-31b-g32, GPU 1)
+
+[Service]
+Type=simple
+ExecStart=/home/holu/ai-buddy/gewell-setup/start-gewell.sh --supervise
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
