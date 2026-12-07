@@ -1,14 +1,22 @@
 # AIBuddy strata LLM server (qwen4-35b-a3b MoE on GPU 0).
-# `strata launch --preset ...` stays in the foreground and owns the runtime
-# and engine children, so systemd supervises the whole tree. The preset name
-# must stay quoted: it contains spaces.
+# `strata launch` (strata >= 0.1.76) hands the runtime over to a detached
+# process tree and exits 0 once serving starts. With plain Type=simple that
+# exit made systemd consider the service dead and kill the fresh runtime with
+# it (KillMode=control-group), so the server never came up. RemainAfterExit
+# keeps the unit active after the handoff; ExecStop stops the server cleanly
+# through the strata CLI. The preset name must stay quoted: it has spaces.
+# Caveat: `systemctl is-active` then always reports "active (exited)" - real
+# liveness is the HTTP health endpoint on port 8890, and an engine crash is
+# not restarted by systemd because the main PID is already gone.
 [Unit]
 Description=AIBuddy strata LLM server (qwen4-35b-a3b MoE, GPU 0)
 Documentation=file:///home/holu/.local/state/strata/launch/qwen4-35b-moe-ud-iq4_xs-256k
 
 [Service]
 Type=simple
+RemainAfterExit=yes
 ExecStart=/home/holu/.local/bin/strata launch --preset "Qwen4 35B MoE UD-IQ4_XS 256K"
+ExecStop=/home/holu/.local/bin/strata launch --stop --preset "Qwen4 35B MoE UD-IQ4_XS 256K"
 Restart=on-failure
 RestartSec=10
 

@@ -239,6 +239,10 @@ also schon vor dem Login nach dem Reboot): `parakeet.service` (ASR),
 `gewell.service` und `hyoai-proxy.service` (beide über die `--supervise`-Loops
 der Start-Skripte im Vordergrund) sowie `strata.service`
 (`strata launch --preset "Qwen4 35B MoE UD-IQ4_XS 256K"`, Preset-Name mit
-Leerzeichen muss quoted bleiben). Templates liegen in `scripts/*.service`;
+Leerzeichen muss quoted bleiben; die Unit braucht `RemainAfterExit=yes` plus
+`ExecStop=strata launch --stop`, weil `strata launch` die Runtime detached
+übergibt und mit 0 endet — ohne `RemainAfterExit` tötet systemd beim "Erfolg"
+den frischen Runtime-Cgroup mit. Liveness daher per HTTP-Health auf 8890
+prüfen, nicht per `systemctl is-active`, das immer "active (exited)" meldet.) Templates liegen in `scripts/*.service`;
 Deploy: `scp scripts/<unit> gpu25:.config/systemd/user/ &&
 systemctl --user daemon-reload && systemctl --user enable --now <unit>`.
