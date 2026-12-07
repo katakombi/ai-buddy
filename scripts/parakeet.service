@@ -4,8 +4,12 @@
 #   scp scripts/parakeet.service <host>:~/.config/systemd/user/parakeet.service
 #   ssh <host> 'systemctl --user daemon-reload && systemctl --user enable --now parakeet.service'
 # Logs: journalctl --user -u parakeet.service -f
-# The PARAKEET_* thread caps are mandatory: unbounded ORT sessions have been
-# OOM-killed on shared hosts during model load (see README).
+# ORT_INTRA_THREADS=6: on the old Uberspace host the cap protected 17 GB of
+# RAM (unbounded sessions OOM-killed during model load) and 20 shared cores.
+# On gpu25 RAM is no longer the constraint; the cap now just keeps the LLM
+# stacks (strata/gewell) fed on the 10 physical cores. ORT_INTER_THREADS and
+# WAITRESS_THREADS are inert here: the session runs ORT_SEQUENTIAL and the
+# service no longer reads the waitress variable (FastAPI since OPTIMIZATION.md).
 [Unit]
 Description=Parakeet ASR service (German primeline model, CPU)
 After=network-online.target
@@ -14,7 +18,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=%h/parakeet/parakeet-tdt-0.6b-v3-fastapi-openai
-Environment=PARAKEET_ORT_INTRA_THREADS=3
+Environment=PARAKEET_ORT_INTRA_THREADS=6
 Environment=PARAKEET_ORT_INTER_THREADS=1
 Environment=PARAKEET_WAITRESS_THREADS=1
 Environment=PARAKEET_USE_GPU=false
