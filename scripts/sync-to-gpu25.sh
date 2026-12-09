@@ -7,8 +7,9 @@
 #
 # The live deployment reads config.json from ~/hyoai/public/config.json; use
 # --with-live-config to also refresh that copy (takes effect on the next request,
-# no proxy restart needed). The frontend source is NOT deployed by this script —
-# a Next.js static export is a separate build step on gpu25.
+# no proxy restart needed). The frontend source is NOT deployed by this script:
+# frontend/ is a git subtree of zenetys/hyoai, so a release is a subtree pull,
+# a local next build and an rsync of frontend/out to gpu25:~/hyoai/out.
 #
 # Nothing is deleted on the remote; rsync runs without --delete.
 #

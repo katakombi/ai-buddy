@@ -31,8 +31,8 @@ und Seed des globalen Systemprompts ins Browser-Lokalstorage.
 | Ordner | Inhalt | Quelle (Stand 2026-12-05) |
 |---|---|---|
 | `proxy/` | `hyoai-serve.py` (Proxy), Start/Stopp/Benchmark-Skripte, `buddy-keys.py`, `mic/` (Mic-Button `mic.js` + deutscher String-Katalog), Betriebsdoku (`README.md`), Entstehungshistorie (`TODO.md`) | `gpu25:~/ai-buddy/gewell-setup/` (Arbeitsstand inkl. offener Änderungen, `--audio`-Flag) |
-| `config/` | Produktive HyoAI-`config.json`, deutscher UI-Katalog `messages/de.json` (876 Schlüssel), Locale-Patch, Übersetzungs-Cache | `gpu25:~/ai-buddy/hyoai/` |
-| `frontend/` | HyoAI-Quelltext (Next.js, v1.7.3) inkl. Branch-Info | `gpu25:~/hyoai/` — Fork von `zenetys/hyoai`, deutscher Locale auf Branch `add-german-locale`, gepusht zu `katakombi/hyoai` |
+| `config/` | Produktive HyoAI-`config.json` (einzige Quelle für Konfiguration; Live-Deployment per `scripts/sync-to-gpu25.sh --with-live-config`) | `gpu25:~/ai-buddy/hyoai/` und `gpu25:~/hyoai/public/config.json` |
+| `frontend/` | HyoAI-Quelltext als **Git-Subtree** von `zenetys/hyoai` bei Tag `v1.8.2` plus deutscher Locale als Overlay-Commit (`messages/de.json`, 881 Schlüssel, und Locale-Plumbing in `types/settings.ts`, `lib/i18n.ts`, `types/plugin.ts`, `lib/url.ts`, `app/layout.tsx`) | Upstream-Merges per `git subtree pull --prefix=frontend hyoai-upstream <tag>` (Remote `hyoai-upstream` zeigt auf `zenetys/hyoai`); Deployment nach `gpu25:~/hyoai/` per Build + rsync |
 | `asr/` | Parakeet TDT 0.6b v3 FastAPI-Service, OpenAI-kompatible `/v1/audio/transcriptions` (Whisper-API), ONNX int8 CPU; lokaler Zusatz: Eintrag `parakeet-primeline-de` in `MODEL_CONFIGS` | `gpu25:~/parakeet/parakeet-tdt-0.6b-v3-fastapi-openai/` als systemd-User-Service; auf diphda sind Service und Modell am 2026-12-05 entfernt — upstream `groxaxo/parakeet-tdt-0.6b-v3-fastapi-openai` |
 | `engine/` | gewell-Inferenz-Engine (C++/CUDA) | `gpu25:~/gewell-main/` — `leDissolution/gewell`, Stand identisch mit `origin/main` (`305b28c`); `build/` (556 MB) bleibt auf gpu25 |
 | `auth/` | Nur `keys.example.json` — echte `keys.json` liegt auf gpu25 (`~/ai-buddy/auth/`, Mode 0600) und ist per `.gitignore` ausgeschlossen | `gpu25:~/ai-buddy/auth/` |
@@ -44,7 +44,7 @@ und Seed des globalen Systemprompts ins Browser-Lokalstorage.
 | Komponente | Remote |
 |---|---|
 | ai-buddy (Betriebsskripte, Doku) | `github.com/katakombi/ai-buddy` |
-| hyoai (Frontend) | `github.com/zenetys/hyoai` (origin), `github.com/katakombi/hyoai` (fork) |
+| hyoai (Frontend) | `github.com/zenetys/hyoai` (Upstream, im Repo als Remote `hyoai-upstream`); `github.com/katakombi/hyoai` (historischer Fork, v1.7.3 + Locale-Branch, seit dem Subtree-Umzug nur Archiv) |
 | parakeet ASR | `github.com/groxaxo/parakeet-tdt-0.6b-v3-fastapi-openai` |
 | gewell (Engine) | `github.com/leDissolution/gewell` |
 

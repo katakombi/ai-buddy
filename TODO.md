@@ -174,3 +174,23 @@ der Generierung stoppt der Dienst und strata bekommt sein VRAM zurück.
       sichtbar; in langen Conversations mit Bild-Uploads verdrängt das
       Beschreibungs-Muster den Link-Echo, thinking verkürzt die Antwort
       zusätzlich (geteilter 4096-Token-Budget).
+
+## Frontend als Git-Subtree (umgesetzt 2026-12-09)
+
+- [x] `frontend/` ist keine statische Kopie mehr, sondern ein Git-Subtree von
+      `zenetys/hyoai` bei Tag `v1.8.2` (squash-importiert), plus deutscher
+      Locale als Overlay-Commit `dbb37b7` (`messages/de.json` mit 881 Schlüsseln,
+      inklusive der fünf in 1.8.x neuen mixed-content/learn-more-Keys, und das
+      Locale-Plumbing in `types/settings.ts`, `lib/i18n.ts`, `types/plugin.ts`,
+      `lib/url.ts`, `app/layout.tsx`).
+- [x] Upstream-Remote `hyoai-upstream` -> `github.com/zenetys/hyoai` im Repo;
+      Release-Merges laufen künftig über
+      `git subtree pull --prefix=frontend hyoai-upstream <tag> --squash`,
+      danach Locale-Overlay neu anwenden (klein: 1 JSON + 5 kleine Edits),
+      `npm run build` und rsync von `frontend/out` nach `gpu25:~/hyoai/out`.
+- [x] Voll-Build verifiziert (statischer Export enthält deutschen Katalog).
+- Hinweis: `frontend/public/config.json` ist im Repo ein Build-Artefakt
+      (gitignored); der Bind nach `gpu25:~/hyoai/public/config.json` läuft über
+      `scripts/sync-to-gpu25.sh --with-live-config`.
+- Der historische Fork `katakombi/hyoai` (v1.7.3 + `add-german-locale`) bleibt
+      als Archiv bestehen und wird nicht weitergeführt.
