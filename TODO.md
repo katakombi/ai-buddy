@@ -194,3 +194,42 @@ der Generierung stoppt der Dienst und strata bekommt sein VRAM zurück.
       `scripts/sync-to-gpu25.sh --with-live-config`.
 - Der historische Fork `katakombi/hyoai` (v1.7.3 + `add-german-locale`) bleibt
       als Archiv bestehen und wird nicht weitergeführt.
+
+## Standardroutine bei einem hyoai-Versionsanstieg (verbindlich)
+
+- [ ] 1. `git fetch hyoai-upstream --tags` und neuen Tag prüfen
+      (`git ls-remote --tags hyoai-upstream`).
+- [ ] 2. `git subtree pull --prefix=frontend hyoai-upstream <tag> --squash`;
+      Konflikte im Locale-Overlay auflösen (Overlay ist klein: `messages/de.json`
+      plus fünf kleine Edits in `types/settings.ts`, `lib/i18n.ts`,
+      `types/plugin.ts`, `lib/url.ts`, `app/layout.tsx`).
+- [ ] 3. **Locale-Audit (Pflichtschritt, kein Weglassen):**
+      a. Key-Parität prüfen: jede neue Upstream-Key muss in
+         `frontend/messages/de.json` vorhanden sein (Skript: flache Keys von
+         `de.json` vs. `en.json` vergleichen).
+      b. Neue Einträge **mit gewells gemma auf gpu25 übersetzen**
+         (`http://127.0.0.1:8889/v1/chat/completions`, Modell
+         `gemma-4-31b-g32`, Prompt: natürliche, knappe German-Ui-Form,
+         Umlaute, Platzhalter {x} unverändert, nur JSON zurückgeben) —
+         gemma hat nachweislich gute Übersetzungsfähigkeiten; eigene
+         Übersetzungen sind nur Fallback, wenn gemma nicht erreichbar ist.
+      c. Umlaut-Audit: keine ae/oe/ue-Transliterationen
+         (Loeschen -> Löschen, Laedt -> Lädt, Kuerzlich -> Kürzlich, ...);
+         korrekte German-Wörter (eventuell, Quellen, neuesten, muss, ...)
+         nicht anfassen.
+- [ ] 4. `cd frontend && npm ci && npm run build`; Build muss clean durchlaufen.
+- [ ] 5. Deploy: `rsync` von `frontend/out` nach `gpu25:~/hyoai/out`
+      (ohne `--delete`), kein Proxy-Restart nötig (statischer Export wird
+      pro Request von der Platte gelesen); public site stichprobenartig prüfen.
+- [ ] 6. Commit + Push auf `github.com/katakombi/ai-buddy`.
+
+## Durchlaufen am 2026-12-09 (v1.7.3 -> v1.8.2)
+
+- [x] Subtree auf v1.8.2, Locale-Overlay neu applied (Commit dbb37b7).
+- [x] Audit: keine fehlenden Keys (881/881 Parität), keine
+      englisch-only-Einträge; 7 ae/oe/ue-Transliterationen aus dem alten
+      1.7.3-Katalog auf Umlaute korrigiert (Löschen, Lädt, Kürzlich,
+      Geändert, löschen, gelöscht, ausgeführt).
+- [x] Die fünf in 1.8.x neuen Keys (mixed-content/learn-more) mit gemma
+      (gemma-4-31b-g32 auf gpu25) übersetzen lassen und übernommen.
+- [x] Build clean; Deploy auf gpu25:~/hyoai/out; Push auf GitHub.
