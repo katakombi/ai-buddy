@@ -13,9 +13,11 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -100,6 +102,38 @@ func startGateway(t *testing.T, routesJSON string, keys []string) *httptest.Serv
 	return srv
 }
 
+// testHTTPClient bounds every plain test request so a broken expectation
+// cannot hang the suite indefinitely.
+var testHTTPClient = &http.Client{Timeout: 10 * time.Second}
+
+// waitFor reads one value from ch, failing the test if nothing arrives in
+// time, so a missing expectation cannot block the whole suite.
+func waitFor[T any](t *testing.T, ch <-chan T, timeout time.Duration, what string) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(timeout):
+		t.Fatalf("timed out after %v waiting for %s", timeout, what)
+		var zero T
+		return zero
+	}
+}
+
+// doGet performs a bounded GET request and fails the test on transport errors.
+func doGet(t *testing.T, url string) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		t.Fatalf("build GET %s: %v", url, err)
+	}
+	resp, err := testHTTPClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET %s: %v", url, err)
+	}
+	return resp
+}
+
 // getWithKey performs an authenticated GET with an Authorization: Bearer
 // header and fails the test on transport errors.
 func getWithKey(t *testing.T, srv *httptest.Server, path, key string) *http.Response {
@@ -109,7 +143,7 @@ func getWithKey(t *testing.T, srv *httptest.Server, path, key string) *http.Resp
 		t.Fatalf("build request %s: %v", path, err)
 	}
 	req.Header.Set("Authorization", "Bearer "+key)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := testHTTPClient.Do(req)
 	if err != nil {
 		t.Fatalf("GET %s: %v", path, err)
 	}
@@ -153,7 +187,7 @@ func TestGetWithQueryParameters(t *testing.T) {
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
 
-	captured := <-got
+	captured := waitFor(t, got, 5*time.Second, "captured backend request")
 	if captured.method != http.MethodGet {
 		t.Errorf("method = %q, want GET", captured.method)
 	}
@@ -197,7 +231,7 @@ func TestPostJSONBody(t *testing.T) {
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
 
-	captured := <-got
+	captured := waitFor(t, got, 5*time.Second, "captured backend request")
 	if captured.method != http.MethodPost {
 		t.Errorf("method = %q, want POST", captured.method)
 	}
@@ -276,6 +310,11 @@ func TestSSEFirstEventArrivesBeforeStreamEnd(t *testing.T) {
 	firstWritten := make(chan struct{})
 	release := make(chan struct{})
 	streamEnded := make(chan struct{})
+	var releaseOnce sync.Once
+	unblockBackend := func() { releaseOnce.Do(func() { close(release) }) }
+	// Release the backend even if the test aborts early, so its response
+	// can finish and the test server can close without hanging.
+	t.Cleanup(unblockBackend)
 
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -289,7 +328,13 @@ func TestSSEFirstEventArrivesBeforeStreamEnd(t *testing.T) {
 		fmt.Fprint(w, "data: first\n\n")
 		flusher.Flush()
 		close(firstWritten)
-		<-release // hold the stream open until the test continues
+		// Hold the stream open until the test continues; also unblock
+		// when the client (via the gateway) disconnects.
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
 		fmt.Fprint(w, "data: second\n\n")
 		flusher.Flush()
 		close(streamEnded)
@@ -298,13 +343,12 @@ func TestSSEFirstEventArrivesBeforeStreamEnd(t *testing.T) {
 
 	gw := startGateway(t, fmt.Sprintf(
 		`[{"prefix":"/api","upstream":%q,"strip_prefix":false}]`, backend.URL), []string{testKey})
-	client := &http.Client{Timeout: 10 * time.Second}
 	req, err := http.NewRequest(http.MethodGet, gw.URL+"/api/events", nil)
 	if err != nil {
 		t.Fatalf("build request: %v", err)
 	}
 	req.Header.Set("Authorization", "Bearer "+testKey)
-	resp, err := client.Do(req)
+	resp, err := testHTTPClient.Do(req)
 	if err != nil {
 		t.Fatalf("GET /api/events: %v", err)
 	}
@@ -316,11 +360,7 @@ func TestSSEFirstEventArrivesBeforeStreamEnd(t *testing.T) {
 		t.Errorf("content-type = %q, want text/event-stream", ct)
 	}
 
-	select {
-	case <-firstWritten:
-	case <-time.After(5 * time.Second):
-		t.Fatal("backend never wrote the first event")
-	}
+	waitFor(t, firstWritten, 5*time.Second, "the first event")
 
 	// A buffering proxy would block here until the stream ends (or the
 	// client timeout fires); an unbuffered one returns the first event now.
@@ -345,7 +385,7 @@ func TestSSEFirstEventArrivesBeforeStreamEnd(t *testing.T) {
 	default:
 	}
 
-	close(release)
+	unblockBackend()
 	line, err = reader.ReadString('\n')
 	if err != nil {
 		t.Fatalf("reading second SSE event: %v", err)
@@ -356,14 +396,17 @@ func TestSSEFirstEventArrivesBeforeStreamEnd(t *testing.T) {
 	if line, err = reader.ReadString('\n'); err != nil || line != "\n" {
 		t.Fatalf("reading second event separator: line = %q, err = %v", line, err)
 	}
-	<-streamEnded
+	waitFor(t, streamEnded, 5*time.Second, "the stream end")
 }
 
 func TestClientCancellationPropagatesToUpstream(t *testing.T) {
-	upstreamCancelled := make(chan struct{})
+	started := make(chan struct{})
+	upstreamCancelled := make(chan struct{}, 1) // buffered: never blocks the handler
+	var startedOnce sync.Once
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		startedOnce.Do(func() { close(started) })
 		<-r.Context().Done() // block until the client (via the gateway) disconnects
-		close(upstreamCancelled)
+		upstreamCancelled <- struct{}{}
 	}))
 	defer backend.Close()
 
@@ -377,9 +420,16 @@ func TestClientCancellationPropagatesToUpstream(t *testing.T) {
 	}
 	req.Header.Set("Authorization", "Bearer "+testKey)
 
+	// Cancel once the backend confirms it received the request, so the
+	// cancellation travels through an established proxy path.
 	go func() {
-		time.Sleep(200 * time.Millisecond)
-		cancel()
+		select {
+		case <-started:
+			cancel()
+		case <-time.After(5 * time.Second):
+			// The request times out on its own; the assertions below
+			// report the real problem.
+		}
 	}()
 	// The timeout bounds the failure case: if cancellation never reached
 	// the gateway, Do returns a timeout error instead of context.Canceled.
@@ -393,11 +443,7 @@ func TestClientCancellationPropagatesToUpstream(t *testing.T) {
 		t.Fatalf("error = %v, want context.Canceled (cancellation did not propagate)", err)
 	}
 
-	select {
-	case <-upstreamCancelled:
-	case <-time.After(5 * time.Second):
-		t.Fatal("upstream did not observe the client cancellation")
-	}
+	waitFor(t, upstreamCancelled, 5*time.Second, "upstream cancellation")
 }
 
 func TestUnreachableUpstreamReturns502(t *testing.T) {
@@ -446,7 +492,7 @@ func TestRoutingToTwoBackends(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || string(body) != "llm" {
 		t.Errorf("/llm/v1/models: status = %d, body = %q, want 200 / llm", resp.StatusCode, body)
 	}
-	if got := <-llmHits; got != "/llm/v1/models" {
+	if got := waitFor(t, llmHits, 5*time.Second, "llm backend hit"); got != "/llm/v1/models" {
 		t.Errorf("llm backend saw path %q, want /llm/v1/models", got)
 	}
 	select {
@@ -461,7 +507,7 @@ func TestRoutingToTwoBackends(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || string(body) != "asr" {
 		t.Errorf("/asr/v1/audio: status = %d, body = %q, want 200 / asr", resp.StatusCode, body)
 	}
-	if got := <-asrHits; got != "/asr/v1/audio" {
+	if got := waitFor(t, asrHits, 5*time.Second, "asr backend hit"); got != "/asr/v1/audio" {
 		t.Errorf("asr backend saw path %q, want /asr/v1/audio", got)
 	}
 }
@@ -490,10 +536,7 @@ func TestExactPrefixMatching(t *testing.T) {
 	// happens before authentication).
 	nonMatching := []string{"/llmtest", "/llmx", "/lm", "/LLM", "/", "/api/llm"}
 	for _, path := range nonMatching {
-		resp, err := http.Get(gw.URL + path)
-		if err != nil {
-			t.Fatalf("GET %s: %v", path, err)
-		}
+		resp := doGet(t, gw.URL+path)
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusNotFound {
 			t.Errorf("GET %s: status = %d, want 404 (segment boundary violated)", path, resp.StatusCode)
@@ -548,13 +591,9 @@ func TestLongestPrefixWins(t *testing.T) {
 		if resp.StatusCode != http.StatusOK || string(body) != tc.want {
 			t.Errorf("GET %s: status = %d, body = %q, want 200 / %s", tc.path, resp.StatusCode, body, tc.want)
 		}
-		select {
-		case got := <-tc.hits:
-			if got != tc.path {
-				t.Errorf("GET %s: backend saw %q", tc.path, got)
-			}
-		default:
-			t.Errorf("GET %s: expected backend %s to be hit", tc.path, tc.want)
+		got := waitFor(t, tc.hits, 5*time.Second, "backend hit for "+tc.path)
+		if got != tc.path {
+			t.Errorf("GET %s: backend saw %q", tc.path, got)
 		}
 		select {
 		case got := <-tc.other:
@@ -563,10 +602,7 @@ func TestLongestPrefixWins(t *testing.T) {
 		}
 	}
 
-	resp, err := http.Get(gw.URL + "/llmtest")
-	if err != nil {
-		t.Fatalf("GET /llmtest: %v", err)
-	}
+	resp := doGet(t, gw.URL+"/llmtest")
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusNotFound {
 		t.Errorf("GET /llmtest: status = %d, want 404", resp.StatusCode)
@@ -587,10 +623,7 @@ func TestUnknownRouteReturns404(t *testing.T) {
 		`[{"prefix":"/llm","upstream":%q,"strip_prefix":false}]`, backend.URL), nil)
 
 	for _, path := range []string{"/", "/other", "/ll", "/lm/v1", "/asr"} {
-		resp, err := http.Get(gw.URL + path)
-		if err != nil {
-			t.Fatalf("GET %s: %v", path, err)
-		}
+		resp := doGet(t, gw.URL+path)
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusNotFound {
 			t.Errorf("GET %s: status = %d, want 404", path, resp.StatusCode)
@@ -705,30 +738,312 @@ func TestAmbiguousPathsRejected(t *testing.T) {
 		"/asr/..%2Fllm/models", // dot segment plus encoded separator
 		"/llm/%2E%2E/secret",   // encoded dot segment
 		"/llm/%2e/secret",      // encoded single dot, lowercase
+		"//llm/v1/models",      // leading double slash
+		"/llm//v1/models",      // double slash inside the path
+		"/llm%00x",             // encoded NUL byte
+		"/llm%252Fv1/models",   // double-encoded separator
+		"/llm%252e%252e/x",     // double-encoded dot segment
 	}
 	for _, path := range rejected {
-		resp, err := http.Get(gw.URL + path)
-		if err != nil {
-			t.Fatalf("GET %s: %v", path, err)
-		}
+		resp := doGet(t, gw.URL+path)
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusBadRequest {
 			t.Errorf("GET %s: status = %d, want 400 (ambiguous path must not be routed)", path, resp.StatusCode)
 		}
 	}
 	assertNoUpstreamCall(t, hits)
+}
 
-	// A double-encoded separator stays unrouted: it matches no prefix and
-	// must never reach the backend either.
-	resp, err := http.Get(gw.URL + "/llm%252Fv1/models")
+// TestOverlappingRoutesAndAmbiguousPaths checks overlapping routes
+// (/llm and /llm/admin) together with the hardened ambiguity rules: every
+// ambiguous path must be answered with HTTP 400 and must never reach
+// either backend.
+func TestOverlappingRoutesAndAmbiguousPaths(t *testing.T) {
+	llmHits := make(chan string, 16)
+	adminHits := make(chan string, 16)
+	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		llmHits <- r.URL.Path
+		fmt.Fprint(w, "llm")
+	}))
+	defer llm.Close()
+	admin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		adminHits <- r.URL.Path
+		fmt.Fprint(w, "admin")
+	}))
+	defer admin.Close()
+
+	// Configured shortest-first on purpose: buildRoutes must sort by
+	// prefix length so /llm/admin wins inside its subtree.
+	gw := startGateway(t, fmt.Sprintf(
+		`[{"prefix":"/llm","upstream":%q,"strip_prefix":false},
+		   {"prefix":"/llm/admin","upstream":%q,"strip_prefix":true}]`,
+		llm.URL, admin.URL), []string{testKey})
+
+	cases := []struct {
+		request  string
+		wantBody string
+		wantPath string
+		hits     chan string
+		other    chan string
+	}{
+		{"/llm/admin/users", "admin", "/users", adminHits, llmHits},
+		{"/llm/admin", "admin", "/", adminHits, llmHits},
+		{"/llm/admin/", "admin", "/", adminHits, llmHits},
+		{"/llm/v1/models", "llm", "/llm/v1/models", llmHits, adminHits},
+		{"/llm/adminter", "llm", "/llm/adminter", llmHits, adminHits},
+	}
+	for _, tc := range cases {
+		resp := getWithKey(t, gw, tc.request, testKey)
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || string(body) != tc.wantBody {
+			t.Errorf("GET %s: status = %d, body = %q, want 200 / %s", tc.request, resp.StatusCode, body, tc.wantBody)
+		}
+		got := waitFor(t, tc.hits, 5*time.Second, "backend hit for "+tc.request)
+		if got != tc.wantPath {
+			t.Errorf("GET %s: backend saw path %q, want %q", tc.request, got, tc.wantPath)
+		}
+		select {
+		case p := <-tc.other:
+			t.Errorf("GET %s: unexpected hit on the other backend: %q", tc.request, p)
+		default:
+		}
+	}
+
+	// Drain the positive-case hits before the ambiguous phase.
+	drain := func(ch chan string) {
+		for {
+			select {
+			case <-ch:
+			default:
+				return
+			}
+		}
+	}
+	drain(llmHits)
+	drain(adminHits)
+
+	ambiguous := []string{
+		"//llm/admin",        // leading double slash
+		"/llm//admin",        // double slash at the route boundary
+		"/llm/admin//users",  // double slash inside the subtree
+		"/llm%2Fadmin",       // encoded separator
+		"/llm/admin%2Fusers", // encoded separator inside the subtree
+		"/llm%252Fadmin",     // double-encoded separator
+		"/llm/./admin",       // dot segment
+		"/llm/admin/..",      // dot segment
+		"/llm/%2E%2E/admin",  // encoded dot segment
+		"/llm/admin%00x",     // encoded NUL byte
+		"/llm%5Cadmin",       // encoded backslash
+	}
+	for _, path := range ambiguous {
+		resp := doGet(t, gw.URL+path)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("GET %s: status = %d, want 400", path, resp.StatusCode)
+		}
+	}
+	assertNoUpstreamCall(t, llmHits)
+	assertNoUpstreamCall(t, adminHits)
+}
+
+// TestAmbiguousPathUnit checks the ambiguity predicate directly, including
+// constructs that cannot travel through a normal HTTP request line.
+func TestAmbiguousPathUnit(t *testing.T) {
+	plain := []struct {
+		path string
+		want bool
+	}{
+		{"/llm/v1/models", false},
+		{"/llm/café", false}, // raw non-ASCII stays routable
+		{"//llm/x", true},
+		{"/llm//x", true},
+		{"/llm/../x", true},
+		{"/llm/./x", true},
+		{`/llm\x`, true},
+		{"/llm\x01x", true}, // control character
+		{"/llm\x7fx", true}, // DEL
+		{"/llm x", true},    // whitespace
+	}
+	for _, tc := range plain {
+		u := &url.URL{Path: tc.path}
+		if got := ambiguousPath(u); got != tc.want {
+			t.Errorf("ambiguousPath(Path=%q) = %v, want %v", tc.path, got, tc.want)
+		}
+	}
+
+	// Any wire encoding is rejected outright (conservative rule).
+	encoded := []struct{ raw, path string }{
+		{"/llm%2Fx", "/llm/x"},       // encoded separator
+		{"/llm%252Fx", "/llm%2Fx"},   // double-encoded separator
+		{"/llm%00x", "/llm\x00x"},    // encoded NUL (RawPath empty per Go parsing)
+		{"/llm%2e%2e/x", "/llm../x"}, // encoded dot segment
+	}
+	for _, tc := range encoded {
+		u := &url.URL{Path: tc.path, RawPath: tc.raw}
+		if !ambiguousPath(u) {
+			t.Errorf("ambiguousPath(raw=%q) = false, want true", tc.raw)
+		}
+	}
+
+	// A literal percent sign in the decoded path is rejected too.
+	if !ambiguousPath(&url.URL{Path: "/llm%2Fx"}) {
+		t.Error("literal % in path must be rejected")
+	}
+	if !ambiguousPath(nil) {
+		t.Error("nil URL must be ambiguous")
+	}
+}
+
+// TestAmbiguousDecodedPath checks the decoded-path predicate that also
+// guards the post-strip result.
+func TestAmbiguousDecodedPath(t *testing.T) {
+	cases := []struct {
+		path string
+		want bool
+	}{
+		{"/v1/models", false},
+		{"/", false},
+		{"/llm/café", false},
+		{"//x", true},
+		{"/x//y", true},
+		{"/.", true},
+		{"/..", true},
+		{"/x/../y", true},
+		{`\x`, true},
+		{"/x\x00y", true},
+		{"/x\x1By", true},
+		{"/x\x7Fy", true},
+		{"/x y", true},
+	}
+	for _, tc := range cases {
+		if got := ambiguousDecodedPath(tc.path); got != tc.want {
+			t.Errorf("ambiguousDecodedPath(%q) = %v, want %v", tc.path, got, tc.want)
+		}
+	}
+}
+
+// TestClientHeadersStrippedBeforeUpstream verifies that forwarding
+// metadata and credentials never reach the upstream, that unrelated
+// headers survive and that the upstream sees its own host.
+func TestClientHeadersStrippedBeforeUpstream(t *testing.T) {
+	type captured struct {
+		host   string
+		header http.Header
+		path   string
+	}
+	got := make(chan captured, 4)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got <- captured{host: r.Host, header: r.Header.Clone(), path: r.URL.Path}
+		fmt.Fprint(w, "ok")
+	}))
+	defer backend.Close()
+	backendHost := strings.TrimPrefix(backend.URL, "http://")
+
+	gw := startGateway(t, fmt.Sprintf(
+		`[{"prefix":"/api","upstream":%q,"strip_prefix":false}]`, backend.URL), []string{testKey})
+	req, err := http.NewRequest(http.MethodGet, gw.URL+"/api/v1/x", nil)
 	if err != nil {
-		t.Fatalf("GET double-encoded path: %v", err)
+		t.Fatalf("build request: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+testKey)
+	for name, value := range map[string]string{
+		"Forwarded":          "for=203.0.113.9;proto=https",
+		"X-Forwarded-For":    "203.0.113.9",
+		"X-Forwarded-Host":   "evil.example",
+		"X-Forwarded-Proto":  "https",
+		"X-Forwarded-Port":   "443",
+		"X-Forwarded-Prefix": "/injected",
+		"X-Real-IP":          "203.0.113.9",
+		"X-AI-Buddy-User":    "alice",
+		"X-AI-Buddy-Roles":   "admin",
+		"X-Trace":            "keepme",
+	} {
+		req.Header.Set(name, value)
+	}
+	resp, err := testHTTPClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET through gateway: %v", err)
 	}
 	resp.Body.Close()
-	if resp.StatusCode == http.StatusOK {
-		t.Errorf("GET /llm%%252Fv1/models: status = 200, backend must not be reachable via double encoding")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
 	}
-	assertNoUpstreamCall(t, hits)
+
+	c := waitFor(t, got, 5*time.Second, "captured backend request")
+	if c.host != backendHost {
+		t.Errorf("upstream Host = %q, want the target host %q", c.host, backendHost)
+	}
+	if c.path != "/api/v1/x" {
+		t.Errorf("upstream path = %q, want /api/v1/x", c.path)
+	}
+	for _, name := range []string{
+		"Authorization", "Forwarded",
+		"X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto",
+		"X-Forwarded-Port", "X-Forwarded-Prefix",
+		"X-Real-Ip", "X-Ai-Buddy-User", "X-Ai-Buddy-Roles",
+	} {
+		if v := c.header.Get(name); v != "" {
+			t.Errorf("upstream saw %s: %q, want it stripped", name, v)
+		}
+	}
+	if v := c.header.Get("X-Trace"); v != "keepme" {
+		t.Errorf("unrelated header X-Trace = %q, want keepme", v)
+	}
+
+	// A second request authenticated via X-API-Key proves that credential
+	// header is stripped too. (It cannot travel together with the Bearer
+	// header — both mechanisms at once are rejected at authentication.)
+	req2, err := http.NewRequest(http.MethodGet, gw.URL+"/api/v1/y", nil)
+	if err != nil {
+		t.Fatalf("build request: %v", err)
+	}
+	req2.Header.Set("X-API-Key", testKey)
+	req2.Header.Set("X-Forwarded-For", "203.0.113.9")
+	req2.Header.Set("X-Trace", "keepme2")
+	resp2, err := testHTTPClient.Do(req2)
+	if err != nil {
+		t.Fatalf("GET through gateway: %v", err)
+	}
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("second request: status = %d, want 200", resp2.StatusCode)
+	}
+	c2 := waitFor(t, got, 5*time.Second, "captured second backend request")
+	if v := c2.header.Get("X-Api-Key"); v != "" {
+		t.Errorf("upstream saw X-API-Key: %q, want it stripped", v)
+	}
+	if v := c2.header.Get("X-Forwarded-For"); v != "" {
+		t.Errorf("upstream saw X-Forwarded-For: %q, want it stripped", v)
+	}
+	if v := c2.header.Get("X-Trace"); v != "keepme2" {
+		t.Errorf("unrelated header X-Trace = %q, want keepme2", v)
+	}
+}
+
+// TestStripClientHeadersCaseInsensitive checks the header categories
+// independently of name casing.
+func TestStripClientHeadersCaseInsensitive(t *testing.T) {
+	h := http.Header{}
+	h["x-forwarded-for"] = []string{"1.2.3.4"}
+	h["FORWARDED"] = []string{"for=1"}
+	h["X-Real-Ip"] = []string{"1.2.3.4"}
+	h["x-ai-buddy-user"] = []string{"alice"}
+	h["Authorization"] = []string{"Bearer x"}
+	h["X-API-Key"] = []string{"y"}
+	h["Content-Type"] = []string{"application/json"}
+	h["X-Trace"] = []string{"keepme"}
+
+	stripClientHeaders(h)
+
+	for _, name := range []string{"x-forwarded-for", "FORWARDED", "X-Real-Ip", "x-ai-buddy-user", "Authorization", "X-API-Key"} {
+		if len(h[name]) > 0 {
+			t.Errorf("header %q survived stripping", name)
+		}
+	}
+	if len(h["Content-Type"]) != 1 || len(h["X-Trace"]) != 1 {
+		t.Error("unrelated headers must survive stripping")
+	}
 }
 
 func TestRunAbortsOnInvalidConfiguration(t *testing.T) {

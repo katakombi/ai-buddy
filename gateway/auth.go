@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"strings"
@@ -27,36 +29,57 @@ type storedKey struct {
 
 // keysFile mirrors the AI-Buddy key store format, limited to SHA-256
 // digests. The metadata fields of the original format (default, created,
-// rotated) are tolerated; Keys is a pointer so that a missing "keys"
-// array can be told apart from an explicit empty one.
+// rotated) are accepted; Keys is a pointer so that a missing "keys"
+// array can be told apart from an explicit empty one. Decoding is strict:
+// unknown fields at any level are rejected (see loadKeyStore).
 type keysFile struct {
 	Version int         `json:"version"`
 	Default string      `json:"default"`
 	Keys    *[]keyEntry `json:"keys"`
 }
 
-// keyEntry is one entry of the key store. Value exists only to detect and
-// reject plaintext keys; the gateway store accepts SHA-256 digests only.
+// keyEntry is one entry of the key store. Value is kept as raw JSON only
+// to detect and reject plaintext keys — any "value" field, including an
+// empty string or null, is an error; the gateway store accepts SHA-256
+// digests only. Created and Rotated are the per-entry metadata fields of
+// the original format.
 type keyEntry struct {
-	Label  string `json:"label"`
-	SHA256 string `json:"sha256"`
-	Value  string `json:"value"`
+	Label   string          `json:"label"`
+	SHA256  string          `json:"sha256"`
+	Created string          `json:"created"`
+	Rotated bool            `json:"rotated"`
+	Value   json.RawMessage `json:"value"`
 }
 
-// loadKeyStore reads and validates the key store file. Only SHA-256
-// digests are accepted: plaintext "value" fields, malformed digests,
-// empty or duplicated labels and duplicated digests are errors. An empty
-// but valid store ("keys": []) is allowed and denies every request.
-// Errors are returned before the listener starts, so an invalid store
-// aborts the program.
+// loadKeyStore reads and validates the key store file. JSON decoding is
+// strict: unknown fields are rejected and duplicate field names (matched
+// case-insensitively, like encoding/json does) are an error. Only SHA-256
+// digests are accepted: any "value" field (including an empty string or
+// null), malformed digests, empty or duplicated labels and duplicated
+// digests are errors. An empty but valid store ("keys": []) is allowed and
+// denies every request; a missing or invalid store fails closed. Errors
+// are returned before the listener starts, so an invalid store aborts the
+// program.
 func loadKeyStore(path string) (*keyStore, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("keys file %s: %w", path, err)
 	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
 	var kf keysFile
-	if err := json.Unmarshal(data, &kf); err != nil {
+	if err := dec.Decode(&kf); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil, fmt.Errorf("keys file %s is empty", path)
+		}
 		return nil, fmt.Errorf("parse keys file %s: %w", path, err)
+	}
+	var trailing json.RawMessage
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("keys file %s: unexpected data after the JSON object", path)
+	}
+	if err := checkDuplicateJSONFields(data); err != nil {
+		return nil, fmt.Errorf("keys file %s: %w", path, err)
 	}
 	if kf.Version != 1 {
 		return nil, fmt.Errorf("keys file %s: unsupported version %d (want 1)", path, kf.Version)
@@ -75,8 +98,8 @@ func loadKeyStore(path string) (*keyStore, error) {
 			return nil, fmt.Errorf("keys file %s: label %q is duplicated (keys[%d] and keys[%d])", path, entry.Label, first, i)
 		}
 		labels[entry.Label] = i
-		if entry.Value != "" {
-			return nil, fmt.Errorf("keys file %s: keys[%d] (label %q) holds a plaintext key; only sha256 digests are accepted", path, i, entry.Label)
+		if len(entry.Value) > 0 {
+			return nil, fmt.Errorf("keys file %s: keys[%d] (label %q) holds a 'value' field; only sha256 digests are accepted", path, i, entry.Label)
 		}
 		digest, err := parseDigest(entry.SHA256)
 		if err != nil {
@@ -122,57 +145,65 @@ func (s *keyStore) matchKey(key string) bool {
 	return match == 1
 }
 
-const bearerPrefix = "Bearer "
+const bearerScheme = "Bearer"
 
 // extractCredential reads the API key from a request. Both supported AI-Buddy
 // mechanisms are accepted: "Authorization: Bearer <key>" and "X-API-Key:
-// <key>". Ambiguous or contradictory credential headers are rejected: more
-// than one header per mechanism, or credentials delivered through both
-// mechanisms at once (including an unusable Authorization header next to a
-// usable X-API-Key). The returned key is never logged by callers.
+// <key>". More than one header of the same mechanism, or credentials
+// delivered through both mechanisms at once (regardless of their values),
+// are rejected as ambiguous. The returned key is never logged by callers.
 func extractCredential(r *http.Request) (string, bool) {
 	authValues := r.Header.Values("Authorization")
 	apiValues := r.Header.Values("X-API-Key")
+	// Multiple headers of one mechanism are ambiguous.
 	if len(authValues) > 1 || len(apiValues) > 1 {
 		return "", false
 	}
-	bearer, hasBearer := "", false
+	// Credentials through both mechanisms at once are contradictory,
+	// whatever their values are.
+	if len(authValues) == 1 && len(apiValues) == 1 {
+		return "", false
+	}
 	if len(authValues) == 1 {
-		bearer, hasBearer = bearerToken(authValues[0])
+		return bearerToken(authValues[0])
 	}
-	apiKey, hasAPIKey := "", false
 	if len(apiValues) == 1 {
-		if trimmed := strings.TrimSpace(apiValues[0]); trimmed != "" {
-			apiKey, hasAPIKey = trimmed, true
-		}
-	}
-	if hasBearer && hasAPIKey {
-		return "", false
-	}
-	if !hasBearer && len(authValues) == 1 && hasAPIKey {
-		return "", false
-	}
-	if hasBearer {
-		return bearer, true
-	}
-	if hasAPIKey {
-		return apiKey, true
+		return apiKeyValue(apiValues[0])
 	}
 	return "", false
 }
 
 // bearerToken extracts the token of an "Authorization: Bearer <key>"
-// header. The scheme is case-insensitive as required by RFC 7235; an empty
-// token does not count as a credential.
+// header. The scheme is case-insensitive as required by RFC 7235.
 func bearerToken(value string) (string, bool) {
-	if len(value) <= len(bearerPrefix) || !strings.EqualFold(value[:len(bearerPrefix)], bearerPrefix) {
+	scheme, token, found := strings.Cut(value, " ")
+	if !found || !strings.EqualFold(scheme, bearerScheme) {
 		return "", false
 	}
-	token := strings.TrimSpace(value[len(bearerPrefix):])
-	if token == "" {
+	token = strings.TrimSpace(token)
+	if !validCredentialValue(token) {
 		return "", false
 	}
 	return token, true
+}
+
+// apiKeyValue validates a raw X-API-Key header value.
+func apiKeyValue(value string) (string, bool) {
+	trimmed := strings.TrimSpace(value)
+	if !validCredentialValue(trimmed) {
+		return "", false
+	}
+	return trimmed, true
+}
+
+// validCredentialValue rejects empty values and values carrying embedded
+// whitespace or commas: such values cannot be a single API key and often
+// mean several credentials were combined into one header.
+func validCredentialValue(v string) bool {
+	if v == "" {
+		return false
+	}
+	return !strings.ContainsAny(v, ", \t\r\n")
 }
 
 // authErrorResponse is the 401 body shape shared with the AI-Buddy proxy.

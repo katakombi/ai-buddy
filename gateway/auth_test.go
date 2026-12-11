@@ -105,6 +105,13 @@ func TestLoadKeyStoreInvalid(t *testing.T) {
 		{"missing sha256", `{"version":1,"keys":[{"label":"user-a"}]}`},
 		{"plaintext key without digest", `{"version":1,"keys":[{"label":"user-a","value":"gw-plaintext-secret"}]}`},
 		{"plaintext key with digest", fmt.Sprintf(`{"version":1,"keys":[{"label":"user-a","value":"gw-plaintext-secret","sha256":%q}]}`, digestA)},
+		{"value null", fmt.Sprintf(`{"version":1,"keys":[{"label":"user-a","sha256":%q,"value":null}]}`, digestA)},
+		{"value empty string", fmt.Sprintf(`{"version":1,"keys":[{"label":"user-a","sha256":%q,"value":""}]}`, digestA)},
+		{"unknown top-level field", `{"version":1,"keys":[],"bogus":true}`},
+		{"unknown entry field", fmt.Sprintf(`{"version":1,"keys":[{"label":"user-a","sha256":%q,"bogus":1}]}`, digestA)},
+		{"duplicate field case-insensitive", fmt.Sprintf(`{"version":1,"keys":[{"label":"user-a","Label":"user-b","sha256":%q}]}`, digestA)},
+		{"trailing data", `{"version":1,"keys":[]} extra`},
+		{"empty file", ``},
 		{"digest too short", fmt.Sprintf(`{"version":1,"keys":[{"label":"user-a","sha256":%q}]}`, shortDigest)},
 		{"digest too long", fmt.Sprintf(`{"version":1,"keys":[{"label":"user-a","sha256":%q}]}`, digestA+digestA)},
 		{"digest not hexadecimal", fmt.Sprintf(`{"version":1,"keys":[{"label":"user-a","sha256":%q}]}`, badDigest)},
@@ -235,9 +242,26 @@ func TestExtractCredential(t *testing.T) {
 			r.Header.Set("Authorization", "Bearer gw-key-1")
 			r.Header.Set("X-API-Key", "gw-key-1")
 		}, "", false},
+		{"valid bearer plus empty api key", func(r *http.Request) {
+			r.Header.Set("Authorization", "Bearer gw-key-1")
+			r.Header.Set("X-API-Key", "")
+		}, "", false},
+		{"empty authorization plus valid api key", func(r *http.Request) {
+			r.Header.Set("Authorization", "")
+			r.Header.Set("X-API-Key", "gw-key-1")
+		}, "", false},
 		{"unusable authorization next to api key", func(r *http.Request) {
 			r.Header.Set("Authorization", "Basic Z2cta2V5LTE=")
 			r.Header.Set("X-API-Key", "gw-key-1")
+		}, "", false},
+		{"comma-joined bearer credentials", func(r *http.Request) {
+			r.Header.Set("Authorization", "Bearer gw-key-1, gw-key-2")
+		}, "", false},
+		{"comma-joined api key", func(r *http.Request) {
+			r.Header.Set("X-API-Key", "gw-key-1, gw-key-2")
+		}, "", false},
+		{"bearer token with internal space", func(r *http.Request) {
+			r.Header.Set("Authorization", "Bearer gw key 1")
 		}, "", false},
 		{"duplicate authorization headers", func(r *http.Request) {
 			r.Header["Authorization"] = []string{"Bearer gw-key-1", "Bearer gw-key-2"}
@@ -413,6 +437,20 @@ func TestAmbiguousCredentialHeadersRejected(t *testing.T) {
 		{"bearer plus api key", func(r *http.Request) {
 			r.Header.Set("Authorization", "Bearer "+testKey)
 			r.Header.Set("X-API-Key", secondTestKey)
+		}},
+		{"valid bearer plus empty api key", func(r *http.Request) {
+			r.Header.Set("Authorization", "Bearer "+testKey)
+			r.Header.Set("X-API-Key", "")
+		}},
+		{"empty authorization plus valid api key", func(r *http.Request) {
+			r.Header.Set("Authorization", "")
+			r.Header.Set("X-API-Key", secondTestKey)
+		}},
+		{"comma-joined bearer credentials", func(r *http.Request) {
+			r.Header.Set("Authorization", "Bearer "+testKey+", "+secondTestKey)
+		}},
+		{"comma-joined api key", func(r *http.Request) {
+			r.Header.Set("X-API-Key", testKey+", "+secondTestKey)
 		}},
 		{"duplicate authorization headers", func(r *http.Request) {
 			r.Header["Authorization"] = []string{"Bearer " + testKey, "Bearer " + secondTestKey}

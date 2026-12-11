@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -44,6 +45,8 @@ func TestLoadConfigInvalid(t *testing.T) {
 	}{
 		{"malformed json", `{"listen": `},
 		{"empty object only", `{}`},
+		{"duplicate top-level field", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[` + goodRoute + `],"listen":"127.0.0.1:8080"}`},
+		{"duplicate route field case-insensitive", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[{"prefix":"/api","Prefix":"/api","upstream":"http://127.0.0.1:8888","strip_prefix":false}]}`},
 		{"trailing data", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[` + goodRoute + `]} extra`},
 		{"unknown top-level field", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[` + goodRoute + `],"bogus":true}`},
 		{"unknown route field", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[{"prefix":"/api","upstream":"http://127.0.0.1:8888","strip":true}]}`},
@@ -133,6 +136,43 @@ func TestParseUpstreamOrigin(t *testing.T) {
 	}
 }
 
+// TestUpstreamErrorsDoNotLeakURL verifies that error messages for invalid
+// upstreams name only the configuration entry and the reason — never the
+// URL itself, which may carry credentials. url.Parse errors embed the
+// offending URL, so they must be replaced, not wrapped.
+func TestUpstreamErrorsDoNotLeakURL(t *testing.T) {
+	const goodRoute = `{"prefix":"/api","upstream":"http://127.0.0.1:8888","strip_prefix":false}`
+	cases := []struct {
+		name     string
+		upstream string
+	}{
+		{"credentials in url", "http://synthetic-user:synthetic-secret@127.0.0.1:8888"},
+		{"malformed url", "http://[synthetic-secret"},
+		{"query with secret", "http://127.0.0.1:8888?token=synthetic-secret"},
+		{"wrong scheme", "synthetic-secret://127.0.0.1:8888"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			content := fmt.Sprintf(
+				`{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[%s,{"prefix":"/asr","upstream":%q,"strip_prefix":false}]}`,
+				goodRoute, tc.upstream)
+			_, err := loadConfig(writeConfigFile(t, content))
+			if err == nil {
+				t.Fatalf("loadConfig accepted %q", tc.upstream)
+			}
+			msg := err.Error()
+			for _, secret := range []string{"synthetic-secret", "synthetic-user", "token="} {
+				if strings.Contains(msg, secret) {
+					t.Errorf("error leaks %q: %s", secret, msg)
+				}
+			}
+			if !strings.Contains(msg, "routes[1]") {
+				t.Errorf("error should name the failing entry, got: %s", msg)
+			}
+		})
+	}
+}
+
 func TestValidatePrefix(t *testing.T) {
 	valid := []string{"/llm", "/asr", "/llm/v1", "/a-b_c.d", "/v1.0/models"}
 	for _, p := range valid {
@@ -159,6 +199,40 @@ func TestValidatePrefix(t *testing.T) {
 	for _, p := range invalid {
 		if err := validatePrefix(p); err == nil {
 			t.Errorf("validatePrefix(%q) accepted an invalid prefix", p)
+		}
+	}
+}
+
+// TestCheckDuplicateJSONFields verifies the shared duplicate-field guard:
+// the same field name twice within one object is an error (matched
+// case-insensitively, like encoding/json does), while equal names in
+// different objects or array elements are fine.
+func TestCheckDuplicateJSONFields(t *testing.T) {
+	valid := []string{
+		`{"listen":"127.0.0.1:8080","routes":[{"prefix":"/api"}]}`,
+		`{"tags":["a","b"],"listen":"x"}`, // array elements are not keys
+		`{"x":1,"routes":[{"x":2}]}`,      // same name in different objects
+		`{"nested":{"a":1,"b":{"c":2}}}`,
+		`[{"a":1},{"a":2}]`, // separate array elements
+		`{"empty":{},"also_empty":[]}`,
+		`{"a":"1","b":"1"}`, // equal values, distinct keys
+	}
+	for _, doc := range valid {
+		if err := checkDuplicateJSONFields([]byte(doc)); err != nil {
+			t.Errorf("checkDuplicateJSONFields(%s) = %v, want nil", doc, err)
+		}
+	}
+	duplicates := []string{
+		`{"listen":"a","listen":"b"}`,
+		`{"listen":"a","LISTEN":"b"}`,                // case-insensitive fold
+		`{"routes":[{"prefix":"/a","Prefix":"/b"}]}`, // inside a nested object
+		`{"a":{"x":1,"x":2}}`,
+		`{"a":[],"b":[],"a":[]}`,
+		`{"tags":["a"],"tags":["b"]}`,
+	}
+	for _, doc := range duplicates {
+		if err := checkDuplicateJSONFields([]byte(doc)); err == nil {
+			t.Errorf("checkDuplicateJSONFields(%s) = nil, want duplicate error", doc)
 		}
 	}
 }

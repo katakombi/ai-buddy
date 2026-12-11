@@ -10,9 +10,10 @@
 // HTTP 400 so that they cannot bypass routing boundaries.
 //
 // Requests to configured routes authenticate against a SHA-256 key store
-// (Authorization: Bearer or X-API-Key) before being forwarded; the
-// credential headers are removed so the external key never reaches the
-// upstream. Missing or invalid keys are answered with HTTP 401.
+// (Authorization: Bearer or X-API-Key) before being forwarded; client
+// forwarding headers and the credential headers are removed so the
+// external key never reaches the upstream. Missing or invalid keys are
+// answered with HTTP 401.
 //
 // This stage is intended for local testing only: no rate limiting, no
 // config hot reload, no key store hot reload, no extra privileges.
@@ -41,15 +42,21 @@ type route struct {
 
 // newReverseProxy builds the reverse proxy for the given upstream origin.
 //
-// FlushInterval -1 flushes after every write so that SSE events reach the
-// client immediately instead of waiting for a full buffer. Client
-// cancellation propagates automatically because ReverseProxy derives the
-// upstream request from the inbound request context. The default error
-// handler answers HTTP 502 when the upstream is unreachable.
+// The Rewrite function routes every request to the target origin with
+// SetURL, which joins the (empty) target base path and rewrites the
+// outbound Host header to the target's host. FlushInterval -1 flushes
+// after every write so that SSE events reach the client immediately
+// instead of waiting for a full buffer. Client cancellation propagates
+// automatically because ReverseProxy derives the upstream request from
+// the inbound request context. The default error handler answers HTTP
+// 502 when the upstream is unreachable.
 func newReverseProxy(target *url.URL) *httputil.ReverseProxy {
-	proxy := httputil.NewSingleHostReverseProxy(target)
-	proxy.FlushInterval = -1
-	return proxy
+	return &httputil.ReverseProxy{
+		FlushInterval: -1,
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(target)
+		},
+	}
 }
 
 // buildRoutes compiles the configuration into routes, creating one
@@ -57,10 +64,10 @@ func newReverseProxy(target *url.URL) *httputil.ReverseProxy {
 // sorted by prefix length so that the longest matching prefix wins.
 func buildRoutes(cfg *Config) ([]route, error) {
 	routes := make([]route, 0, len(cfg.Routes))
-	for _, rc := range cfg.Routes {
+	for i, rc := range cfg.Routes {
 		target, err := parseUpstreamOrigin(rc.Upstream)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("routes[%d]: %w", i, err)
 		}
 		routes = append(routes, route{
 			prefix:      rc.Prefix,
@@ -87,63 +94,82 @@ func matchRoute(routes []route, path string) (route, bool) {
 	return route{}, false
 }
 
-// ambiguousPath reports whether the request path contains constructs that
-// could bypass routing boundaries once the upstream normalizes it: literal
-// or percent-encoded dot segments and percent-encoded separators. A
-// literal backslash in the decoded path counts too, because Go clears
-// RawPath when the default re-escaping reproduces the wire form (as for
-// "%5C"), and some upstreams treat backslash as a separator.
+// ambiguousPath reports whether the request path must be rejected (HTTP
+// 400) because it could bypass routing boundaries once the upstream
+// normalizes it.
+//
+// The check is deliberately conservative: any percent-encoding on the
+// wire (RawPath set) or a literal percent sign in the decoded path is
+// rejected outright. That covers encoded separators, encoded dots,
+// double-encoded separators and encoded control characters in one sweep;
+// the trade-off is that paths which legitimately need percent-encoding
+// are rejected too (raw, unescaped non-ASCII paths remain routable).
+// On top of that the decoded path must not contain double slashes, dot
+// segments, literal backslashes, whitespace or control characters.
 func ambiguousPath(u *url.URL) bool {
 	if u == nil {
 		return true
 	}
-	if strings.Contains(u.Path, "\\") {
+	if u.RawPath != "" || strings.Contains(u.Path, "%") {
 		return true
 	}
-	for _, seg := range strings.Split(u.Path, "/") {
+	return ambiguousDecodedPath(u.Path)
+}
+
+// ambiguousDecodedPath checks a path that is known to contain no
+// percent-encoding. It is also applied to the path remaining after prefix
+// stripping, so a stripped result can never smuggle in an ambiguous
+// construct either.
+func ambiguousDecodedPath(path string) bool {
+	if strings.Contains(path, "\\") {
+		return true
+	}
+	if strings.Contains(path, "//") {
+		return true
+	}
+	for _, seg := range strings.Split(path, "/") {
 		if seg == "." || seg == ".." {
 			return true
 		}
 	}
-	return hasEncodedAmbiguity(u.RawPath)
-}
-
-// hasEncodedAmbiguity scans a raw (escaped) path for percent-encoded
-// separators ('/', '\') and dots ('.'), in upper or lower case hex digits.
-// Malformed escape sequences are treated as ambiguous as well.
-func hasEncodedAmbiguity(raw string) bool {
-	for i := 0; i < len(raw); i++ {
-		if raw[i] != '%' {
-			continue
-		}
-		if i+2 >= len(raw) {
+	for i := 0; i < len(path); i++ {
+		if path[i] <= ' ' || path[i] == 0x7F {
 			return true
 		}
-		hi, ok1 := hexValue(raw[i+1])
-		lo, ok2 := hexValue(raw[i+2])
-		if !ok1 || !ok2 {
-			return true
-		}
-		switch hi<<4 | lo {
-		case '/', '\\', '.':
-			return true
-		}
-		i += 2
 	}
 	return false
 }
 
-// hexValue decodes one hexadecimal digit, accepting upper and lower case.
-func hexValue(c byte) (byte, bool) {
+// isStrippedClientHeader reports whether a request header belongs to a
+// category that must never reach the upstream: forwarding metadata
+// (Forwarded, X-Forwarded-*, X-Real-IP), future AI-Buddy identity
+// headers (X-AI-Buddy-*) and the client credentials themselves
+// (Authorization, X-API-Key). Names are compared case-insensitively.
+func isStrippedClientHeader(name string) bool {
+	lower := strings.ToLower(name)
 	switch {
-	case '0' <= c && c <= '9':
-		return c - '0', true
-	case 'a' <= c && c <= 'f':
-		return c - 'a' + 10, true
-	case 'A' <= c && c <= 'F':
-		return c - 'A' + 10, true
+	case lower == "forwarded",
+		lower == "x-real-ip",
+		lower == "authorization",
+		lower == "x-api-key":
+		return true
+	case strings.HasPrefix(lower, "x-forwarded-"),
+		strings.HasPrefix(lower, "x-ai-buddy-"):
+		return true
 	}
-	return 0, false
+	return false
+}
+
+// stripClientHeaders removes all client-supplied headers of the categories
+// listed in isStrippedClientHeader from h, so neither forwarding metadata
+// nor the external API key reaches the upstream. No replacement headers
+// are added at this stage.
+func stripClientHeaders(h http.Header) {
+	for name := range h {
+		if isStrippedClientHeader(name) {
+			delete(h, name)
+		}
+	}
 }
 
 // newRouterHandler returns the gateway handler. The routes, their
@@ -167,9 +193,9 @@ func newRouterHandler(routes []route, store *keyStore) http.Handler {
 			writeAuthError(w)
 			return
 		}
-		// The external credential must never reach the upstream.
-		r.Header.Del("Authorization")
-		r.Header.Del("X-API-Key")
+		// Forwarding metadata and the external credential must never
+		// reach the upstream.
+		stripClientHeaders(r.Header)
 		if !rt.stripPrefix {
 			rt.proxy.ServeHTTP(w, r)
 			return
@@ -177,6 +203,11 @@ func newRouterHandler(routes []route, store *keyStore) http.Handler {
 		upstreamPath := strings.TrimPrefix(r.URL.Path, rt.prefix)
 		if upstreamPath == "" {
 			upstreamPath = "/"
+		}
+		// Defense in depth: the stripped result must be unambiguous too.
+		if ambiguousDecodedPath(upstreamPath) {
+			http.Error(w, "Bad Request: ambiguous path", http.StatusBadRequest)
+			return
 		}
 		out := r.Clone(r.Context())
 		out.URL.Path = upstreamPath

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -33,16 +34,16 @@ type Config struct {
 }
 
 // loadConfig reads, decodes and validates the JSON configuration file.
-// Unknown fields at any level are rejected. All errors are returned before
-// the listener starts, so an invalid configuration aborts the program.
+// Unknown fields at any level and duplicate field names are rejected. All
+// errors are returned before the listener starts, so an invalid
+// configuration aborts the program.
 func loadConfig(path string) (*Config, error) {
-	f, err := os.Open(path)
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("open config %s: %w", path, err)
 	}
-	defer f.Close()
 
-	dec := json.NewDecoder(f)
+	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	var cfg Config
 	if err := dec.Decode(&cfg); err != nil {
@@ -54,6 +55,9 @@ func loadConfig(path string) (*Config, error) {
 	var trailing json.RawMessage
 	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("config %s: unexpected data after the JSON object", path)
+	}
+	if err := checkDuplicateJSONFields(data); err != nil {
+		return nil, fmt.Errorf("config %s: %w", path, err)
 	}
 	if err := cfg.validate(); err != nil {
 		return nil, fmt.Errorf("config %s: %w", path, err)
@@ -141,30 +145,97 @@ func validatePrefix(p string) error {
 // parseUpstreamOrigin parses and validates an upstream URL. Only absolute
 // HTTP(S) origins are accepted: no credentials, no query, no fragment and
 // no additional base path (an empty path or '/' counts as no path).
+//
+// Error messages never echo the URL itself: url.Parse errors embed the
+// offending URL, which may carry credentials, so they are replaced by a
+// generic reason. Callers add the configuration entry context.
 func parseUpstreamOrigin(raw string) (*url.URL, error) {
 	u, err := url.Parse(raw)
 	if err != nil {
-		return nil, fmt.Errorf("invalid upstream URL %q: %w", raw, err)
+		return nil, errors.New("invalid URL syntax")
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
-		return nil, fmt.Errorf("upstream %q: scheme must be http or https", raw)
+		return nil, errors.New("scheme must be http or https")
 	}
 	if u.Host == "" {
-		return nil, fmt.Errorf("upstream %q: missing host", raw)
+		return nil, errors.New("missing host")
 	}
 	if u.User != nil {
-		return nil, fmt.Errorf("upstream %q: must not contain credentials", raw)
+		return nil, errors.New("must not contain credentials")
 	}
 	if u.Opaque != "" {
-		return nil, fmt.Errorf("upstream %q: must be an absolute origin URL", raw)
+		return nil, errors.New("must be an absolute origin URL")
 	}
 	// A raw check covers empty query/fragment markers (e.g. "http://host?")
 	// that the structured URL fields cannot distinguish from absent ones.
 	if strings.ContainsAny(raw, "?#") {
-		return nil, fmt.Errorf("upstream %q: must not contain a query or fragment", raw)
+		return nil, errors.New("must not contain a query or fragment")
 	}
 	if u.Path != "" && u.Path != "/" {
-		return nil, fmt.Errorf("upstream %q: must not contain a base path", raw)
+		return nil, errors.New("must not contain a base path")
 	}
 	return u, nil
+}
+
+// checkDuplicateJSONFields reports object field names that occur more than
+// once within the same JSON object. encoding/json lets the last occurrence
+// of a duplicated field win and matches struct fields case-insensitively
+// as a fallback, so duplicates would silently overwrite each other; the
+// gateway rejects them instead. The fold comparison uses strings.ToLower,
+// mirroring how encoding/json folds field names, so "label" and "Label"
+// count as the same field.
+func checkDuplicateJSONFields(data []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	type level struct {
+		isObject bool
+		awaiting bool // in an object: the next string token is a field name
+		seen     map[string]struct{}
+	}
+	var stack []level
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			// EOF or a syntax problem: the strict decode reports those.
+			return nil
+		}
+		switch v := tok.(type) {
+		case json.Delim:
+			switch v {
+			case '{':
+				stack = append(stack, level{isObject: true, awaiting: true, seen: map[string]struct{}{}})
+			case '[':
+				stack = append(stack, level{})
+			case '}', ']':
+				if len(stack) > 0 {
+					stack = stack[:len(stack)-1]
+				}
+				if len(stack) > 0 && stack[len(stack)-1].isObject {
+					// The closed container was a value; the parent
+					// object expects its next field name again.
+					stack[len(stack)-1].awaiting = true
+				}
+			}
+		case string:
+			if len(stack) > 0 && stack[len(stack)-1].isObject {
+				cur := &stack[len(stack)-1]
+				if cur.awaiting {
+					key := strings.ToLower(v)
+					if _, dup := cur.seen[key]; dup {
+						return fmt.Errorf("duplicate field %q", v)
+					}
+					cur.seen[key] = struct{}{}
+					cur.awaiting = false
+				} else {
+					// A value string; the object is ready for the
+					// next field name.
+					cur.awaiting = true
+				}
+			}
+		default:
+			// Numbers, booleans and null as values.
+			if len(stack) > 0 && stack[len(stack)-1].isObject && !stack[len(stack)-1].awaiting {
+				stack[len(stack)-1].awaiting = true
+			}
+		}
+	}
 }

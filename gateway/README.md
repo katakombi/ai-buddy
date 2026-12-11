@@ -1,5 +1,5 @@
 <!-- pi-language: de -->
-# Gateway — Minimaler Reverse-Proxy mit Service-Routing und API-Key-Auth (Task 04)
+# Gateway — Minimaler Reverse-Proxy mit Service-Routing und API-Key-Auth (Task 04a)
 
 Eigenständiges Go-Modul (`gateway/`) für das künftige AI-Buddy Access
 Gateway auf OpenWrt. **Entwicklungsstadium: ausschließlich für lokale
@@ -11,6 +11,13 @@ Seit Task 03 wird das Upstream-Ziel über eine JSON-Konfiguration mit
 mehreren Routen gesetzt (`--config <datei>`). Seit Task 04 authentifiziert
 sich der Gateway vor dem Weiterleiten gegen einen SHA-256-Key-Store im
 bestehenden AI-Buddy-Format.
+
+Das Härtungspaket Task 04a ergänzt: den ReverseProxy via `Rewrite`/`SetURL`
+mit bereinigten Client-Headern (R01), die konservative Ablehnung
+mehrdeutiger Pfade (R02), Fehlermeldungen ohne URL-Rückspiegelung (R03),
+strikte JSON-Validierung inklusive doppelter Feldnamen (R04/R05/R07),
+vereinachte Credential-Header-Prüfung (R06) und absicherungen gegen
+blockierende Tests (R08).
 
 ## Build
 
@@ -99,10 +106,14 @@ SHA-256 beschränkten Variante:
 ```
 
 - Ausschließlich SHA-256-Digests (64 Hexzeichen, Groß-/Kleinschreibung
-  egal) werden akzeptiert; **Klartext-Keys (`value`-Feld) werden abgelehnt.**
+  egal) werden akzeptiert; **das `value`-Feld wird grundsätzlich abgelehnt
+  — auch als leerer String oder `null`.**
+- Die JSON-Validierung ist strikt: unbekannte Felder auf jeder Ebene werden
+  abgelehnt; doppelte Feldnamen (case-insensitive gefaltet, wie `encoding/json`
+  Felder zuordnet) sind ein Fehler.
 - Eindeutige, nicht leere Labels; keine doppelten Digests.
-- Vorhandene Metadaten (`default`, `created`, `rotated`) werden toleriert
-  und ignoriert; `version` muss `1` sein.
+- Vorhandene Metadaten (`default`, `created`, `rotated`) werden akzeptiert
+  und ignoriert; `version` muss `1` sein; leere Key-Listen sind zulässig.
 - Ungültige oder nicht lesbare Key-Datei → Programmabbruch **vor** dem
   Listener-Start (Exit-Code 1).
 - Ein gültiger leerer Key-Store (`"keys": []`) ist zulässig und verweigert
@@ -124,9 +135,12 @@ Unterstützt werden die bisherigen AI-Buddy-Mechanismen:
 Der SHA-256-Digest des übermittelten Keys wird gegen alle gespeicherten
 Digests mit `crypto/subtle.ConstantTimeCompare` verglichen (kein Early
 Exit). Mehrdeutige oder widersprüchliche Credential-Header werden
-abgelehnt: mehrere Header pro Mechanismus oder Credentials über beide
-Mechanismen gleichzeitig (auch ein unbrauchbarer `Authorization`-Header
-neben einem brauchbaren `X-API-Key`).
+abgelehnt: mehrere Header desselben Typs **oder** Credentials über beide
+Mechanismen gleichzeitig — unabhängig von ihren Werten (auch ein leerer
+Gegenpartner oder ein unbrauchbarer `Authorization`-Header neben einem
+brauchbaren `X-API-Key`). Werte mit eingebetteten Whitespace oder Kommata
+(zusammengefasste, kommagetrennte Credentials) gelten ebensowenig als
+gültiger einzelner Key.
 
 Authentifiziert werden sämtliche Requests an konfigurierte Backend-Routen,
 **bevor** der ReverseProxy aufruft. Fehlende oder ungültige Keys liefern
@@ -167,10 +181,36 @@ implementiert.
   resultierender Pfad wird zu `/`.
 - **Query-Parameter** bleiben in beiden Fällen unverändert erhalten.
 - **Mehrdeutige Pfade** werden mit HTTP 400 abgelehnt, damit sie keine
-  Routing-Grenzen umgehen können: Dot-Segmente (`.`/`..`, codiert oder
-  nicht) und kodierte Trennzeichen (`%2F`, `%5C`, auch in Kleinbuchstaben
-  sowie Backslashes im dekodierten Pfad). Doppelt kodiert wie `%252F`
-  matcht kein Präfix und läuft ebenfalls ins Leere (404).
+  Routing-Grenzen umgehen können. Die Prüfung ist bewusst konservativ:
+  Jede URL-Kodierung im Request-Pfad (auch harmlos wie `%41`) sowie ein
+  literales `%` im dekodierten Pfad werden sofort abgelehnt — das deckt
+  kodierte Trennzeichen (`%2F`, `%5C`), kodierte und doppelt kodierte
+  Dot-Segmente (`%2E`, `%252E`) und kodierte Steuerzeichen in einem
+  Raster ab. **Dokumentierte Einschränkung:** Pfade, die zwingend
+  Prozent-Kodierung benötigen (z. B. escaped gesendete Nicht-ASCII-Zeichen),
+  werden ebenso abgelehnt; rohe, unescapte Nicht-ASCII-Pfade bleiben
+  routbar. Zusätzlich abgelehnt: doppelte Schrägstriche (`//`), Dot-Segmente
+  (`.`, `..`), Backslashes, Whitespace und Steuerzeichen im dekodierten
+  Pfad. Ohne Automatische Normalisierung — abgelehnt wird, nicht
+  umgeschrieben.
+- **Prefix-Stripping-Ergebnis:** Auch der nach `strip_prefix` verbleibende
+  Pfad durchläuft die Ambiguitätsprüfung (Defense in Depth).
+
+## Header-Bereinigung (Task 04a, R01)
+
+Vor der Weiterleitung entfernt der Gateway sämtliche clientseitigen Header
+folgender Kategorien — Names-Vergleich case-insensitiv:
+
+- `Forwarded`
+- `X-Forwarded-*` (alle, z. B. `X-Forwarded-For/-Host/-Proto/-Port/-Prefix`)
+- `X-Real-IP`
+- `X-AI-Buddy-*` (zukunftsfähige Identity-Header)
+- `Authorization` und `X-API-Key` (die externen Credentials selbst)
+
+Der Upstream erhält seinen eigenen `Host`-Header (über `SetURL`); es
+werden **keine** neuen Forwarding-, Identity- oder Privilege-Header
+erzeugt. SSE-Streaming, Cancellation-Propagation, Query-Erhalt und
+Prefix-Stripping bleiben unverändert erhalten.
 
 ## Konfigurationsvalidierung
 
@@ -179,7 +219,8 @@ Exit-Code 1 ab. Geprüft werden u. a.:
 
 - fehlende oder ungültige JSON-Datei (inkl. Leerdatei, Folge-Inhalte nach
   dem JSON-Objekt),
-- unbekannte Konfigurationsfelder, fehlendes/leeres `keys_file`,
+- unbekannte Konfigurationsfelder, doppelte Feldnamen (case-insensitive
+  Gefaltung wie bei `encoding/json`), fehlendes/leeres `keys_file`,
 - leere Routenliste, fehlendes/leeres/ungültiges `listen`,
 - doppelte Präfixe,
 - ungültige Präfixe (kein führendes `/`, genau `/`, abschließendes `/`,
@@ -199,17 +240,28 @@ go vet ./...
 
 Abgedeckt sind: Authentifizierung (gültiger Bearer-Key, gültiger
 X-API-Key, fehlender Key, falscher Key, mehrdeutige/widersprüchliche
-Credential-Header, leerer Key-Store, fehlende/ungültige Key-Datei,
-ungültige Digests, Klartext-Keys, doppelte Labels/Digests, Entfernung der
-Credential-Header vor der Weiterleitung — mit Mock-Backend-Absicherung,
-dass bei abgelehnten Requests **kein** Upstream-Aufruf erfolgt),
-Routing (zwei Backends, exaktes Präfix-Matching, längstes Präfix, 404,
-Prefix-Stripping, Query-Erhalt, Ablehnung mehrdeutiger Pfade),
-Forwarding (GET/POST, Statuscode- und Binär-Passthrough), SSE-Ohne-
-Pufferung (erster Event kommt an, **bevor** der Upstream den Stream
-beendet), Client-Cancellation-Propagation und HTTP 502 bei nicht
+Credential-Header inkl. leerer Gegenpartner und kommagetrennter
+Credentials, leerer Key-Store, fehlende/ungültige Key-Datei, ungültige
+Digests, `value`-Felder, doppelte Labels/Digests, unbekannte Felder,
+Entfernen der Credential-Header vor der Weiterleitung — mit
+Mock-Backend-Absicherung, dass bei abgelehnten Requests **kein**
+Upstream-Aufruf erfolgt), Routing (zwei Backends, überlappende Routen
+`/llm` und `/llm/admin`, exaktes Präfix-Matching, längstes Präfix, 404,
+Prefix-Stripping, Query-Erhalt, Ablehnung mehrdeutiger Pfade inkl.
+Doppel-Slashes und Mehrfach-Kodierung mit 400 und ohne Upstream-Besuch),
+Header-Bereinigung (case-insensitive, Host-Header, unrelated Header
+überleben), Forwarding (GET/POST, Statuscode- und Binär-Passthrough),
+SSE-Ohne-Pufferung (erster Event kommt an, **bevor** der Upstream den
+Stream beendet), Client-Cancellation-Propagation und HTTP 502 bei nicht
 erreichbarem Upstream. Verwendet werden ausschließlich synthetische
 Test-Keys.
+
+Teststabilität (R08): Alle Channel-Lesungen sind über einen `waitFor`
+Helper mit Timeout abgesichert; HTTP-Testrequests laufen über einen
+Client mit fester Timeout; das SSE-Mock-Backend wird auch bei vorzeitigem
+Testabbruch freigegeben (`sync.Once` + `t.Cleanup` + Context-Select);
+Synchronisation erfolgt über Channels statt fester Wartezeiten. Die
+Suite läuft unter `go test -count=20 -timeout=120s` stabil.
 
 ## Verhalten
 
@@ -227,5 +279,6 @@ Test-Keys.
 ## Reihenfolge im Gateway-Plan
 
 Task 01 (`docs/gateway/proxy-inventory.md`) → Task 02 (Forwarding-Grundgerüst)
-→ Task 03 (Service-Routing) → **Task 04 (API-Key-Authentifizierung, dieses
-Modul)** → spätere Tasks: Privileges/Identity-Header, WireGuard.
+→ Task 03 (Service-Routing) → Task 04 (API-Key-Authentifizierung) →
+**Task 04a (Review & Bugfixing R01–R08, dieses Update)** → spätere Tasks:
+Privileges/Identity-Header, WireGuard.
