@@ -1,3 +1,9 @@
 # Compiled binaries stay out of the repo
 /gateway
 /gateway-arm64
+
+# Local key stores stay out of the repo; only the example is committed
+keys.json
+keys.*.json
+*.keys.json
+!keys.example.json

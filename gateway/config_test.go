@@ -9,6 +9,7 @@ import (
 func TestLoadConfigValid(t *testing.T) {
 	path := writeConfigFile(t, `{
 		"listen": "127.0.0.1:8080",
+		"keys_file": "keys.json",
 		"routes": [
 			{"prefix": "/llm", "upstream": "http://127.0.0.1:8888", "strip_prefix": false},
 			{"prefix": "/asr", "upstream": "http://127.0.0.1:5092", "strip_prefix": true}
@@ -20,6 +21,9 @@ func TestLoadConfigValid(t *testing.T) {
 	}
 	if cfg.Listen != "127.0.0.1:8080" {
 		t.Errorf("listen = %q, want 127.0.0.1:8080", cfg.Listen)
+	}
+	if cfg.KeysFile != "keys.json" {
+		t.Errorf("keys_file = %q, want keys.json", cfg.KeysFile)
 	}
 	if len(cfg.Routes) != 2 {
 		t.Fatalf("routes = %d, want 2", len(cfg.Routes))
@@ -40,33 +44,35 @@ func TestLoadConfigInvalid(t *testing.T) {
 	}{
 		{"malformed json", `{"listen": `},
 		{"empty object only", `{}`},
-		{"trailing data", `{"listen":"127.0.0.1:8080","routes":[` + goodRoute + `]} extra`},
-		{"unknown top-level field", `{"listen":"127.0.0.1:8080","routes":[` + goodRoute + `],"bogus":true}`},
-		{"unknown route field", `{"listen":"127.0.0.1:8080","routes":[{"prefix":"/api","upstream":"http://127.0.0.1:8888","strip":true}]}`},
-		{"empty routes list", `{"listen":"127.0.0.1:8080","routes":[]}`},
-		{"missing routes", `{"listen":"127.0.0.1:8080"}`},
+		{"trailing data", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[` + goodRoute + `]} extra`},
+		{"unknown top-level field", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[` + goodRoute + `],"bogus":true}`},
+		{"unknown route field", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[{"prefix":"/api","upstream":"http://127.0.0.1:8888","strip":true}]}`},
+		{"empty routes list", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[]}`},
+		{"missing routes", `{"listen":"127.0.0.1:8080","keys_file":"keys.json"}`},
+		{"missing keys_file", `{"listen":"127.0.0.1:8080","routes":[` + goodRoute + `]}`},
+		{"empty keys_file", `{"listen":"127.0.0.1:8080","keys_file":"","routes":[` + goodRoute + `]}`},
 		{"missing listen", `{"routes":[` + goodRoute + `]}`},
 		{"empty listen", `{"listen":"","routes":[` + goodRoute + `]}`},
 		{"listen without port", `{"listen":"127.0.0.1","routes":[` + goodRoute + `]}`},
 		{"listen with non-numeric port", `{"listen":"127.0.0.1:http","routes":[` + goodRoute + `]}`},
-		{"duplicate prefixes", `{"listen":"127.0.0.1:8080","routes":[` + goodRoute + `,{"prefix":"/api","upstream":"http://127.0.0.1:9999","strip_prefix":false}]}`},
-		{"empty prefix", `{"listen":"127.0.0.1:8080","routes":[{"prefix":"","upstream":"http://127.0.0.1:8888"}]}`},
-		{"prefix without leading slash", `{"listen":"127.0.0.1:8080","routes":[{"prefix":"llm","upstream":"http://127.0.0.1:8888"}]}`},
-		{"prefix is root", `{"listen":"127.0.0.1:8080","routes":[{"prefix":"/","upstream":"http://127.0.0.1:8888"}]}`},
-		{"prefix with trailing slash", `{"listen":"127.0.0.1:8080","routes":[{"prefix":"/llm/","upstream":"http://127.0.0.1:8888"}]}`},
-		{"prefix with encoded character", `{"listen":"127.0.0.1:8080","routes":[{"prefix":"/ll%6D","upstream":"http://127.0.0.1:8888"}]}`},
-		{"prefix with dot segment", `{"listen":"127.0.0.1:8080","routes":[{"prefix":"/llm/.","upstream":"http://127.0.0.1:8888"}]}`},
-		{"prefix with empty segment", `{"listen":"127.0.0.1:8080","routes":[{"prefix":"/llm//v1","upstream":"http://127.0.0.1:8888"}]}`},
-		{"prefix with query character", `{"listen":"127.0.0.1:8080","routes":[{"prefix":"/llm?x","upstream":"http://127.0.0.1:8888"}]}`},
-		{"prefix with whitespace", `{"listen":"127.0.0.1:8080","routes":[{"prefix":"/llm v1","upstream":"http://127.0.0.1:8888"}]}`},
-		{"upstream empty", `{"listen":"127.0.0.1:8080","routes":[{"prefix":"/api","upstream":""}]}`},
-		{"upstream without scheme", `{"listen":"127.0.0.1:8080","routes":[{"prefix":"/api","upstream":"127.0.0.1:8888"}]}`},
-		{"upstream wrong scheme", `{"listen":"127.0.0.1:8080","routes":[{"prefix":"/api","upstream":"ftp://127.0.0.1:8888"}]}`},
-		{"upstream with credentials", `{"listen":"127.0.0.1:8080","routes":[{"prefix":"/api","upstream":"http://user:pass@127.0.0.1:8888"}]}`},
-		{"upstream with query", `{"listen":"127.0.0.1:8080","routes":[{"prefix":"/api","upstream":"http://127.0.0.1:8888?debug=1"}]}`},
-		{"upstream with fragment", `{"listen":"127.0.0.1:8080","routes":[{"prefix":"/api","upstream":"http://127.0.0.1:8888#frag"}]}`},
-		{"upstream with base path", `{"listen":"127.0.0.1:8080","routes":[{"prefix":"/api","upstream":"http://127.0.0.1:8888/api"}]}`},
-		{"upstream missing host", `{"listen":"127.0.0.1:8080","routes":[{"prefix":"/api","upstream":"http://"}]}`},
+		{"duplicate prefixes", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[` + goodRoute + `,{"prefix":"/api","upstream":"http://127.0.0.1:9999","strip_prefix":false}]}`},
+		{"empty prefix", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[{"prefix":"","upstream":"http://127.0.0.1:8888"}]}`},
+		{"prefix without leading slash", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[{"prefix":"llm","upstream":"http://127.0.0.1:8888"}]}`},
+		{"prefix is root", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[{"prefix":"/","upstream":"http://127.0.0.1:8888"}]}`},
+		{"prefix with trailing slash", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[{"prefix":"/llm/","upstream":"http://127.0.0.1:8888"}]}`},
+		{"prefix with encoded character", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[{"prefix":"/ll%6D","upstream":"http://127.0.0.1:8888"}]}`},
+		{"prefix with dot segment", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[{"prefix":"/llm/.","upstream":"http://127.0.0.1:8888"}]}`},
+		{"prefix with empty segment", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[{"prefix":"/llm//v1","upstream":"http://127.0.0.1:8888"}]}`},
+		{"prefix with query character", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[{"prefix":"/llm?x","upstream":"http://127.0.0.1:8888"}]}`},
+		{"prefix with whitespace", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[{"prefix":"/llm v1","upstream":"http://127.0.0.1:8888"}]}`},
+		{"upstream empty", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[{"prefix":"/api","upstream":""}]}`},
+		{"upstream without scheme", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[{"prefix":"/api","upstream":"127.0.0.1:8888"}]}`},
+		{"upstream wrong scheme", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[{"prefix":"/api","upstream":"ftp://127.0.0.1:8888"}]}`},
+		{"upstream with credentials", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[{"prefix":"/api","upstream":"http://user:pass@127.0.0.1:8888"}]}`},
+		{"upstream with query", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[{"prefix":"/api","upstream":"http://127.0.0.1:8888?debug=1"}]}`},
+		{"upstream with fragment", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[{"prefix":"/api","upstream":"http://127.0.0.1:8888#frag"}]}`},
+		{"upstream with base path", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[{"prefix":"/api","upstream":"http://127.0.0.1:8888/api"}]}`},
+		{"upstream missing host", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[{"prefix":"/api","upstream":"http://"}]}`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -157,8 +163,8 @@ func TestValidatePrefix(t *testing.T) {
 	}
 }
 
-// TestExampleConfigIsValid keeps the shipped example configuration in sync
-// with the validation rules.
+// TestExampleConfigIsValid keeps the shipped example configuration and
+// example key store in sync with the validation rules.
 func TestExampleConfigIsValid(t *testing.T) {
 	cfg, err := loadConfig("config.example.json")
 	if err != nil {
@@ -171,5 +177,8 @@ func TestExampleConfigIsValid(t *testing.T) {
 		if !strings.HasPrefix(rc.Prefix, "/") {
 			t.Errorf("config.example.json: prefix %q must start with '/'", rc.Prefix)
 		}
+	}
+	if _, err := loadKeyStore(cfg.keysPath); err != nil {
+		t.Errorf("the referenced example key store must be valid: %v", err)
 	}
 }

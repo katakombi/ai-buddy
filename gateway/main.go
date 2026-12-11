@@ -1,5 +1,5 @@
 // Command gateway is a minimal HTTP reverse proxy with configurable
-// prefix-based service routing.
+// prefix-based service routing and API key authentication.
 //
 // It forwards method, path, query parameters and request body unchanged,
 // passes through upstream status codes and response bodies, streams SSE
@@ -9,8 +9,13 @@
 // paths containing encoded separators or dot segments are rejected with
 // HTTP 400 so that they cannot bypass routing boundaries.
 //
-// This stage is intended for local testing only: no authentication, no
-// rate limiting, no config hot reload, no extra privileges.
+// Requests to configured routes authenticate against a SHA-256 key store
+// (Authorization: Bearer or X-API-Key) before being forwarded; the
+// credential headers are removed so the external key never reaches the
+// upstream. Missing or invalid keys are answered with HTTP 401.
+//
+// This stage is intended for local testing only: no rate limiting, no
+// config hot reload, no key store hot reload, no extra privileges.
 package main
 
 import (
@@ -141,11 +146,12 @@ func hexValue(c byte) (byte, bool) {
 	return 0, false
 }
 
-// newRouterHandler returns the gateway handler. The routes and their
-// ReverseProxy instances are fixed at startup; every request is matched
-// once and forwarded. With strip_prefix enabled the configured prefix is
-// removed from the upstream path; an empty resulting path becomes '/'.
-func newRouterHandler(routes []route) http.Handler {
+// newRouterHandler returns the gateway handler. The routes, their
+// ReverseProxy instances and the key store are fixed at startup; every
+// request is matched once, authenticated against the key store and
+// forwarded. With strip_prefix enabled the configured prefix is removed
+// from the upstream path; an empty resulting path becomes '/'.
+func newRouterHandler(routes []route, store *keyStore) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if ambiguousPath(r.URL) {
 			http.Error(w, "Bad Request: ambiguous path", http.StatusBadRequest)
@@ -156,6 +162,14 @@ func newRouterHandler(routes []route) http.Handler {
 			http.NotFound(w, r)
 			return
 		}
+		cred, hasCred := extractCredential(r)
+		if !hasCred || !store.matchKey(cred) {
+			writeAuthError(w)
+			return
+		}
+		// The external credential must never reach the upstream.
+		r.Header.Del("Authorization")
+		r.Header.Del("X-API-Key")
 		if !rt.stripPrefix {
 			rt.proxy.ServeHTTP(w, r)
 			return
@@ -188,13 +202,17 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
+	store, err := loadKeyStore(cfg.keysPath)
+	if err != nil {
+		return err
+	}
 	routes, err := buildRoutes(cfg)
 	if err != nil {
 		return err
 	}
 
-	srv := &http.Server{Addr: cfg.Listen, Handler: newRouterHandler(routes)}
-	log.Printf("gateway listening on %s with %d route(s)", cfg.Listen, len(routes))
+	srv := &http.Server{Addr: cfg.Listen, Handler: newRouterHandler(routes, store)}
+	log.Printf("gateway listening on %s with %d route(s) and %d api key(s)", cfg.Listen, len(routes), len(store.entries))
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}

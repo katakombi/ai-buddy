@@ -1,15 +1,16 @@
 <!-- pi-language: de -->
-# Gateway — Minimaler Reverse-Proxy mit Service-Routing (Task 03)
+# Gateway — Minimaler Reverse-Proxy mit Service-Routing und API-Key-Auth (Task 04)
 
 Eigenständiges Go-Modul (`gateway/`) für das künftige AI-Buddy Access
 Gateway auf OpenWrt. **Entwicklungsstadium: ausschließlich für lokale
-Tests** — keine Authentifizierung, keine Privileges, kein Rate Limiting,
-kein Config-Hot-Reload, keine zusätzlichen Dependencies (nur Go-
+Tests** — keine Privileges, kein Rate Limiting, kein Config-Hot-Reload,
+kein Key-Store-Hot-Reload, keine zusätzlichen Dependencies (nur Go-
 Standardbibliothek).
 
-Seit Task 03 wird das Upstream-Ziel nicht mehr per `--upstream` gesetzt,
-sondern über eine JSON-Konfiguration mit mehreren Routen
-(`--config <datei>`).
+Seit Task 03 wird das Upstream-Ziel über eine JSON-Konfiguration mit
+mehreren Routen gesetzt (`--config <datei>`). Seit Task 04 authentifiziert
+sich der Gateway vor dem Weiterleiten gegen einen SHA-256-Key-Store im
+bestehenden AI-Buddy-Format.
 
 ## Build
 
@@ -29,6 +30,9 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags "-s -w" -o gateway-arm64
 ```
 
 Kompilierte Binaries werden **nicht** committet (siehe `.gitignore`).
+Auch lokale produktive Key-Dateien (`keys.json`, `keys.*.json`,
+`*.keys.json`) sind per `.gitignore` geschützt; committet ist nur
+`keys.example.json`.
 
 ## Start
 
@@ -36,14 +40,17 @@ Kompilierte Binaries werden **nicht** committet (siehe `.gitignore`).
 ./gateway --config config.example.json
 ```
 
-Einziger CLI-Parameter ist `--config` (erforderlich). Lausch-Adresse und
-Routen kommen vollständig aus der Konfigurationsdatei.
+Einziger CLI-Parameter ist `--config` (erforderlich). Lausch-Adresse,
+Key-Store und Routen kommen vollständig aus der Konfigurationsdatei.
+Der Key-Store wird **einmal beim Programmstart** eingelesen; Änderungen
+erstreckt nach einem Neustart.
 
 ## Konfigurationsformat
 
 ```json
 {
   "listen": "127.0.0.1:8080",
+  "keys_file": "keys.example.json",
   "routes": [
     {
       "prefix": "/llm",
@@ -62,14 +69,89 @@ Routen kommen vollständig aus der Konfigurationsdatei.
 | Feld | Typ | Bedeutung |
 |---|---|---|
 | `listen` | string | Lausch-Adresse `host:port` (erforderlich, z. B. `127.0.0.1:8080`) |
+| `keys_file` | string | Pfad zum Key-Store (erforderlich); relative Pfade werden relativ zur Konfigurationsdatei aufgelöst |
 | `routes` | array | mindestens eine Route (erforderlich) |
 | `routes[].prefix` | string | Pfadpräfix, muss mit `/` beginnen |
 | `routes[].upstream` | string | HTTP(S)-Origin, z. B. `http://127.0.0.1:8888` |
 | `routes[].strip_prefix` | bool | Präfix aus dem Upstream-Pfad entfernen |
 
-Unbekannte Felder (auf jeder Ebene) werden abgelehnt. Eine lauffähige
-Vorlage liegt in `config.example.json` (wird bei jedem `go test` gegen
-die Validierung geprüft).
+Unbekannte Felder (auf jeder Ebene) werden abgelehnt. Lauffähige Vorlagen:
+`config.example.json` und `keys.example.json` (beide werden bei jedem
+`go test` gegen die Validierung geprüft).
+
+## Key-Store (API-Keys)
+
+Das Gateway verwendet das bestehende AI-Buddy-Format in einer auf
+SHA-256 beschränkten Variante:
+
+```json
+{
+  "version": 1,
+  "default": "example-user",
+  "keys": [
+    {
+      "label": "example-user",
+      "sha256": "<64 Hexzeichen>",
+      "created": "2026-12-11T00:00:00Z"
+    }
+  ]
+}
+```
+
+- Ausschließlich SHA-256-Digests (64 Hexzeichen, Groß-/Kleinschreibung
+  egal) werden akzeptiert; **Klartext-Keys (`value`-Feld) werden abgelehnt.**
+- Eindeutige, nicht leere Labels; keine doppelten Digests.
+- Vorhandene Metadaten (`default`, `created`, `rotated`) werden toleriert
+  und ignoriert; `version` muss `1` sein.
+- Ungültige oder nicht lesbare Key-Datei → Programmabbruch **vor** dem
+  Listener-Start (Exit-Code 1).
+- Ein gültiger leerer Key-Store (`"keys": []`) ist zulässig und verweigert
+  sämtliche Zugriffe.
+- Keys oder Digests werden nie in Logs oder Fehlermeldungen ausgegeben.
+
+Der Beispiel-Digest in `keys.example.json` ist zufällig erzeugt; es gibt
+bewusst keinen zugehörigen Klartext. Vor dem Einsatz durch einen echten
+Store ersetzen (z. B. mit `proxy/buddy-keys.py` erzeugte Digests
+übernehmen).
+
+## Authentifizierung
+
+Unterstützt werden die bisherigen AI-Buddy-Mechanismen:
+
+- `Authorization: Bearer <key>` (Schema case-insensitive, RFC 7235)
+- `X-API-Key: <key>`
+
+Der SHA-256-Digest des übermittelten Keys wird gegen alle gespeicherten
+Digests mit `crypto/subtle.ConstantTimeCompare` verglichen (kein Early
+Exit). Mehrdeutige oder widersprüchliche Credential-Header werden
+abgelehnt: mehrere Header pro Mechanismus oder Credentials über beide
+Mechanismen gleichzeitig (auch ein unbrauchbarer `Authorization`-Header
+neben einem brauchbaren `X-API-Key`).
+
+Authentifiziert werden sämtliche Requests an konfigurierte Backend-Routen,
+**bevor** der ReverseProxy aufruft. Fehlende oder ungültige Keys liefern
+HTTP 401 mit dem AI-Buddy-Standardfehler und dem Challenge-Header
+`WWW-Authenticate: Bearer realm="ai-buddy"`:
+
+```json
+{
+  "error": {
+    "message": "missing or unknown api key",
+    "type": "invalid_request_error",
+    "code": "invalid_api_key"
+  }
+}
+```
+
+Unbekannte Routen liefern weiterhin HTTP 404 (Routing geschieht vor der
+Authentifizierung), mehrdeutige Pfade HTTP 400.
+
+## Credential-Schutz
+
+Vor der Weiterleitung werden `Authorization` und `X-API-Key` aus dem
+Request entfernt — der externe API-Key erreicht niemals den Upstream.
+Interne Identity- oder Privilege-Header sind bewusst **nicht**
+implementiert.
 
 ## Routing-Regeln
 
@@ -97,14 +179,15 @@ Exit-Code 1 ab. Geprüft werden u. a.:
 
 - fehlende oder ungültige JSON-Datei (inkl. Leerdatei, Folge-Inhalte nach
   dem JSON-Objekt),
-- unbekannte Konfigurationsfelder,
+- unbekannte Konfigurationsfelder, fehlendes/leeres `keys_file`,
 - leere Routenliste, fehlendes/leeres/ungültiges `listen`,
 - doppelte Präfixe,
 - ungültige Präfixe (kein führendes `/`, genau `/`, abschließendes `/`,
   codierte Zeichen, Leer-/Dot-/Leersegmente, Whitespace/Steuerzeichen),
 - ungültige Upstream-URLs: erlaubt sind ausschließlich HTTP(S)-Origins
   ohne Credentials, Query, Fragment oder zusätzlichen Basispfad
-  (`http://host` und `http://host/` sind gleichwertig).
+  (`http://host` und `http://host/` sind gleichwertig),
+- ungültiger Key-Store (siehe Abschnitt oben).
 
 ## Tests
 
@@ -114,16 +197,19 @@ go test -race ./...
 go vet ./...
 ```
 
-Abgedeckt sind: Routing auf zwei Mock-Backends, exaktes Präfix-Matching
-auf Segmentgrenzen, längstes passendes Präfix, 404 für unbekannte Routen,
-Prefix-Stripping (inkl. leerer Restpfad → `/`), Erhalt der Query-Parameter,
-Ablehnung mehrdeutiger/manipulierter Pfade sowie invalide
-Konfigurationen (Tabellen Tests). Die bisherigen Forwarding-,
-Streaming- und Cancellation-Tests aus Task 02 bleiben erhalten: GET mit
-Query-Parametern, POST mit JSON-Body, Statuscode- und Binär-Passthrough,
-SSE-Ohne-Pufferung (erster Event kommt an, **bevor** der Upstream den
-Stream beendet), Client-Cancellation-Propagation und HTTP 502 bei nicht
-erreichbarem Upstream.
+Abgedeckt sind: Authentifizierung (gültiger Bearer-Key, gültiger
+X-API-Key, fehlender Key, falscher Key, mehrdeutige/widersprüchliche
+Credential-Header, leerer Key-Store, fehlende/ungültige Key-Datei,
+ungültige Digests, Klartext-Keys, doppelte Labels/Digests, Entfernung der
+Credential-Header vor der Weiterleitung — mit Mock-Backend-Absicherung,
+dass bei abgelehnten Requests **kein** Upstream-Aufruf erfolgt),
+Routing (zwei Backends, exaktes Präfix-Matching, längstes Präfix, 404,
+Prefix-Stripping, Query-Erhalt, Ablehnung mehrdeutiger Pfade),
+Forwarding (GET/POST, Statuscode- und Binär-Passthrough), SSE-Ohne-
+Pufferung (erster Event kommt an, **bevor** der Upstream den Stream
+beendet), Client-Cancellation-Propagation und HTTP 502 bei nicht
+erreichbarem Upstream. Verwendet werden ausschließlich synthetische
+Test-Keys.
 
 ## Verhalten
 
@@ -135,10 +221,11 @@ erreichbarem Upstream.
 - Client-Cancellation propagiert über den Request-Context an den Upstream
   (Standard-Verhalten von `ReverseProxy`, in Tests verifiziert).
 - Nicht erreichbarer Upstream → HTTP 502 (Standard-`ErrorHandler`);
-  mehrdeutiger Pfad → 400; keine Route → 404.
+  mehrdeutiger Pfad → 400; keine Route → 404; fehlender/ungültiger Key →
+  401.
 
 ## Reihenfolge im Gateway-Plan
 
 Task 01 (`docs/gateway/proxy-inventory.md`) → Task 02 (Forwarding-Grundgerüst)
-→ **Task 03 (Service-Routing, dieses Modul)** → spätere Tasks:
-Authentifizierung/Authorization, WireGuard.
+→ Task 03 (Service-Routing) → **Task 04 (API-Key-Authentifizierung, dieses
+Modul)** → spätere Tasks: Privileges/Identity-Header, WireGuard.

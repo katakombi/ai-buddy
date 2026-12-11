@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "default": "example-user",
+  "keys": [
+    {
+      "label": "example-user",
+      "sha256": "68a258bb358cd33532ee18285c7664d01383bd586d138581e33394d79f75c646",
+      "created": "2026-12-11T00:00:00Z"
+    }
+  ]
+}

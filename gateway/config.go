@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -21,8 +22,14 @@ type RouteConfig struct {
 
 // Config is the layout of the JSON configuration file.
 type Config struct {
-	Listen string        `json:"listen"`
-	Routes []RouteConfig `json:"routes"`
+	Listen   string        `json:"listen"`
+	KeysFile string        `json:"keys_file"`
+	Routes   []RouteConfig `json:"routes"`
+
+	// keysPath is the resolved location of the key store. Relative
+	// keys_file paths resolve against the configuration file's directory;
+	// loadConfig fills this field.
+	keysPath string
 }
 
 // loadConfig reads, decodes and validates the JSON configuration file.
@@ -51,6 +58,11 @@ func loadConfig(path string) (*Config, error) {
 	if err := cfg.validate(); err != nil {
 		return nil, fmt.Errorf("config %s: %w", path, err)
 	}
+	if filepath.IsAbs(cfg.KeysFile) {
+		cfg.keysPath = cfg.KeysFile
+	} else {
+		cfg.keysPath = filepath.Join(filepath.Dir(path), cfg.KeysFile)
+	}
 	return &cfg, nil
 }
 
@@ -66,6 +78,9 @@ func (c *Config) validate() error {
 	portNum, err := strconv.Atoi(port)
 	if err != nil || portNum < 0 || portNum > 65535 {
 		return fmt.Errorf("invalid listen port in %q", c.Listen)
+	}
+	if c.KeysFile == "" {
+		return errors.New("keys_file is required")
 	}
 	if len(c.Routes) == 0 {
 		return errors.New("routes must not be empty")

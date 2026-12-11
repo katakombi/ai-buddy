@@ -1,0 +1,608 @@
+package main
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// ---------------------------------------------------------------------------
+// Key store loading and validation
+// ---------------------------------------------------------------------------
+
+func TestLoadKeyStoreValid(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "keys.json")
+	// Metadata fields (default, created, rotated) must be tolerated.
+	content := fmt.Sprintf(`{
+		"version": 1,
+		"default": "user-a",
+		"keys": [
+			{"label": "user-a", "sha256": %q, "created": "2026-12-11T00:00:00Z", "rotated": false},
+			{"label": "user-b", "sha256": %q}
+		]
+	}`, testDigest("key-a"), testDigest("key-b"))
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("write keys: %v", err)
+	}
+
+	store, err := loadKeyStore(path)
+	if err != nil {
+		t.Fatalf("loadKeyStore: %v", err)
+	}
+	if len(store.entries) != 2 {
+		t.Fatalf("entries = %d, want 2", len(store.entries))
+	}
+	if store.entries[0].label != "user-a" || store.entries[1].label != "user-b" {
+		t.Errorf("labels = %q/%q, want user-a/user-b", store.entries[0].label, store.entries[1].label)
+	}
+	wantA := sha256.Sum256([]byte("key-a"))
+	if !strings.EqualFold(hex.EncodeToString(store.entries[0].digest), hex.EncodeToString(wantA[:])) {
+		t.Error("digest of user-a does not match sha256(key-a)")
+	}
+	if !store.matchKey("key-a") || !store.matchKey("key-b") {
+		t.Error("stored keys must match")
+	}
+	if store.matchKey("key-c") {
+		t.Error("unknown key must not match")
+	}
+}
+
+func TestLoadKeyStoreEmptyIsValid(t *testing.T) {
+	path := writeKeysFileText(t, `{"version":1,"keys":[]}`)
+	store, err := loadKeyStore(path)
+	if err != nil {
+		t.Fatalf("empty key store must be valid: %v", err)
+	}
+	if len(store.entries) != 0 {
+		t.Errorf("entries = %d, want 0", len(store.entries))
+	}
+	if store.matchKey(testKey) {
+		t.Error("an empty key store must deny every key")
+	}
+}
+
+// writeKeysFileText writes raw key store content to a temp file and
+// returns its path.
+func writeKeysFileText(t *testing.T, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "keys.json")
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("write keys file: %v", err)
+	}
+	return path
+}
+
+func TestLoadKeyStoreInvalid(t *testing.T) {
+	badDigest := strings.Repeat("z", 64) // 64 chars, not hexadecimal
+	shortDigest := testDigest("key-a")[:62]
+	digestA := testDigest("key-a")
+	dupLabelDigest := testDigest("key-b")
+
+	cases := []struct {
+		name    string
+		content string
+	}{
+		{"malformed json", `{"version":`},
+		{"top-level array", `[1,2]`},
+		{"missing version", `{"keys":[]}`},
+		{"version zero", `{"version":0,"keys":[]}`},
+		{"version two", `{"version":2,"keys":[]}`},
+		{"missing keys", `{"version":1}`},
+		{"null keys", `{"version":1,"keys":null}`},
+		{"entry not an object", `{"version":1,"keys":["user-a"]}`},
+		{"empty label", fmt.Sprintf(`{"version":1,"keys":[{"label":"","sha256":%q}]}`, digestA)},
+		{"whitespace-only label", fmt.Sprintf(`{"version":1,"keys":[{"label":"   ","sha256":%q}]}`, digestA)},
+		{"missing label", fmt.Sprintf(`{"version":1,"keys":[{"sha256":%q}]}`, digestA)},
+		{"missing sha256", `{"version":1,"keys":[{"label":"user-a"}]}`},
+		{"plaintext key without digest", `{"version":1,"keys":[{"label":"user-a","value":"gw-plaintext-secret"}]}`},
+		{"plaintext key with digest", fmt.Sprintf(`{"version":1,"keys":[{"label":"user-a","value":"gw-plaintext-secret","sha256":%q}]}`, digestA)},
+		{"digest too short", fmt.Sprintf(`{"version":1,"keys":[{"label":"user-a","sha256":%q}]}`, shortDigest)},
+		{"digest too long", fmt.Sprintf(`{"version":1,"keys":[{"label":"user-a","sha256":%q}]}`, digestA+digestA)},
+		{"digest not hexadecimal", fmt.Sprintf(`{"version":1,"keys":[{"label":"user-a","sha256":%q}]}`, badDigest)},
+		{"duplicate labels", fmt.Sprintf(`{"version":1,"keys":[{"label":"user-a","sha256":%q},{"label":"user-a","sha256":%q}]}`, digestA, dupLabelDigest)},
+		{"duplicate digests", fmt.Sprintf(`{"version":1,"keys":[{"label":"user-a","sha256":%q},{"label":"user-b","sha256":%q}]}`, digestA, digestA)},
+		{"duplicate digests differing in case", fmt.Sprintf(`{"version":1,"keys":[{"label":"user-a","sha256":%q},{"label":"user-b","sha256":%q}]}`, digestA, strings.ToUpper(digestA))},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeKeysFileText(t, tc.content)
+			if _, err := loadKeyStore(path); err == nil {
+				t.Fatalf("loadKeyStore accepted an invalid key store:\n%s", tc.content)
+			}
+		})
+	}
+}
+
+func TestLoadKeyStoreMissingFile(t *testing.T) {
+	if _, err := loadKeyStore(filepath.Join(t.TempDir(), "does-not-exist.json")); err == nil {
+		t.Fatal("loadKeyStore accepted a missing file")
+	}
+}
+
+func TestParseDigest(t *testing.T) {
+	valid := testDigest("key-a")
+	digest, err := parseDigest(valid)
+	if err != nil {
+		t.Fatalf("parseDigest: %v", err)
+	}
+	if len(digest) != 32 {
+		t.Errorf("digest length = %d, want 32", len(digest))
+	}
+	upper, err := parseDigest(strings.ToUpper(valid))
+	if err != nil {
+		t.Fatalf("parseDigest(uppercase): %v", err)
+	}
+	if hex.EncodeToString(upper) != hex.EncodeToString(digest) {
+		t.Error("uppercase digest decodes differently")
+	}
+
+	invalid := []string{"", "abc", strings.Repeat("z", 64), valid[:63], valid[:62] + "gg" + valid[64:]}
+	for _, s := range invalid {
+		if _, err := parseDigest(s); err == nil {
+			t.Errorf("parseDigest accepted %q", s)
+		}
+	}
+}
+
+func TestKeysFilePathResolution(t *testing.T) {
+	dir := t.TempDir()
+	writeKeysFile(t, dir, testKey)
+	routes := `[{"prefix":"/api","upstream":"http://127.0.0.1:9","strip_prefix":false}]`
+
+	relCfg := filepath.Join(dir, "gateway.json")
+	if err := os.WriteFile(relCfg, []byte(fmt.Sprintf(
+		`{"listen":"127.0.0.1:0","keys_file":"keys.json","routes":%s}`, routes)), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfg, err := loadConfig(relCfg)
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if want := filepath.Join(dir, "keys.json"); cfg.keysPath != want {
+		t.Errorf("relative keys_file resolved to %q, want %q", cfg.keysPath, want)
+	}
+
+	absKeys := filepath.Join(dir, "abs-keys.json")
+	if err := os.WriteFile(absKeys, []byte(`{"version":1,"keys":[]}`), 0o600); err != nil {
+		t.Fatalf("write absolute keys file: %v", err)
+	}
+	absCfg := filepath.Join(dir, "abs.json")
+	if err := os.WriteFile(absCfg, []byte(fmt.Sprintf(
+		`{"listen":"127.0.0.1:0","keys_file":%q,"routes":%s}`, absKeys, routes)), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfg2, err := loadConfig(absCfg)
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if cfg2.keysPath != absKeys {
+		t.Errorf("absolute keys_file resolved to %q, want %q", cfg2.keysPath, absKeys)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Credential extraction
+// ---------------------------------------------------------------------------
+
+func TestExtractCredential(t *testing.T) {
+	cases := []struct {
+		name    string
+		setup   func(r *http.Request)
+		wantKey string
+		wantOK  bool
+	}{
+		{"bearer key", func(r *http.Request) {
+			r.Header.Set("Authorization", "Bearer gw-key-1")
+		}, "gw-key-1", true},
+		{"bearer scheme case-insensitive", func(r *http.Request) {
+			r.Header.Set("Authorization", "bearer gw-key-1")
+		}, "gw-key-1", true},
+		{"bearer with extra spaces", func(r *http.Request) {
+			r.Header.Set("Authorization", "Bearer  gw-key-1 ")
+		}, "gw-key-1", true},
+		{"bearer empty token", func(r *http.Request) {
+			r.Header.Set("Authorization", "Bearer ")
+		}, "", false},
+		{"bearer without token", func(r *http.Request) {
+			r.Header.Set("Authorization", "Bearer")
+		}, "", false},
+		{"wrong scheme", func(r *http.Request) {
+			r.Header.Set("Authorization", "Basic Z2cta2V5LTE=")
+		}, "", false},
+		{"api key header", func(r *http.Request) {
+			r.Header.Set("X-API-Key", "gw-key-1")
+		}, "gw-key-1", true},
+		{"api key header with spaces", func(r *http.Request) {
+			r.Header.Set("X-API-Key", "  gw-key-1  ")
+		}, "gw-key-1", true},
+		{"api key header empty", func(r *http.Request) {
+			r.Header.Set("X-API-Key", "")
+		}, "", false},
+		{"both mechanisms", func(r *http.Request) {
+			r.Header.Set("Authorization", "Bearer gw-key-1")
+			r.Header.Set("X-API-Key", "gw-key-2")
+		}, "", false},
+		{"both mechanisms same key", func(r *http.Request) {
+			r.Header.Set("Authorization", "Bearer gw-key-1")
+			r.Header.Set("X-API-Key", "gw-key-1")
+		}, "", false},
+		{"unusable authorization next to api key", func(r *http.Request) {
+			r.Header.Set("Authorization", "Basic Z2cta2V5LTE=")
+			r.Header.Set("X-API-Key", "gw-key-1")
+		}, "", false},
+		{"duplicate authorization headers", func(r *http.Request) {
+			r.Header["Authorization"] = []string{"Bearer gw-key-1", "Bearer gw-key-2"}
+		}, "", false},
+		{"duplicate api key headers", func(r *http.Request) {
+			r.Header["X-Api-Key"] = []string{"gw-key-1", "gw-key-2"}
+		}, "", false},
+		{"no credential", func(r *http.Request) {}, "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, "/api/x", nil)
+			tc.setup(r)
+			key, ok := extractCredential(r)
+			if ok != tc.wantOK || key != tc.wantKey {
+				t.Errorf("extractCredential = (%q, %v), want (%q, %v)", key, ok, tc.wantKey, tc.wantOK)
+			}
+		})
+	}
+}
+
+func TestWriteAuthError(t *testing.T) {
+	rec := httptest.NewRecorder()
+	writeAuthError(rec)
+
+	if rec.Code != http.StatusUnauthorized {
+		t.Errorf("status = %d, want 401", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
+		t.Errorf("content-type = %q, want application/json", ct)
+	}
+	if wa := rec.Header().Get("WWW-Authenticate"); wa != `Bearer realm="ai-buddy"` {
+		t.Errorf("www-authenticate = %q, want %q", wa, `Bearer realm="ai-buddy"`)
+	}
+	wantBody := `{"error":{"message":"missing or unknown api key","type":"invalid_request_error","code":"invalid_api_key"}}`
+	if got := rec.Body.String(); got != wantBody {
+		t.Errorf("body = %q, want %q", got, wantBody)
+	}
+	var parsed authErrorResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &parsed); err != nil {
+		t.Fatalf("body is not valid JSON: %v", err)
+	}
+	if parsed.Error.Code != "invalid_api_key" || parsed.Error.Type != "invalid_request_error" ||
+		parsed.Error.Message != "missing or unknown api key" {
+		t.Errorf("parsed = %+v, want the usual AI-Buddy auth error", parsed.Error)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Integration: authentication in front of the reverse proxy
+// ---------------------------------------------------------------------------
+
+// authBackend returns a mock backend that records every request path on
+// hits and answers 200 ok.
+func authBackend(t *testing.T, hits chan string) *httptest.Server {
+	t.Helper()
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits <- r.URL.Path
+		fmt.Fprint(w, "ok")
+	}))
+	t.Cleanup(backend.Close)
+	return backend
+}
+
+func TestValidBearerKeyAuthenticates(t *testing.T) {
+	hits := make(chan string, 4)
+	backend := authBackend(t, hits)
+	gw := startGateway(t, fmt.Sprintf(
+		`[{"prefix":"/api","upstream":%q,"strip_prefix":false}]`, backend.URL), []string{testKey})
+
+	resp := getWithKey(t, gw, "/api/x", testKey)
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK || string(body) != "ok" {
+		t.Errorf("status = %d, body = %q, want 200 / ok", resp.StatusCode, body)
+	}
+	if got := <-hits; got != "/api/x" {
+		t.Errorf("backend saw %q, want /api/x", got)
+	}
+}
+
+func TestValidAPIKeyHeaderAuthenticates(t *testing.T) {
+	hits := make(chan string, 4)
+	backend := authBackend(t, hits)
+	gw := startGateway(t, fmt.Sprintf(
+		`[{"prefix":"/api","upstream":%q,"strip_prefix":false}]`, backend.URL), []string{testKey})
+
+	req, err := http.NewRequest(http.MethodGet, gw.URL+"/api/x", nil)
+	if err != nil {
+		t.Fatalf("build request: %v", err)
+	}
+	req.Header.Set("X-API-Key", testKey)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("status = %d, want 200", resp.StatusCode)
+	}
+	if got := <-hits; got != "/api/x" {
+		t.Errorf("backend saw %q, want /api/x", got)
+	}
+}
+
+func TestAnyStoreKeyAuthenticates(t *testing.T) {
+	hits := make(chan string, 4)
+	backend := authBackend(t, hits)
+	gw := startGateway(t, fmt.Sprintf(
+		`[{"prefix":"/api","upstream":%q,"strip_prefix":false}]`, backend.URL),
+		[]string{testKey, secondTestKey})
+
+	for _, key := range []string{testKey, secondTestKey} {
+		resp := getWithKey(t, gw, "/api/x", key)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("status = %d, want 200", resp.StatusCode)
+		}
+		<-hits
+	}
+}
+
+func TestMissingKeyRejected(t *testing.T) {
+	hits := make(chan string, 4)
+	backend := authBackend(t, hits)
+	gw := startGateway(t, fmt.Sprintf(
+		`[{"prefix":"/api","upstream":%q,"strip_prefix":false}]`, backend.URL), []string{testKey})
+
+	resp, err := http.Get(gw.URL + "/api/x")
+	if err != nil {
+		t.Fatalf("GET: %v", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("status = %d, want 401", resp.StatusCode)
+	}
+	wantBody := `{"error":{"message":"missing or unknown api key","type":"invalid_request_error","code":"invalid_api_key"}}`
+	if string(body) != wantBody {
+		t.Errorf("body = %q, want %q", body, wantBody)
+	}
+	if wa := resp.Header.Get("WWW-Authenticate"); wa != `Bearer realm="ai-buddy"` {
+		t.Errorf("www-authenticate = %q, want %q", wa, `Bearer realm="ai-buddy"`)
+	}
+	assertNoUpstreamCall(t, hits)
+}
+
+func TestWrongKeyRejected(t *testing.T) {
+	hits := make(chan string, 4)
+	backend := authBackend(t, hits)
+	gw := startGateway(t, fmt.Sprintf(
+		`[{"prefix":"/api","upstream":%q,"strip_prefix":false}]`, backend.URL), []string{testKey})
+
+	resp := getWithKey(t, gw, "/api/x", "gw-definitely-wrong-key")
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("status = %d, want 401", resp.StatusCode)
+	}
+	if !strings.Contains(string(body), "invalid_api_key") {
+		t.Errorf("body = %q, want the usual auth error", body)
+	}
+	assertNoUpstreamCall(t, hits)
+}
+
+func TestAmbiguousCredentialHeadersRejected(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(r *http.Request)
+	}{
+		{"bearer plus api key", func(r *http.Request) {
+			r.Header.Set("Authorization", "Bearer "+testKey)
+			r.Header.Set("X-API-Key", secondTestKey)
+		}},
+		{"duplicate authorization headers", func(r *http.Request) {
+			r.Header["Authorization"] = []string{"Bearer " + testKey, "Bearer " + secondTestKey}
+		}},
+		{"duplicate api key headers", func(r *http.Request) {
+			r.Header["X-Api-Key"] = []string{testKey, secondTestKey}
+		}},
+		{"basic auth plus api key", func(r *http.Request) {
+			r.Header.Set("Authorization", "Basic "+testKey)
+			r.Header.Set("X-API-Key", testKey)
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hits := make(chan string, 4)
+			backend := authBackend(t, hits)
+			gw := startGateway(t, fmt.Sprintf(
+				`[{"prefix":"/api","upstream":%q,"strip_prefix":false}]`, backend.URL),
+				[]string{testKey, secondTestKey})
+
+			req, err := http.NewRequest(http.MethodGet, gw.URL+"/api/x", nil)
+			if err != nil {
+				t.Fatalf("build request: %v", err)
+			}
+			tc.setup(req)
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("GET: %v", err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusUnauthorized {
+				t.Errorf("status = %d, want 401", resp.StatusCode)
+			}
+			assertNoUpstreamCall(t, hits)
+		})
+	}
+}
+
+func TestEmptyKeyStoreRejectsAll(t *testing.T) {
+	hits := make(chan string, 4)
+	backend := authBackend(t, hits)
+	gw := startGateway(t, fmt.Sprintf(
+		`[{"prefix":"/api","upstream":%q,"strip_prefix":false}]`, backend.URL), nil)
+
+	resp := getWithKey(t, gw, "/api/x", testKey)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("bearer: status = %d, want 401", resp.StatusCode)
+	}
+
+	req, err := http.NewRequest(http.MethodGet, gw.URL+"/api/x", nil)
+	if err != nil {
+		t.Fatalf("build request: %v", err)
+	}
+	req.Header.Set("X-API-Key", testKey)
+	resp2, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET: %v", err)
+	}
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusUnauthorized {
+		t.Errorf("api key: status = %d, want 401", resp2.StatusCode)
+	}
+	assertNoUpstreamCall(t, hits)
+}
+
+func TestCredentialHeadersStrippedBeforeUpstream(t *testing.T) {
+	type captured struct {
+		auth  string
+		api   string
+		trace string
+		path  string
+	}
+	got := make(chan captured, 8)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got <- captured{
+			auth:  r.Header.Get("Authorization"),
+			api:   r.Header.Get("X-API-Key"),
+			trace: r.Header.Get("X-Trace"),
+			path:  r.URL.Path,
+		}
+		fmt.Fprint(w, "ok")
+	}))
+	defer backend.Close()
+
+	gw := startGateway(t, fmt.Sprintf(
+		`[{"prefix":"/api","upstream":%q,"strip_prefix":false},
+		   {"prefix":"/asr","upstream":%q,"strip_prefix":true}]`,
+		backend.URL, backend.URL), []string{testKey})
+
+	// Bearer credential on a plain route.
+	req, err := http.NewRequest(http.MethodGet, gw.URL+"/api/x", nil)
+	if err != nil {
+		t.Fatalf("build request: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+testKey)
+	req.Header.Set("X-Trace", "keepme")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	c1 := <-got
+	if c1.auth != "" {
+		t.Errorf("upstream saw Authorization %q, want it stripped", c1.auth)
+	}
+	if c1.api != "" {
+		t.Errorf("upstream saw X-API-Key %q, want it stripped", c1.api)
+	}
+	if c1.trace != "keepme" {
+		t.Errorf("unrelated header X-Trace = %q, want keepme", c1.trace)
+	}
+
+	// X-API-Key credential on a strip_prefix route.
+	req2, err := http.NewRequest(http.MethodGet, gw.URL+"/asr/v1/audio", nil)
+	if err != nil {
+		t.Fatalf("build request: %v", err)
+	}
+	req2.Header.Set("X-API-Key", testKey)
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatalf("GET: %v", err)
+	}
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp2.StatusCode)
+	}
+	c2 := <-got
+	if c2.auth != "" || c2.api != "" {
+		t.Errorf("upstream saw credential headers %q/%q, want both stripped", c2.auth, c2.api)
+	}
+	if c2.path != "/v1/audio" {
+		t.Errorf("upstream path = %q, want /v1/audio", c2.path)
+	}
+}
+
+// TestRunAbortsOnMissingOrInvalidKeyStore verifies that an unreadable or
+// invalid key store stops the program before the listener starts.
+func TestRunAbortsOnMissingOrInvalidKeyStore(t *testing.T) {
+	dir := t.TempDir()
+	routes := `[{"prefix":"/api","upstream":"http://127.0.0.1:9","strip_prefix":false}]`
+	writeCfg := func(name, keysFile string) string {
+		path := filepath.Join(dir, name)
+		cfg := fmt.Sprintf(`{"listen":"127.0.0.1:0","keys_file":%q,"routes":%s}`, keysFile, routes)
+		if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+		return path
+	}
+	writeKeys := func(name, content string) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatalf("write keys: %v", err)
+		}
+		return name
+	}
+	digestA := testDigest("key-a")
+	writeKeys("badigest.json", fmt.Sprintf(
+		`{"version":1,"keys":[{"label":"a","sha256":%q}]}`, strings.Repeat("z", 64)))
+	writeKeys("plaintext.json", `{"version":1,"keys":[{"label":"a","value":"gw-plaintext-secret"}]}`)
+	writeKeys("duplabel.json", fmt.Sprintf(
+		`{"version":1,"keys":[{"label":"a","sha256":%q},{"label":"a","sha256":%q}]}`,
+		digestA, testDigest("key-b")))
+	writeKeys("dupdigest.json", fmt.Sprintf(
+		`{"version":1,"keys":[{"label":"a","sha256":%q},{"label":"b","sha256":%q}]}`,
+		digestA, digestA))
+
+	cases := []struct {
+		name     string
+		keysFile string
+	}{
+		{"missing key file", "nope.json"},
+		{"invalid json key file", "badjson.json"},
+		{"plaintext key file", "plaintext.json"},
+		{"duplicate label key file", "duplabel.json"},
+		{"duplicate digest key file", "dupdigest.json"},
+		{"invalid digest key file", "badigest.json"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.name == "invalid json key file" {
+				writeKeys(tc.keysFile, `{"version":`)
+			}
+			cfgPath := writeCfg("cfg-"+strings.ReplaceAll(tc.name, " ", "-")+".json", tc.keysFile)
+			if err := run([]string{"--config", cfgPath}); err == nil {
+				t.Fatalf("run() with %s must abort before the listener starts", tc.name)
+			}
+		})
+	}
+}
