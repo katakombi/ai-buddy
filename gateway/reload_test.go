@@ -647,3 +647,83 @@ func TestKeyStoreReloadConcurrentAuth(t *testing.T) {
 		t.Errorf("after churn the second key status = %d, want 401", got)
 	}
 }
+
+// TestKeyStoreReloadPrivilegeChangeReachesContext verifies that a
+// privilege change applied via hot reload is reflected in the internal
+// authorization-context headers of new requests: after the profile gains
+// an extra privilege, the upstream sees the updated comma-separated
+// list, while the principal stays the key's label.
+func TestKeyStoreReloadPrivilegeChangeReachesContext(t *testing.T) {
+	backend, log := contextBackend(t)
+	dir := t.TempDir()
+	keysPath := filepath.Join(dir, "keys.json")
+	writeStore := func(privileges string) {
+		content := fmt.Sprintf(
+			`{"version":1,"profiles":{%q:{"privileges":[%s]}},"keys":[{"label":"user-a","sha256":%q,"profile":%q}]}`,
+			testProfileName, privileges, testDigest(testKey), testProfileName)
+		if err := os.WriteFile(keysPath, []byte(content), 0o600); err != nil {
+			t.Fatalf("write keys: %v", err)
+		}
+	}
+	writeStore(fmt.Sprintf("%q", testPrivilege))
+
+	routes, err := buildRoutes(&Config{Routes: []RouteConfig{{
+		Prefix:            "/api",
+		Upstream:          backend.URL,
+		RequiredPrivilege: testPrivilege,
+	}}})
+	if err != nil {
+		t.Fatalf("buildRoutes: %v", err)
+	}
+	store, err := loadKeyStore(keysPath)
+	if err != nil {
+		t.Fatalf("loadKeyStore: %v", err)
+	}
+	active := &atomic.Pointer[keyStore]{}
+	active.Store(store)
+	srv := httptest.NewServer(newRouterHandler(routes, active))
+	t.Cleanup(srv.Close)
+
+	get := func() {
+		req, err := http.NewRequest(http.MethodGet, srv.URL+"/api/x", nil)
+		if err != nil {
+			t.Fatalf("build request: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+testKey)
+		resp, err := testHTTPClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET: %v", err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", resp.StatusCode)
+		}
+	}
+
+	get()
+	got := log.snapshot()
+	if len(got) != 1 || got[0].principal != "user-a" || got[0].privileges != testPrivilege {
+		t.Fatalf("before reload: %+v, want principal user-a with privileges %q", got, testPrivilege)
+	}
+
+	// Add an extra privilege via hot reload.
+	writeStore(fmt.Sprintf("%q,%q", testPrivilege, "service.extra"))
+	if err := reloadKeyStore(keysPath, active); err != nil {
+		t.Fatalf("reloadKeyStore: %v", err)
+	}
+
+	get()
+	got = log.snapshot()
+	if len(got) != 2 {
+		t.Fatalf("backend saw %d requests, want 2", len(got))
+	}
+	if got[1].privileges != testPrivilege+",service.extra" {
+		t.Errorf("after reload: privileges = %q, want %q", got[1].privileges, testPrivilege+",service.extra")
+	}
+	if got[1].principal != "user-a" {
+		t.Errorf("after reload: principal = %q, want user-a", got[1].principal)
+	}
+	if got[1].requestID == got[0].requestID {
+		t.Error("request ids must differ between requests")
+	}
+}

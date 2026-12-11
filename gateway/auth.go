@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -79,8 +80,10 @@ type keyEntry struct {
 // strict: unknown fields are rejected and duplicate field names (matched
 // case-insensitively, like encoding/json does) are an error. Only SHA-256
 // digests are accepted: any "value" field (including an empty string or
-// null), malformed digests, empty or duplicated labels and duplicated
-// digests are errors. Profiles are validated before the keys that
+// null), malformed digests, labels outside the accepted format (R15) and
+// duplicated labels or digests are errors. Key labels must match
+// [A-Za-z0-9_-]+ because they travel verbatim in the
+// X-AI-Buddy-Principal header. Profiles are validated before the keys that
 // reference them: empty profile names, privilege names outside the shared
 // format, duplicated privilege names within one profile, and references
 // to unknown profiles are errors; privilege lists may be empty and
@@ -151,8 +154,10 @@ func loadKeyStore(path string) (*keyStore, error) {
 	labels := make(map[string]int, len(*kf.Keys))
 	digests := make(map[string]int, len(*kf.Keys))
 	for i, entry := range *kf.Keys {
-		if strings.TrimSpace(entry.Label) == "" {
-			return nil, fmt.Errorf("keys file %s: keys[%d] has an empty label", path, i)
+		// R15: labels must match the header-safe format, since the label
+		// is forwarded verbatim as X-AI-Buddy-Principal.
+		if !keyLabelPattern.MatchString(entry.Label) {
+			return nil, fmt.Errorf("keys file %s: keys[%d] has an invalid label %q (want [A-Za-z0-9_-]+)", path, i, entry.Label)
 		}
 		if first, dup := labels[entry.Label]; dup {
 			return nil, fmt.Errorf("keys file %s: label %q is duplicated (keys[%d] and keys[%d])", path, entry.Label, first, i)
@@ -184,6 +189,12 @@ func loadKeyStore(path string) (*keyStore, error) {
 	}
 	return store, nil
 }
+
+// keyLabelPattern is the accepted format for key labels (R15): one or
+// more letters, digits, underscores or hyphens. Labels travel verbatim
+// in the X-AI-Buddy-Principal header, so whitespace, commas, control
+// characters and non-ASCII bytes are rejected.
+var keyLabelPattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 
 // keyStoreReloadInterval is how often the running gateway re-reads the
 // key store file.
@@ -348,17 +359,13 @@ func validCredentialValue(v string) bool {
 	return !strings.ContainsAny(v, ", \t\r\n")
 }
 
-// authErrorResponse is the 401 body shape shared with the AI-Buddy proxy.
-// Struct field order keeps the documented message/type/code ordering.
-type authErrorResponse struct {
-	Error authErrorDetail `json:"error"`
-}
-
-type authErrorDetail struct {
-	Message string `json:"message"`
-	Type    string `json:"type"`
-	Code    string `json:"code"`
-}
+// authErrorBody and authzErrorBody are the static JSON error bodies
+// shared with the AI-Buddy proxy. Fixed strings cannot fail to marshal,
+// so they are written verbatim with no error path (R16).
+const (
+	authErrorBody  = `{"error":{"message":"missing or unknown api key","type":"invalid_request_error","code":"invalid_api_key"}}`
+	authzErrorBody = `{"error":{"message":"insufficient privileges","type":"permission_error","code":"insufficient_privileges"}}`
+)
 
 // writeAuthError answers HTTP 401 with the standard AI-Buddy error body
 // and the Bearer realm challenge. It never echoes the presented
@@ -367,19 +374,7 @@ func writeAuthError(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("WWW-Authenticate", `Bearer realm="ai-buddy"`)
 	w.WriteHeader(http.StatusUnauthorized)
-	body, err := json.Marshal(authErrorResponse{
-		Error: authErrorDetail{
-			Message: "missing or unknown api key",
-			Type:    "invalid_request_error",
-			Code:    "invalid_api_key",
-		},
-	})
-	if err != nil {
-		// Unreachable with fixed strings; keep the response well-formed.
-		fmt.Fprint(w, `{"error":{"message":"missing or unknown api key","type":"invalid_request_error","code":"invalid_api_key"}}`)
-		return
-	}
-	w.Write(body)
+	io.WriteString(w, authErrorBody)
 }
 
 // writeAuthzError answers HTTP 403 with the standard privilege error
@@ -388,17 +383,5 @@ func writeAuthError(w http.ResponseWriter) {
 func writeAuthzError(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusForbidden)
-	body, err := json.Marshal(authErrorResponse{
-		Error: authErrorDetail{
-			Message: "insufficient privileges",
-			Type:    "permission_error",
-			Code:    "insufficient_privileges",
-		},
-	})
-	if err != nil {
-		// Unreachable with fixed strings; keep the response well-formed.
-		fmt.Fprint(w, `{"error":{"message":"insufficient privileges","type":"permission_error","code":"insufficient_privileges"}}`)
-		return
-	}
-	w.Write(body)
+	io.WriteString(w, authzErrorBody)
 }

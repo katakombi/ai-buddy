@@ -105,6 +105,11 @@ func TestLoadKeyStoreInvalid(t *testing.T) {
 		{"entry not an object", `{"version":1,"keys":["user-a"]}`},
 		{"empty label", fmt.Sprintf(`{"version":1,"keys":[{"label":"","sha256":%q}]}`, digestA)},
 		{"whitespace-only label", fmt.Sprintf(`{"version":1,"keys":[{"label":"   ","sha256":%q}]}`, digestA)},
+		{"label with space (R15)", fmt.Sprintf(`{"version":1,"keys":[{"label":"user label","sha256":%q}]}`, digestA)},
+		{"label with dot (R15)", fmt.Sprintf(`{"version":1,"keys":[{"label":"user.label","sha256":%q}]}`, digestA)},
+		{"label with comma (R15)", fmt.Sprintf(`{"version":1,"keys":[{"label":"user,label","sha256":%q}]}`, digestA)},
+		{"label with newline (R15)", fmt.Sprintf(`{"version":1,"keys":[{"label":"user\nlabel","sha256":%q}]}`, digestA)},
+		{"non-ASCII label (R15)", fmt.Sprintf(`{"version":1,"keys":[{"label":"b\u00fchr","sha256":%q}]}`, digestA)},
 		{"missing label", fmt.Sprintf(`{"version":1,"keys":[{"sha256":%q}]}`, digestA)},
 		{"missing sha256", `{"version":1,"keys":[{"label":"user-a"}]}`},
 		{"plaintext key without digest", `{"version":1,"keys":[{"label":"user-a","value":"gw-plaintext-secret"}]}`},
@@ -395,7 +400,13 @@ func TestWriteAuthError(t *testing.T) {
 	if got := rec.Body.String(); got != wantBody {
 		t.Errorf("body = %q, want %q", got, wantBody)
 	}
-	var parsed authErrorResponse
+	var parsed struct {
+		Error struct {
+			Message string `json:"message"`
+			Type    string `json:"type"`
+			Code    string `json:"code"`
+		} `json:"error"`
+	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &parsed); err != nil {
 		t.Fatalf("body is not valid JSON: %v", err)
 	}

@@ -19,6 +19,18 @@
 // the external key never reaches the upstream. Missing or invalid keys
 // are answered with HTTP 401.
 //
+// Authenticated and authorized requests additionally carry a trusted
+// authorization context to the upstream as internal headers: X-AI-Buddy-
+// Principal (the authenticated key's label), X-AI-Buddy-Privileges (the
+// full privilege list, comma-separated without spaces) and X-AI-Buddy-
+// Request-ID (32 lowercase hexadecimal characters from crypto/rand,
+// unique per request). The context travels request-locally through the
+// request context and the headers are set inside the ReverseProxy
+// Rewrite function, after the standard library removed hop-by-hop
+// headers; client-supplied X-AI-Buddy-* headers are stripped and cannot
+// alter the generated ones. Backends must accept these headers only from
+// a trusted gateway (see README).
+//
 // This stage is intended for local testing only: no rate limiting and no
 // config hot reload. The key store (keys and profiles together) is
 // re-read every few seconds and swapped atomically, so key and privilege
@@ -26,6 +38,9 @@
 package main
 
 import (
+	"context"
+	crand "crypto/rand"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -49,21 +64,71 @@ type route struct {
 	proxy             *httputil.ReverseProxy
 }
 
+// Internal authorization-context headers. They are set by the gateway
+// for authenticated and authorized requests only, inside the
+// ReverseProxy Rewrite function — after the standard library removed
+// hop-by-hop headers — so neither client-supplied copies nor a
+// manipulated Connection header can alter them.
+const (
+	headerPrincipal  = "X-AI-Buddy-Principal"
+	headerPrivileges = "X-AI-Buddy-Privileges"
+	headerRequestID  = "X-AI-Buddy-Request-ID"
+)
+
+// authContextKey is the private context key under which the handler
+// stores the authorization context of a request. Its unexported type
+// compares by identity only, so no other code can collide with it.
+type authContextKey struct{}
+
+// authContext is the trusted authorization context of one request: the
+// label of the authenticated key, its privileges and a per-request ID.
+// It travels request-locally through the request context to the
+// Rewrite function; nothing global is mutated and no request data is
+// shared between requests.
+type authContext struct {
+	principal  string
+	privileges []string
+	requestID  string
+}
+
+// newRequestID returns 16 cryptographically random bytes from
+// crypto/rand as 32 lowercase hexadecimal characters, used as the
+// X-AI-Buddy-Request-ID of one request.
+func newRequestID() (string, error) {
+	var b [16]byte
+	if _, err := crand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
 // newReverseProxy builds the reverse proxy for the given upstream origin.
 //
 // The Rewrite function routes every request to the target origin with
 // SetURL, which joins the (empty) target base path and rewrites the
-// outbound Host header to the target's host. FlushInterval -1 flushes
-// after every write so that SSE events reach the client immediately
-// instead of waiting for a full buffer. Client cancellation propagates
-// automatically because ReverseProxy derives the upstream request from
-// the inbound request context. The default error handler answers HTTP
-// 502 when the upstream is unreachable.
+// outbound Host header to the target's host, and attaches the internal
+// authorization-context headers from the request-local context. Setting
+// them inside Rewrite happens after the standard library removed the
+// hop-by-hop headers, so a manipulated Connection header cannot delete
+// them again. FlushInterval -1 flushes after every write so that SSE
+// events reach the client immediately instead of waiting for a full
+// buffer. Client cancellation propagates automatically because
+// ReverseProxy derives the upstream request from the inbound request
+// context. The default error handler answers HTTP 502 when the upstream
+// is unreachable.
 func newReverseProxy(target *url.URL) *httputil.ReverseProxy {
 	return &httputil.ReverseProxy{
 		FlushInterval: -1,
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(target)
+			// A request without an authorization context (which cannot
+			// happen for proxied requests) simply gets no internal
+			// headers.
+			if ac, ok := pr.Out.Context().Value(authContextKey{}).(*authContext); ok {
+				pr.Out.Header.Set(headerPrincipal, ac.principal)
+				pr.Out.Header.Set(headerPrivileges, strings.Join(ac.privileges, ","))
+				pr.Out.Header.Set(headerRequestID, ac.requestID)
+			}
 		},
 	}
 }
@@ -233,6 +298,20 @@ func newRouterHandler(routes []route, active *atomic.Pointer[keyStore]) http.Han
 			writeAuthzError(w)
 			return
 		}
+		// Build the request-local authorization context from the same
+		// identity the request authenticated against; the key store is
+		// not loaded again here.
+		requestID, err := newRequestID()
+		if err != nil {
+			log.Printf("gateway: request id generation failed: %v", err)
+			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+			return
+		}
+		r = r.WithContext(context.WithValue(r.Context(), authContextKey{}, &authContext{
+			principal:  ident.label,
+			privileges: ident.privileges,
+			requestID:  requestID,
+		}))
 		// Forwarding metadata and the external credential must never
 		// reach the upstream.
 		stripClientHeaders(r.Header)

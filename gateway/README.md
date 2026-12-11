@@ -1,5 +1,5 @@
 <!-- pi-language: de -->
-# Gateway — Minimaler Reverse-Proxy mit Service-Routing, API-Key-Auth und Route-Autorisierung (Task 06b)
+# Gateway — Minimaler Reverse-Proxy mit Service-Routing, API-Key-Auth, Route-Autorisierung und Authorization-Context (Task 07)
 
 Eigenständiges Go-Modul (`gateway/`) für das künftige AI-Buddy Access
 Gateway auf OpenWrt. **Entwicklungsstadium: ausschließlich für lokale
@@ -24,6 +24,9 @@ Privilege-Profile enthalten, die einem Key über das optionale Feld
 durchgesetzt: Jede Route verlangt ein verpflichtendes
 `required_privilege`, den die authentifizierte Identität exakt
 (case-sensitiv) besitzen muss — sonst HTTP 403 ohne Upstream-Aufruf.
+Seit Task 07 erhält der Upstream für authentifizierte und autorisierte
+Requests zusätzlich einen vertrauenswürdigen Authorization-Context als
+interne `X-AI-Buddy-*`-Header (siehe eigener Abschnitt).
 
 ## Build
 
@@ -132,7 +135,9 @@ SHA-256 beschränkten Variante, ergänzt um Privilege-Profile:
 - Die JSON-Validierung ist strikt: unbekannte Felder auf jeder Ebene werden
   abgelehnt; doppelte Feldnamen (case-insensitive gefaltet, wie `encoding/json`
   Felder zuordnet) sind ein Fehler.
-- Eindeutige, nicht leere Labels; keine doppelten Digests.
+- Eindeutige Labels im Format `[A-Za-z0-9_-]+` (R15 — da das Label
+  wortgleich als `X-AI-Buddy-Principal` weitergereicht wird); keine
+  doppelten Digests.
 - Das optionale Feld `profile` verweist auf einen Namen aus dem
   `profiles`-Block; Keys ohne Profil bleiben gültig und besitzen keine
   Privileges. Verweise auf unbekannte Profile werden abgelehnt.
@@ -143,8 +148,8 @@ SHA-256 beschränkten Variante, ergänzt um Privilege-Profile:
 - Objektfeldnamen mit Nicht-ASCII-Zeichen werden abgelehnt: `encoding/json`
   faltet Feldnamen per `unicode.SimpleFold` (z. B. ſ → s), `strings.ToLower`
   kann davon abweichen — der Gateway lehnt solche Feldnamen ab, statt zu
-  raten, welche Faltung gilt. Werte (Labels, Digeste) dürfen weiterhin
-  Nicht-ASCII enthalten.
+  raten, welche Faltung gilt. Werte wie Profilnamen dürfen weiterhin
+  Nicht-ASCII enthalten; Key-Labels unterliegen seit R15 dem ASCII-Format.
 - Ungültige oder nicht lesbare Key-Datei → Programmabbruch **vor** dem
   Listener-Start (Exit-Code 1).
 - Ein gültiger leerer Key-Store (`"keys": []`) ist zulässig und verweigert
@@ -232,6 +237,48 @@ entscheidet das längste Präfix, welches Privilege verlangt wird: ein
 Key mit dem Berechtigung des Elternpfads gelangt nicht in eine
 Unterroute, die ein anderes Privilege verlangt, und umgekehrt.
 
+## Authorization-Context (Task 07)
+
+Für jeden Request, der Authentifizierung **und** Autorisierung
+passiert hat, erhält der Upstream den autorisierten Kontext als drei
+interne Header:
+
+| Header | Inhalt |
+|---|---|
+| `X-AI-Buddy-Principal` | Label des authentifizierten Keys (Format `[A-Za-z0-9_-]+`, R15) |
+| `X-AI-Buddy-Privileges` | vollständige Privilege-Liste des Keys, kommagetrennt ohne Leerzeichen; da die Route ein nicht leeres Privilege verlangt, enthält jeder weitergeleitete Request mindestens einen Eintrag |
+| `X-AI-Buddy-Request-ID` | 16 Zufallsbytes aus `crypto/rand`, hexadezimal kodiert (32 Kleinbuchstaben), eindeutig pro Request — für Korrelation/Logging, **nicht** zur Authentifizierung |
+
+Mechanik:
+
+- Der Kontext wird im Handler aus **derselben** Key-Store-Snapshot-
+  Identität gebaut, gegen die authentifiziert wurde — kein erneutes
+  Laden des Key-Stores.
+- Er reist **request-lokal** über `context.Context` zur `Rewrite`-
+  Funktion des ReverseProxy; es gibt keine global veränderlichen
+  Request-Daten.
+- Die Header werden **in** `Rewrite` gesetzt, nachdem die
+  Go-Standardbibliothek die Hop-by-Hop-Header entfernt hat: Ein
+  manipulierter `Connection`-Header kann die erzeugten internen Header
+  deshalb nicht wieder löschen (in Tests abgesichert).
+- Sämtliche clientseitigen `X-AI-Buddy-*`-Header werden weiterhin
+  entfernt (Task 04a); gefälschte Werte werden nie übernommen.
+- Externe Credentials (`Authorization`, `X-API-Key`) und Digests
+  erreichen den Upstream weiterhin nicht.
+- Hot-Reload wirkt sofort auf neue Requests: geänderte Privileges
+  erscheinen ab dem nächsten Request in `X-AI-Buddy-Privileges`
+  (in `reload_test.go` abgesichert).
+
+**Vertrauensmodell — ausdrücklich:** Backends dürfen diese Header
+**ausschließlich von einem vertrauenswürdigen Gateway** akzeptieren.
+Das Gateway entfernt clientseitige Kopien seiner eigenen Header, aber
+dieser Schutz gilt nur für Requests, die durch das Gateway laufen: Wer
+den Backend-Port direkt erreichen kann (fehlende Netzwerk-Trennung,
+offener LoadBalancer, Sidecar ohne Firewall), kann die Header fälschen.
+Der Backend muss daher sicherstellen, dass er nur vom Gateway erreichbar
+ist (z. B. Binden an `127.0.0.1`/privates Interface, Firewall,
+mTLS) — die Header selbst sind keine Authentifizierung.
+
 ## Key-Store-Hot-Reload (Task 05)
 
 Nach dem erfolgreichen Start liest der Gateway die Key-Datei alle
@@ -310,8 +357,9 @@ Authentifizierung, vor dem Upstream-Aufruf).
 
 Vor der Weiterleitung werden `Authorization` und `X-API-Key` aus dem
 Request entfernt — der externe API-Key erreicht niemals den Upstream.
-Interne Identity- oder Privilege-Header sind bewusst **nicht**
-implementiert.
+Die einzigen neuen Header, die der Gateway selbst setzt, sind die drei
+`X-AI-Buddy-*`-Header des Authorization-Context (Task 07); clientseitige
+Kopien davon werden entfernt.
 
 ## Routing-Regeln
 
@@ -353,10 +401,14 @@ folgender Kategorien — Names-Vergleich case-insensitiv:
 - `X-AI-Buddy-*` (zukunftsfähige Identity-Header)
 - `Authorization` und `X-API-Key` (die externen Credentials selbst)
 
-Der Upstream erhält seinen eigenen `Host`-Header (über `SetURL`); es
-werden **keine** neuen Forwarding-, Identity- oder Privilege-Header
-erzeugt. SSE-Streaming, Cancellation-Propagation, Query-Erhalt und
-Prefix-Stripping bleiben unverändert erhalten.
+Der Upstream erhält seinen eigenen `Host`-Header (über `SetURL`). Neue
+Header erzeugt der Gateway ausschließlich im Authorization-Context
+(Task 07): `X-AI-Buddy-Principal`, `X-AI-Buddy-Privileges` und
+`X-AI-Buddy-Request-ID` — gesetzt in der `Rewrite`-Funktion, nachdem die
+Standardbibliothek die Hop-by-Hop-Header entfernt hat. Forwarding-Header
+bleibt weiterhin keiner erzeugt. SSE-Streaming,
+Cancellation-Propagation, Query-Erhalt und Prefix-Stripping bleiben
+unverändert erhalten.
 
 ## Konfigurationsvalidierung
 
@@ -447,6 +499,19 @@ Routenkonfiguration. In `reload_test.go` zeigt
 `TestKeyStoreReloadPrivilegeGrantAndRevoke`, dass ein Privilege per
 Hot-Reload entzogen (403) und wieder erteilt (200) werden kann.
 
+Authorization-Context-Tests (Task 07, `authz_test.go`):
+`TestAuthorizationContextForwarding` prüft mit einem Header
+aufzeichnenden Mock-Backend, dass der Upstream Principal und vollständige
+Privilege-Liste erhält, unterschiedliche Keys unterschiedliche Kontexte
+bekommen, gefälschte `X-AI-Buddy-*`-Header nicht übernommen werden, ein
+manipulierter `Connection`-Header die erzeugten internen Header nicht
+entfernen kann, Request-IDs gültig (32 Hexzeichen) und pro Request
+eindeutig sind und kein Credential-Header den Upstream erreicht.
+`TestKeyStoreReloadPrivilegeChangeReachesContext` (`reload_test.go`)
+zeigt, dass eine Privilege-Änderung per Hot-Reload bei neuen Requests
+korrekt weitergegeben wird. R15 liefert Label-Formatzeilen in
+table-driven Invalid-Tests von `auth_test.go`.
+
 ## Verhalten
 
 - Methode, URL-Pfad, Query-Parameter und Request-Body gehen **unverändert**
@@ -461,11 +526,16 @@ Hot-Reload entzogen (403) und wieder erteilt (200) werden kann.
   mehrdeutiger Pfad → 400; keine Route → 404; fehlender/ungültiger Key →
   401; gültiger Key ohne das Route-Privilege → 403 (ohne
   Upstream-Aufruf).
+- Authentifizierte und autorisierte Requests tragen den
+  Authorization-Context als interne `X-AI-Buddy-*`-Header zum Upstream
+  (siehe Abschnitt Authorization-Context); abgelehnte Requests tragen
+  keine.
 
 ## Reihenfolge im Gateway-Plan
 
 Task 01 (`docs/gateway/proxy-inventory.md`) → Task 02 (Forwarding-Grundgerüst)
 → Task 03 (Service-Routing) → Task 04 (API-Key-Authentifizierung) →
 Task 04a (Review & Bugfixing R01–R08) → Task 05 (Key-Store-Hot-Reload) →
-Task 06a (Privilege-Profile) → **Task 06b (Route-Autorisierung, dieses
-Update)** → spätere Tasks: Identity-Header, WireGuard.
+Task 06a (Privilege-Profile) → Task 06b (Route-Autorisierung) →
+**Task 07 (Authorization-Context, dieses Update)** → spätere Tasks:
+WireGuard.

@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sync"
 	"testing"
 )
@@ -90,6 +91,148 @@ func writeAuthzKeys(t *testing.T) string {
 }
 
 const authzForbiddenBody = `{"error":{"message":"insufficient privileges","type":"permission_error","code":"insufficient_privileges"}}`
+
+// upstreamRequest is what one request carried when it arrived at the
+// backend: the internal authorization-context headers plus a note
+// whether either credential header showed up.
+type upstreamRequest struct {
+	principal  string
+	privileges string
+	requestID  string
+	bearerSeen bool
+	apiKeySeen bool
+}
+
+// contextLog captures the internal headers of every request that reaches
+// the backend, under a mutex so concurrent tests stay race-free.
+type contextLog struct {
+	mu       sync.Mutex
+	requests []upstreamRequest
+}
+
+func (l *contextLog) record(r *http.Request) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.requests = append(l.requests, upstreamRequest{
+		principal:  r.Header.Get("X-AI-Buddy-Principal"),
+		privileges: r.Header.Get("X-AI-Buddy-Privileges"),
+		requestID:  r.Header.Get("X-AI-Buddy-Request-ID"),
+		bearerSeen: r.Header.Get("Authorization") != "",
+		apiKeySeen: r.Header.Get("X-API-Key") != "",
+	})
+}
+
+func (l *contextLog) snapshot() []upstreamRequest {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := make([]upstreamRequest, len(l.requests))
+	copy(out, l.requests)
+	return out
+}
+
+// contextBackend returns a backend that records the internal
+// authorization-context headers of every arriving request.
+func contextBackend(t *testing.T) (*httptest.Server, *contextLog) {
+	t.Helper()
+	log := &contextLog{}
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		log.record(r)
+		fmt.Fprint(w, "ok")
+	}))
+	t.Cleanup(backend.Close)
+	return backend, log
+}
+
+// requestIDPattern is the format of X-AI-Buddy-Request-ID: 32 lowercase
+// hexadecimal characters (16 random bytes).
+var requestIDPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
+// TestAuthorizationContextForwarding verifies the internal
+// authorization-context headers: the upstream sees the authenticated
+// key's label and its full privilege list, different keys get different
+// contexts, client-forged X-AI-Buddy-* headers are never carried over,
+// a manipulated Connection header cannot remove the generated headers,
+// request IDs are valid and unique per request, and no credential
+// header reaches the upstream.
+func TestAuthorizationContextForwarding(t *testing.T) {
+	backend, log := contextBackend(t)
+	dir := writeAuthzKeys(t)
+	routes := fmt.Sprintf(`[
+		{"prefix":"/llm","upstream":%q,"strip_prefix":false,"required_privilege":"service.llm"}
+	]`, backend.URL)
+	srv := serveGateway(t, dir, routes)
+	do := func(key string, headers map[string]string) {
+		req, err := http.NewRequest(http.MethodGet, srv.URL+"/llm/v1/models", nil)
+		if err != nil {
+			t.Fatalf("build request: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+key)
+		for name, value := range headers {
+			req.Header.Set(name, value)
+		}
+		resp, err := testHTTPClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET: %v", err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", resp.StatusCode)
+		}
+	}
+
+	// A single key carries its label and its full privilege list.
+	do(authzLLMKey, nil)
+	// A different key gets a different context.
+	do(authzMixedKey, nil)
+	// Client-forged internal headers must not be carried over.
+	do(authzLLMKey, map[string]string{
+		"X-AI-Buddy-Principal":  "attacker",
+		"X-AI-Buddy-Privileges": "service.admin",
+		"X-AI-Buddy-Request-ID": "00000000000000000000000000000000",
+	})
+	// A manipulated Connection header lists the internal headers; the
+	// gateway sets them inside Rewrite after hop-by-hop removal, so the
+	// generated values survive.
+	do(authzLLMKey, map[string]string{
+		"Connection":            "X-AI-Buddy-Principal, X-AI-Buddy-Privileges, X-AI-Buddy-Request-ID",
+		"X-AI-Buddy-Principal":  "attacker2",
+		"X-AI-Buddy-Privileges": "service.admin",
+	})
+
+	got := log.snapshot()
+	if len(got) != 4 {
+		t.Fatalf("backend saw %d requests, want 4", len(got))
+	}
+	want := []upstreamRequest{
+		{principal: "k-llm", privileges: "service.llm"},
+		{principal: "k-mixed", privileges: "service.llm,service.asr"},
+		{principal: "k-llm", privileges: "service.llm"},
+		{principal: "k-llm", privileges: "service.llm"},
+	}
+	seenIDs := map[string]bool{}
+	for i, e := range got {
+		if e.principal != want[i].principal {
+			t.Errorf("request %d: principal = %q, want %q (forged values must not arrive)", i, e.principal, want[i].principal)
+		}
+		if e.privileges != want[i].privileges {
+			t.Errorf("request %d: privileges = %q, want %q", i, e.privileges, want[i].privileges)
+		}
+		if !requestIDPattern.MatchString(e.requestID) {
+			t.Errorf("request %d: request id %q is not 32 lowercase hex characters", i, e.requestID)
+		}
+		if seenIDs[e.requestID] {
+			t.Errorf("request %d: request id %q is not unique per request", i, e.requestID)
+		}
+		seenIDs[e.requestID] = true
+		if e.bearerSeen || e.apiKeySeen {
+			t.Errorf("request %d: a credential header reached the upstream (bearer=%v apiKey=%v)", i, e.bearerSeen, e.apiKeySeen)
+		}
+	}
+	// The forged request ID must never show up.
+	if seenIDs["00000000000000000000000000000000"] {
+		t.Error("the forged X-AI-Buddy-Request-ID reached the upstream")
+	}
+}
 
 // TestRouteAuthorization exercises the privilege check that runs after
 // authentication and before the upstream call: a matching privilege
