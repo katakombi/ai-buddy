@@ -1,0 +1,175 @@
+package main
+
+import (
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestLoadConfigValid(t *testing.T) {
+	path := writeConfigFile(t, `{
+		"listen": "127.0.0.1:8080",
+		"routes": [
+			{"prefix": "/llm", "upstream": "http://127.0.0.1:8888", "strip_prefix": false},
+			{"prefix": "/asr", "upstream": "http://127.0.0.1:5092", "strip_prefix": true}
+		]
+	}`)
+	cfg, err := loadConfig(path)
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if cfg.Listen != "127.0.0.1:8080" {
+		t.Errorf("listen = %q, want 127.0.0.1:8080", cfg.Listen)
+	}
+	if len(cfg.Routes) != 2 {
+		t.Fatalf("routes = %d, want 2", len(cfg.Routes))
+	}
+	if cfg.Routes[0].Prefix != "/llm" || cfg.Routes[0].Upstream != "http://127.0.0.1:8888" || cfg.Routes[0].StripPrefix {
+		t.Errorf("routes[0] = %+v, want /llm -> http://127.0.0.1:8888 strip false", cfg.Routes[0])
+	}
+	if cfg.Routes[1].Prefix != "/asr" || cfg.Routes[1].Upstream != "http://127.0.0.1:5092" || !cfg.Routes[1].StripPrefix {
+		t.Errorf("routes[1] = %+v, want /asr -> http://127.0.0.1:5092 strip true", cfg.Routes[1])
+	}
+}
+
+func TestLoadConfigInvalid(t *testing.T) {
+	const goodRoute = `{"prefix":"/api","upstream":"http://127.0.0.1:8888","strip_prefix":false}`
+	cases := []struct {
+		name    string
+		content string
+	}{
+		{"malformed json", `{"listen": `},
+		{"empty object only", `{}`},
+		{"trailing data", `{"listen":"127.0.0.1:8080","routes":[` + goodRoute + `]} extra`},
+		{"unknown top-level field", `{"listen":"127.0.0.1:8080","routes":[` + goodRoute + `],"bogus":true}`},
+		{"unknown route field", `{"listen":"127.0.0.1:8080","routes":[{"prefix":"/api","upstream":"http://127.0.0.1:8888","strip":true}]}`},
+		{"empty routes list", `{"listen":"127.0.0.1:8080","routes":[]}`},
+		{"missing routes", `{"listen":"127.0.0.1:8080"}`},
+		{"missing listen", `{"routes":[` + goodRoute + `]}`},
+		{"empty listen", `{"listen":"","routes":[` + goodRoute + `]}`},
+		{"listen without port", `{"listen":"127.0.0.1","routes":[` + goodRoute + `]}`},
+		{"listen with non-numeric port", `{"listen":"127.0.0.1:http","routes":[` + goodRoute + `]}`},
+		{"duplicate prefixes", `{"listen":"127.0.0.1:8080","routes":[` + goodRoute + `,{"prefix":"/api","upstream":"http://127.0.0.1:9999","strip_prefix":false}]}`},
+		{"empty prefix", `{"listen":"127.0.0.1:8080","routes":[{"prefix":"","upstream":"http://127.0.0.1:8888"}]}`},
+		{"prefix without leading slash", `{"listen":"127.0.0.1:8080","routes":[{"prefix":"llm","upstream":"http://127.0.0.1:8888"}]}`},
+		{"prefix is root", `{"listen":"127.0.0.1:8080","routes":[{"prefix":"/","upstream":"http://127.0.0.1:8888"}]}`},
+		{"prefix with trailing slash", `{"listen":"127.0.0.1:8080","routes":[{"prefix":"/llm/","upstream":"http://127.0.0.1:8888"}]}`},
+		{"prefix with encoded character", `{"listen":"127.0.0.1:8080","routes":[{"prefix":"/ll%6D","upstream":"http://127.0.0.1:8888"}]}`},
+		{"prefix with dot segment", `{"listen":"127.0.0.1:8080","routes":[{"prefix":"/llm/.","upstream":"http://127.0.0.1:8888"}]}`},
+		{"prefix with empty segment", `{"listen":"127.0.0.1:8080","routes":[{"prefix":"/llm//v1","upstream":"http://127.0.0.1:8888"}]}`},
+		{"prefix with query character", `{"listen":"127.0.0.1:8080","routes":[{"prefix":"/llm?x","upstream":"http://127.0.0.1:8888"}]}`},
+		{"prefix with whitespace", `{"listen":"127.0.0.1:8080","routes":[{"prefix":"/llm v1","upstream":"http://127.0.0.1:8888"}]}`},
+		{"upstream empty", `{"listen":"127.0.0.1:8080","routes":[{"prefix":"/api","upstream":""}]}`},
+		{"upstream without scheme", `{"listen":"127.0.0.1:8080","routes":[{"prefix":"/api","upstream":"127.0.0.1:8888"}]}`},
+		{"upstream wrong scheme", `{"listen":"127.0.0.1:8080","routes":[{"prefix":"/api","upstream":"ftp://127.0.0.1:8888"}]}`},
+		{"upstream with credentials", `{"listen":"127.0.0.1:8080","routes":[{"prefix":"/api","upstream":"http://user:pass@127.0.0.1:8888"}]}`},
+		{"upstream with query", `{"listen":"127.0.0.1:8080","routes":[{"prefix":"/api","upstream":"http://127.0.0.1:8888?debug=1"}]}`},
+		{"upstream with fragment", `{"listen":"127.0.0.1:8080","routes":[{"prefix":"/api","upstream":"http://127.0.0.1:8888#frag"}]}`},
+		{"upstream with base path", `{"listen":"127.0.0.1:8080","routes":[{"prefix":"/api","upstream":"http://127.0.0.1:8888/api"}]}`},
+		{"upstream missing host", `{"listen":"127.0.0.1:8080","routes":[{"prefix":"/api","upstream":"http://"}]}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := loadConfig(writeConfigFile(t, tc.content)); err == nil {
+				t.Fatalf("loadConfig accepted invalid config:\n%s", tc.content)
+			}
+		})
+	}
+}
+
+func TestLoadConfigMissingFile(t *testing.T) {
+	if _, err := loadConfig(filepath.Join(t.TempDir(), "does-not-exist.json")); err == nil {
+		t.Fatal("loadConfig accepted a missing file")
+	}
+}
+
+func TestLoadConfigEmptyFile(t *testing.T) {
+	if _, err := loadConfig(writeConfigFile(t, "")); err == nil {
+		t.Fatal("loadConfig accepted an empty file")
+	}
+}
+
+func TestParseUpstreamOrigin(t *testing.T) {
+	valid := []string{
+		"http://127.0.0.1:8889",
+		"https://example.com",
+		"http://127.0.0.1:8889/",
+		"http://[::1]:8080",
+	}
+	for _, raw := range valid {
+		u, err := parseUpstreamOrigin(raw)
+		if err != nil {
+			t.Errorf("parseUpstreamOrigin(%q): %v", raw, err)
+			continue
+		}
+		if u.Scheme != "http" && u.Scheme != "https" {
+			t.Errorf("parseUpstreamOrigin(%q): scheme = %q", raw, u.Scheme)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"127.0.0.1:8888",
+		"ftp://127.0.0.1:8888",
+		"/llm",
+		"http://",
+		"http://user@127.0.0.1:8888",
+		"http://user:pass@127.0.0.1:8888",
+		"http://127.0.0.1:8888?x=1",
+		"http://127.0.0.1:8888#",
+		"http://127.0.0.1:8888/base",
+		"http://127.0.0.1:8888//",
+	}
+	for _, raw := range invalid {
+		if _, err := parseUpstreamOrigin(raw); err == nil {
+			t.Errorf("parseUpstreamOrigin(%q) accepted an invalid upstream", raw)
+		}
+	}
+}
+
+func TestValidatePrefix(t *testing.T) {
+	valid := []string{"/llm", "/asr", "/llm/v1", "/a-b_c.d", "/v1.0/models"}
+	for _, p := range valid {
+		if err := validatePrefix(p); err != nil {
+			t.Errorf("validatePrefix(%q): %v", p, err)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"llm",
+		"/",
+		"/llm/",
+		"/llm//v1",
+		"/llm/.",
+		"/llm/..",
+		"/ll%6D",
+		"/llm?x",
+		"/llm#x",
+		"/llm\\x",
+		"/llm v1",
+		"/llm\tv1",
+	}
+	for _, p := range invalid {
+		if err := validatePrefix(p); err == nil {
+			t.Errorf("validatePrefix(%q) accepted an invalid prefix", p)
+		}
+	}
+}
+
+// TestExampleConfigIsValid keeps the shipped example configuration in sync
+// with the validation rules.
+func TestExampleConfigIsValid(t *testing.T) {
+	cfg, err := loadConfig("config.example.json")
+	if err != nil {
+		t.Fatalf("config.example.json must be a valid configuration: %v", err)
+	}
+	if len(cfg.Routes) < 2 {
+		t.Errorf("config.example.json should contain at least two routes, got %d", len(cfg.Routes))
+	}
+	for _, rc := range cfg.Routes {
+		if !strings.HasPrefix(rc.Prefix, "/") {
+			t.Errorf("config.example.json: prefix %q must start with '/'", rc.Prefix)
+		}
+	}
+}

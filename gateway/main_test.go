@@ -11,20 +11,37 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
 
-// startProxy launches the proxy handler (built exactly like main does) in
-// front of the given upstream URL and returns the test server.
-func startProxy(t *testing.T, upstream string) *httptest.Server {
+// writeConfigFile writes content to a temporary config file and returns
+// its path.
+func writeConfigFile(t *testing.T, content string) string {
 	t.Helper()
-	target, err := parseUpstream(upstream)
-	if err != nil {
-		t.Fatalf("parseUpstream(%q): %v", upstream, err)
+	path := filepath.Join(t.TempDir(), "gateway.json")
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("write config file: %v", err)
 	}
-	srv := httptest.NewServer(newReverseProxy(target))
+	return path
+}
+
+// startGateway loads the given JSON configuration, compiles the routes and
+// serves them through an httptest server.
+func startGateway(t *testing.T, cfgText string) *httptest.Server {
+	t.Helper()
+	cfg, err := loadConfig(writeConfigFile(t, cfgText))
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	routes, err := buildRoutes(cfg)
+	if err != nil {
+		t.Fatalf("buildRoutes: %v", err)
+	}
+	srv := httptest.NewServer(newRouterHandler(routes))
 	t.Cleanup(srv.Close)
 	return srv
 }
@@ -50,10 +67,12 @@ func TestGetWithQueryParameters(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	proxy := startProxy(t, backend.URL)
-	resp, err := http.Get(proxy.URL + "/api/v1/items?search=go&page=2")
+	gw := startGateway(t, fmt.Sprintf(
+		`{"listen":"127.0.0.1:0","routes":[{"prefix":"/api","upstream":%q,"strip_prefix":false}]}`,
+		backend.URL))
+	resp, err := http.Get(gw.URL + "/api/v1/items?search=go&page=2")
 	if err != nil {
-		t.Fatalf("GET through proxy: %v", err)
+		t.Fatalf("GET through gateway: %v", err)
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
@@ -86,11 +105,13 @@ func TestPostJSONBody(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	proxy := startProxy(t, backend.URL)
+	gw := startGateway(t, fmt.Sprintf(
+		`{"listen":"127.0.0.1:0","routes":[{"prefix":"/api","upstream":%q,"strip_prefix":false}]}`,
+		backend.URL))
 	payload := []byte(`{"name":"gateway","count":7}`)
-	resp, err := http.Post(proxy.URL+"/submit", "application/json", bytes.NewReader(payload))
+	resp, err := http.Post(gw.URL+"/api/submit", "application/json", bytes.NewReader(payload))
 	if err != nil {
-		t.Fatalf("POST through proxy: %v", err)
+		t.Fatalf("POST through gateway: %v", err)
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
@@ -135,10 +156,12 @@ func TestUpstreamStatusCodePassthrough(t *testing.T) {
 			}))
 			defer backend.Close()
 
-			proxy := startProxy(t, backend.URL)
-			resp, err := http.Get(proxy.URL + "/probe")
+			gw := startGateway(t, fmt.Sprintf(
+				`{"listen":"127.0.0.1:0","routes":[{"prefix":"/api","upstream":%q,"strip_prefix":false}]}`,
+				backend.URL))
+			resp, err := http.Get(gw.URL + "/api/probe")
 			if err != nil {
-				t.Fatalf("GET through proxy: %v", err)
+				t.Fatalf("GET through gateway: %v", err)
 			}
 			defer resp.Body.Close()
 			body, _ := io.ReadAll(resp.Body)
@@ -161,10 +184,12 @@ func TestBinaryResponseUnchanged(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	proxy := startProxy(t, backend.URL)
-	resp, err := http.Get(proxy.URL + "/blob")
+	gw := startGateway(t, fmt.Sprintf(
+		`{"listen":"127.0.0.1:0","routes":[{"prefix":"/api","upstream":%q,"strip_prefix":false}]}`,
+		backend.URL))
+	resp, err := http.Get(gw.URL + "/api/blob")
 	if err != nil {
-		t.Fatalf("GET through proxy: %v", err)
+		t.Fatalf("GET through gateway: %v", err)
 	}
 	defer resp.Body.Close()
 	got, _ := io.ReadAll(resp.Body)
@@ -198,11 +223,13 @@ func TestSSEFirstEventArrivesBeforeStreamEnd(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	proxy := startProxy(t, backend.URL)
+	gw := startGateway(t, fmt.Sprintf(
+		`{"listen":"127.0.0.1:0","routes":[{"prefix":"/api","upstream":%q,"strip_prefix":false}]}`,
+		backend.URL))
 	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Get(proxy.URL + "/events")
+	resp, err := client.Get(gw.URL + "/api/events")
 	if err != nil {
-		t.Fatalf("GET /events: %v", err)
+		t.Fatalf("GET /api/events: %v", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -258,15 +285,17 @@ func TestSSEFirstEventArrivesBeforeStreamEnd(t *testing.T) {
 func TestClientCancellationPropagatesToUpstream(t *testing.T) {
 	upstreamCancelled := make(chan struct{})
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		<-r.Context().Done() // block until the client (via the proxy) disconnects
+		<-r.Context().Done() // block until the client (via the gateway) disconnects
 		close(upstreamCancelled)
 	}))
 	defer backend.Close()
 
-	proxy := startProxy(t, backend.URL)
+	gw := startGateway(t, fmt.Sprintf(
+		`{"listen":"127.0.0.1:0","routes":[{"prefix":"/api","upstream":%q,"strip_prefix":false}]}`,
+		backend.URL))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, proxy.URL+"/slow", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, gw.URL+"/api/slow", nil)
 	if err != nil {
 		t.Fatalf("build request: %v", err)
 	}
@@ -276,7 +305,7 @@ func TestClientCancellationPropagatesToUpstream(t *testing.T) {
 		cancel()
 	}()
 	// The timeout bounds the failure case: if cancellation never reached
-	// the proxy, Do returns a timeout error instead of context.Canceled.
+	// the gateway, Do returns a timeout error instead of context.Canceled.
 	client := &http.Client{Timeout: 5 * time.Second}
 	resp, err := client.Do(req)
 	if err == nil {
@@ -302,10 +331,12 @@ func TestUnreachableUpstreamReturns502(t *testing.T) {
 	addr := listener.Addr().String()
 	listener.Close() // nothing listens on this port anymore
 
-	proxy := startProxy(t, "http://"+addr)
-	resp, err := http.Get(proxy.URL + "/anything")
+	gw := startGateway(t, fmt.Sprintf(
+		`{"listen":"127.0.0.1:0","routes":[{"prefix":"/api","upstream":"http://%s","strip_prefix":false}]}`,
+		addr))
+	resp, err := http.Get(gw.URL + "/api/anything")
 	if err != nil {
-		t.Fatalf("request to proxy: %v", err)
+		t.Fatalf("request to gateway: %v", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusBadGateway {
@@ -313,27 +344,370 @@ func TestUnreachableUpstreamReturns502(t *testing.T) {
 	}
 }
 
-func TestParseUpstreamAcceptsValidURL(t *testing.T) {
-	u, err := parseUpstream("http://127.0.0.1:8889")
+// ---------------------------------------------------------------------------
+// Routing tests (task 03)
+// ---------------------------------------------------------------------------
+
+func TestRoutingToTwoBackends(t *testing.T) {
+	llmHits := make(chan string, 8)
+	asrHits := make(chan string, 8)
+	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		llmHits <- r.URL.Path
+		fmt.Fprint(w, "llm")
+	}))
+	defer llm.Close()
+	asr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asrHits <- r.URL.Path
+		fmt.Fprint(w, "asr")
+	}))
+	defer asr.Close()
+
+	gw := startGateway(t, fmt.Sprintf(
+		`{"listen":"127.0.0.1:0","routes":[
+			{"prefix":"/llm","upstream":%q,"strip_prefix":false},
+			{"prefix":"/asr","upstream":%q,"strip_prefix":false}]}`,
+		llm.URL, asr.URL))
+
+	resp, err := http.Get(gw.URL + "/llm/v1/models")
 	if err != nil {
-		t.Fatalf("parseUpstream: %v", err)
+		t.Fatalf("GET /llm/v1/models: %v", err)
 	}
-	if u.Scheme != "http" || u.Host != "127.0.0.1:8889" {
-		t.Errorf("parsed = %v, want http://127.0.0.1:8889", u)
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "llm" {
+		t.Errorf("/llm/v1/models: status = %d, body = %q, want 200 / llm", resp.StatusCode, body)
+	}
+	if got := <-llmHits; got != "/llm/v1/models" {
+		t.Errorf("llm backend saw path %q, want /llm/v1/models", got)
+	}
+	select {
+	case p := <-asrHits:
+		t.Errorf("asr backend must not see the /llm request, got %q", p)
+	default:
+	}
+
+	resp, err = http.Get(gw.URL + "/asr/v1/audio")
+	if err != nil {
+		t.Fatalf("GET /asr/v1/audio: %v", err)
+	}
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "asr" {
+		t.Errorf("/asr/v1/audio: status = %d, body = %q, want 200 / asr", resp.StatusCode, body)
+	}
+	if got := <-asrHits; got != "/asr/v1/audio" {
+		t.Errorf("asr backend saw path %q, want /asr/v1/audio", got)
+	}
+}
+
+func TestExactPrefixMatching(t *testing.T) {
+	hits := make(chan string, 16)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits <- r.URL.Path
+		fmt.Fprint(w, "ok")
+	}))
+	defer backend.Close()
+
+	gw := startGateway(t, fmt.Sprintf(
+		`{"listen":"127.0.0.1:0","routes":[{"prefix":"/llm","upstream":%q,"strip_prefix":false}]}`,
+		backend.URL))
+
+	matching := []string{"/llm", "/llm/", "/llm/v1/models"}
+	for _, path := range matching {
+		resp, err := http.Get(gw.URL + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("GET %s: status = %d, want 200", path, resp.StatusCode)
+		}
+	}
+
+	nonMatching := []string{"/llmtest", "/llmx", "/lm", "/LLM", "/", "/api/llm"}
+	for _, path := range nonMatching {
+		resp, err := http.Get(gw.URL + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Errorf("GET %s: status = %d, want 404 (segment boundary violated)", path, resp.StatusCode)
+		}
+	}
+
+	if len(hits) != len(matching) {
+		t.Errorf("backend saw %d requests, want %d", len(hits), len(matching))
+	}
+	close(hits)
+	for p := range hits {
+		t.Logf("backend hit: %s", p)
+	}
+}
+
+func TestLongestPrefixWins(t *testing.T) {
+	aHits := make(chan string, 8)
+	bHits := make(chan string, 8)
+	backendA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		aHits <- r.URL.Path
+		fmt.Fprint(w, "A")
+	}))
+	defer backendA.Close()
+	backendB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bHits <- r.URL.Path
+		fmt.Fprint(w, "B")
+	}))
+	defer backendB.Close()
+
+	// Configured shortest-first on purpose: buildRoutes must sort by
+	// prefix length so the longest match wins regardless of file order.
+	gw := startGateway(t, fmt.Sprintf(
+		`{"listen":"127.0.0.1:0","routes":[
+			{"prefix":"/llm","upstream":%q,"strip_prefix":false},
+			{"prefix":"/llm/v1","upstream":%q,"strip_prefix":false}]}`,
+		backendA.URL, backendB.URL))
+
+	cases := []struct {
+		path   string
+		want   string
+		hits   chan string
+		other  chan string
+		otherN string
+	}{
+		{"/llm", "A", aHits, bHits, "B"},
+		{"/llm/v1", "B", bHits, aHits, "A"},
+		{"/llm/v1/models", "B", bHits, aHits, "A"},
+		{"/llm/v2/models", "A", aHits, bHits, "B"},
+	}
+	for _, tc := range cases {
+		resp, err := http.Get(gw.URL + tc.path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", tc.path, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || string(body) != tc.want {
+			t.Errorf("GET %s: status = %d, body = %q, want 200 / %s", tc.path, resp.StatusCode, body, tc.want)
+		}
+		select {
+		case got := <-tc.hits:
+			if got != tc.path {
+				t.Errorf("GET %s: backend saw %q", tc.path, got)
+			}
+		default:
+			t.Errorf("GET %s: expected backend %s to be hit", tc.path, tc.want)
+		}
+		select {
+		case got := <-tc.other:
+			t.Errorf("GET %s: backend %s must not be hit, saw %q", tc.path, tc.otherN, got)
+		default:
+		}
+	}
+
+	resp, err := http.Get(gw.URL + "/llmtest")
+	if err != nil {
+		t.Fatalf("GET /llmtest: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Errorf("GET /llmtest: status = %d, want 404", resp.StatusCode)
+	}
+}
+
+func TestUnknownRouteReturns404(t *testing.T) {
+	hits := make(chan string, 8)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits <- r.URL.Path
+		fmt.Fprint(w, "ok")
+	}))
+	defer backend.Close()
+
+	gw := startGateway(t, fmt.Sprintf(
+		`{"listen":"127.0.0.1:0","routes":[{"prefix":"/llm","upstream":%q,"strip_prefix":false}]}`,
+		backend.URL))
+
+	for _, path := range []string{"/", "/other", "/ll", "/lm/v1", "/asr"} {
+		resp, err := http.Get(gw.URL + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Errorf("GET %s: status = %d, want 404", path, resp.StatusCode)
+		}
+	}
+	select {
+	case p := <-hits:
+		t.Errorf("backend must not be hit for unknown routes, saw %q", p)
+	default:
+	}
+}
+
+func TestStripPrefix(t *testing.T) {
+	hits := make(chan string, 16)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits <- r.URL.Path
+		fmt.Fprint(w, "ok")
+	}))
+	defer backend.Close()
+
+	gw := startGateway(t, fmt.Sprintf(
+		`{"listen":"127.0.0.1:0","routes":[
+			{"prefix":"/asr","upstream":%q,"strip_prefix":true},
+			{"prefix":"/llm","upstream":%q,"strip_prefix":false}]}`,
+		backend.URL, backend.URL))
+
+	cases := []struct {
+		request string
+		want    string
+	}{
+		{"/asr/v1/audio/transcriptions", "/v1/audio/transcriptions"},
+		{"/asr", "/"},
+		{"/asr/", "/"},
+		{"/llm/v1/models", "/llm/v1/models"},
+	}
+	for _, tc := range cases {
+		resp, err := http.Get(gw.URL + tc.request)
+		if err != nil {
+			t.Fatalf("GET %s: %v", tc.request, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("GET %s: status = %d, want 200", tc.request, resp.StatusCode)
+		}
+		select {
+		case got := <-hits:
+			if got != tc.want {
+				t.Errorf("GET %s: upstream saw %q, want %q", tc.request, got, tc.want)
+			}
+		default:
+			t.Errorf("GET %s: backend was not hit", tc.request)
+		}
+	}
+}
+
+func TestQueryParametersPreserved(t *testing.T) {
+	type captured struct {
+		path  string
+		query string
+	}
+	hits := make(chan captured, 16)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits <- captured{path: r.URL.Path, query: r.URL.RawQuery}
+		fmt.Fprint(w, "ok")
+	}))
+	defer backend.Close()
+
+	gw := startGateway(t, fmt.Sprintf(
+		`{"listen":"127.0.0.1:0","routes":[
+			{"prefix":"/llm","upstream":%q,"strip_prefix":true},
+			{"prefix":"/api","upstream":%q,"strip_prefix":false}]}`,
+		backend.URL, backend.URL))
+
+	cases := []struct {
+		request   string
+		wantPath  string
+		wantQuery string
+	}{
+		{"/llm/v1/models?search=go&page=2", "/v1/models", "search=go&page=2"},
+		{"/llm/v1/models", "/v1/models", ""},
+		{"/api/items?a=1", "/api/items", "a=1"},
+	}
+	for _, tc := range cases {
+		resp, err := http.Get(gw.URL + tc.request)
+		if err != nil {
+			t.Fatalf("GET %s: %v", tc.request, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("GET %s: status = %d, want 200", tc.request, resp.StatusCode)
+		}
+		select {
+		case got := <-hits:
+			if got.path != tc.wantPath || got.query != tc.wantQuery {
+				t.Errorf("GET %s: upstream saw path %q query %q, want %q / %q",
+					tc.request, got.path, got.query, tc.wantPath, tc.wantQuery)
+			}
+		default:
+			t.Errorf("GET %s: backend was not hit", tc.request)
+		}
+	}
+}
+
+func TestAmbiguousPathsRejected(t *testing.T) {
+	hits := make(chan string, 16)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits <- r.URL.Path
+		fmt.Fprint(w, "ok")
+	}))
+	defer backend.Close()
+
+	gw := startGateway(t, fmt.Sprintf(
+		`{"listen":"127.0.0.1:0","routes":[
+			{"prefix":"/llm","upstream":%q,"strip_prefix":false},
+			{"prefix":"/asr","upstream":%q,"strip_prefix":true}]}`,
+		backend.URL, backend.URL))
+
+	rejected := []string{
+		"/llm%2Fv1/models",     // encoded separator, uppercase hex
+		"/llm%2fv1/models",     // encoded separator, lowercase hex
+		"/llm%5Ctest",          // encoded backslash
+		"/asr/%2Fetc%2Fpasswd", // encoded separators in a strip route
+		"/llm/../secret",       // literal dot segment
+		"/llm/./models",        // literal dot segment
+		"/asr/..%2Fllm/models", // dot segment plus encoded separator
+		"/llm/%2E%2E/secret",   // encoded dot segment
+		"/llm/%2e/secret",      // encoded single dot, lowercase
+	}
+	for _, path := range rejected {
+		resp, err := http.Get(gw.URL + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("GET %s: status = %d, want 400 (ambiguous path must not be routed)", path, resp.StatusCode)
+		}
+	}
+	select {
+	case p := <-hits:
+		t.Errorf("backend must not be hit for ambiguous paths, saw %q", p)
+	default:
+	}
+
+	// A double-encoded separator stays unrouted: it matches no prefix and
+	// must never reach the backend either.
+	resp, err := http.Get(gw.URL + "/llm%252Fv1/models")
+	if err != nil {
+		t.Fatalf("GET double-encoded path: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode == http.StatusOK {
+		t.Errorf("GET /llm%%252Fv1/models: status = 200, backend must not be reachable via double encoding")
+	}
+	select {
+	case p := <-hits:
+		t.Errorf("backend must not be hit for double-encoded paths, saw %q", p)
+	default:
 	}
 }
 
 func TestRunAbortsOnInvalidConfiguration(t *testing.T) {
+	dir := t.TempDir()
+	invalidPath := filepath.Join(dir, "invalid.json")
+	if err := os.WriteFile(invalidPath, []byte(`{"listen":"127.0.0.1:8080","routes":[]}`), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
 	cases := []struct {
 		name string
 		args []string
 	}{
-		{"missing upstream flag", nil},
-		{"empty upstream", []string{"--upstream", ""}},
-		{"schemeless host", []string{"--upstream", "127.0.0.1:8889"}},
-		{"wrong scheme", []string{"--upstream", "ftp://127.0.0.1:8889"}},
-		{"missing host", []string{"--upstream", "http://"}},
-		{"unparsable URL", []string{"--upstream", "http://[::1]:namedport"}},
+		{"missing config flag", nil},
+		{"empty config flag", []string{"--config", ""}},
+		{"unknown flag", []string{"--nope", "x"}},
+		{"missing config file", []string{"--config", filepath.Join(dir, "nope.json")}},
+		{"invalid config content", []string{"--config", invalidPath}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

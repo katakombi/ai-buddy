@@ -1,0 +1,15 @@
+{
+  "listen": "127.0.0.1:8080",
+  "routes": [
+    {
+      "prefix": "/llm",
+      "upstream": "http://127.0.0.1:8888",
+      "strip_prefix": false
+    },
+    {
+      "prefix": "/asr",
+      "upstream": "http://127.0.0.1:5092",
+      "strip_prefix": true
+    }
+  ]
+}
