@@ -1,0 +1,3 @@
+# Compiled binaries stay out of the repo
+/gateway
+/gateway-arm64
