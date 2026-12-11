@@ -10,15 +10,21 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 )
 
 // RouteConfig is one routing entry of the JSON configuration.
+// RequiredPrivilege is mandatory: a request must authenticate with a key
+// whose profile carries exactly this privilege (exact, case-sensitive
+// comparison; no wildcards, no implicit grants). Missing or malformed
+// values are configuration errors before the listener starts.
 type RouteConfig struct {
-	Prefix      string `json:"prefix"`
-	Upstream    string `json:"upstream"`
-	StripPrefix bool   `json:"strip_prefix"`
+	Prefix            string `json:"prefix"`
+	Upstream          string `json:"upstream"`
+	StripPrefix       bool   `json:"strip_prefix"`
+	RequiredPrivilege string `json:"required_privilege"`
 }
 
 // Config is the layout of the JSON configuration file.
@@ -101,6 +107,9 @@ func (c *Config) validate() error {
 		if _, err := parseUpstreamOrigin(rc.Upstream); err != nil {
 			return fmt.Errorf("routes[%d] (prefix %q): %w", i, rc.Prefix, err)
 		}
+		if err := validatePrivilegeName(rc.RequiredPrivilege); err != nil {
+			return fmt.Errorf("routes[%d] (prefix %q): required_privilege %w", i, rc.Prefix, err)
+		}
 	}
 	return nil
 }
@@ -138,6 +147,24 @@ func validatePrefix(p string) error {
 		if seg == "." || seg == ".." {
 			return errors.New("prefix must not contain dot segments")
 		}
+	}
+	return nil
+}
+
+// privilegeNamePattern is the allowed format of a privilege name, shared
+// between the key store's profile privileges and a route's
+// required_privilege (R14): dot-separated segments of letters, digits,
+// underscores and hyphens. Spaces, control characters, commas, wildcards
+// and empty segments are all rejected.
+var privilegeNamePattern = regexp.MustCompile(`^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$`)
+
+// validatePrivilegeName checks that a privilege name follows the allowed
+// format. The key store (profile privileges) and the route configuration
+// (required_privilege) both use it so the two files enforce the same
+// rules.
+func validatePrivilegeName(name string) error {
+	if !privilegeNamePattern.MatchString(name) {
+		return errors.New(`must match [A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)* without empty segments`)
 	}
 	return nil
 }

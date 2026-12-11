@@ -5,12 +5,14 @@
     {
       "prefix": "/llm",
       "upstream": "http://127.0.0.1:8888",
-      "strip_prefix": false
+      "strip_prefix": false,
+      "required_privilege": "service.llm"
     },
     {
       "prefix": "/asr",
       "upstream": "http://127.0.0.1:5092",
-      "strip_prefix": true
+      "strip_prefix": true,
+      "required_privilege": "service.asr"
     }
   ]
 }

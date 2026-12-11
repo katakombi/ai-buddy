@@ -12,8 +12,8 @@ func TestLoadConfigValid(t *testing.T) {
 		"listen": "127.0.0.1:8080",
 		"keys_file": "keys.json",
 		"routes": [
-			{"prefix": "/llm", "upstream": "http://127.0.0.1:8888", "strip_prefix": false},
-			{"prefix": "/asr", "upstream": "http://127.0.0.1:5092", "strip_prefix": true}
+			{"prefix": "/llm", "upstream": "http://127.0.0.1:8888", "strip_prefix": false, "required_privilege": "service.llm"},
+			{"prefix": "/asr", "upstream": "http://127.0.0.1:5092", "strip_prefix": true, "required_privilege": "service.asr"}
 		]
 	}`)
 	cfg, err := loadConfig(path)
@@ -29,16 +29,16 @@ func TestLoadConfigValid(t *testing.T) {
 	if len(cfg.Routes) != 2 {
 		t.Fatalf("routes = %d, want 2", len(cfg.Routes))
 	}
-	if cfg.Routes[0].Prefix != "/llm" || cfg.Routes[0].Upstream != "http://127.0.0.1:8888" || cfg.Routes[0].StripPrefix {
-		t.Errorf("routes[0] = %+v, want /llm -> http://127.0.0.1:8888 strip false", cfg.Routes[0])
+	if cfg.Routes[0].Prefix != "/llm" || cfg.Routes[0].Upstream != "http://127.0.0.1:8888" || cfg.Routes[0].StripPrefix || cfg.Routes[0].RequiredPrivilege != "service.llm" {
+		t.Errorf("routes[0] = %+v, want /llm -> http://127.0.0.1:8888 strip false service.llm", cfg.Routes[0])
 	}
-	if cfg.Routes[1].Prefix != "/asr" || cfg.Routes[1].Upstream != "http://127.0.0.1:5092" || !cfg.Routes[1].StripPrefix {
-		t.Errorf("routes[1] = %+v, want /asr -> http://127.0.0.1:5092 strip true", cfg.Routes[1])
+	if cfg.Routes[1].Prefix != "/asr" || cfg.Routes[1].Upstream != "http://127.0.0.1:5092" || !cfg.Routes[1].StripPrefix || cfg.Routes[1].RequiredPrivilege != "service.asr" {
+		t.Errorf("routes[1] = %+v, want /asr -> http://127.0.0.1:5092 strip true service.asr", cfg.Routes[1])
 	}
 }
 
 func TestLoadConfigInvalid(t *testing.T) {
-	const goodRoute = `{"prefix":"/api","upstream":"http://127.0.0.1:8888","strip_prefix":false}`
+	const goodRoute = `{"prefix":"/api","upstream":"http://127.0.0.1:8888","strip_prefix":false,"required_privilege":"service.test"}`
 	cases := []struct {
 		name    string
 		content string
@@ -76,6 +76,14 @@ func TestLoadConfigInvalid(t *testing.T) {
 		{"upstream with fragment", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[{"prefix":"/api","upstream":"http://127.0.0.1:8888#frag"}]}`},
 		{"upstream with base path", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[{"prefix":"/api","upstream":"http://127.0.0.1:8888/api"}]}`},
 		{"upstream missing host", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[{"prefix":"/api","upstream":"http://"}]}`},
+		{"missing required_privilege", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[{"prefix":"/api","upstream":"http://127.0.0.1:8888","strip_prefix":false}]}`},
+		{"empty required_privilege", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[{"prefix":"/api","upstream":"http://127.0.0.1:8888","strip_prefix":false,"required_privilege":""}]}`},
+		{"required_privilege with space", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[{"prefix":"/api","upstream":"http://127.0.0.1:8888","strip_prefix":false,"required_privilege":"tool time"}]}`},
+		{"required_privilege wildcard", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[{"prefix":"/api","upstream":"http://127.0.0.1:8888","strip_prefix":false,"required_privilege":"service.*"}]}`},
+		{"required_privilege leading dot", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[{"prefix":"/api","upstream":"http://127.0.0.1:8888","strip_prefix":false,"required_privilege":".service"}]}`},
+		{"required_privilege trailing dot", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[{"prefix":"/api","upstream":"http://127.0.0.1:8888","strip_prefix":false,"required_privilege":"service."}]}`},
+		{"required_privilege empty segment", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[{"prefix":"/api","upstream":"http://127.0.0.1:8888","strip_prefix":false,"required_privilege":"service..llm"}]}`},
+		{"required_privilege with comma", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[{"prefix":"/api","upstream":"http://127.0.0.1:8888","strip_prefix":false,"required_privilege":"service,llm"}]}`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -141,7 +149,7 @@ func TestParseUpstreamOrigin(t *testing.T) {
 // URL itself, which may carry credentials. url.Parse errors embed the
 // offending URL, so they must be replaced, not wrapped.
 func TestUpstreamErrorsDoNotLeakURL(t *testing.T) {
-	const goodRoute = `{"prefix":"/api","upstream":"http://127.0.0.1:8888","strip_prefix":false}`
+	const goodRoute = `{"prefix":"/api","upstream":"http://127.0.0.1:8888","strip_prefix":false,"required_privilege":"service.test"}`
 	cases := []struct {
 		name     string
 		upstream string
@@ -265,6 +273,9 @@ func TestExampleConfigIsValid(t *testing.T) {
 	for _, rc := range cfg.Routes {
 		if !strings.HasPrefix(rc.Prefix, "/") {
 			t.Errorf("config.example.json: prefix %q must start with '/'", rc.Prefix)
+		}
+		if rc.RequiredPrivilege == "" {
+			t.Errorf("config.example.json: route %q must declare a required_privilege", rc.Prefix)
 		}
 	}
 	if _, err := loadKeyStore(cfg.keysPath); err != nil {

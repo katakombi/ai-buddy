@@ -27,6 +27,12 @@ import (
 const (
 	testKey       = "gw-test-key-not-for-production"
 	secondTestKey = "gw-second-test-key-not-for-production"
+
+	// testProfileName is the profile the default test helpers assign to
+	// their keys; it carries testPrivilege, which every default test
+	// route requires, so existing forwarding tests keep working.
+	testProfileName = "test"
+	testPrivilege   = "service.test"
 )
 
 // testDigest returns the hex SHA-256 digest of a synthetic test key.
@@ -37,19 +43,29 @@ func testDigest(key string) string {
 
 // writeKeysFile writes an AI-Buddy-format key store holding SHA-256
 // digests of the given plaintext test keys into dir and returns its path.
-// With no keys it produces a valid empty store.
+// Every key is assigned to the default profile, which carries
+// testPrivilege. With no keys it produces a valid empty store.
 func writeKeysFile(t *testing.T, dir string, keys ...string) string {
 	t.Helper()
 	type entry struct {
-		Label  string `json:"label"`
-		SHA256 string `json:"sha256"`
+		Label   string `json:"label"`
+		SHA256  string `json:"sha256"`
+		Profile string `json:"profile"`
+	}
+	type profile struct {
+		Privileges []string `json:"privileges"`
 	}
 	store := struct {
-		Version int     `json:"version"`
-		Keys    []entry `json:"keys"`
-	}{Version: 1, Keys: []entry{}}
+		Version  int                `json:"version"`
+		Profiles map[string]profile `json:"profiles"`
+		Keys     []entry            `json:"keys"`
+	}{
+		Version:  1,
+		Profiles: map[string]profile{testProfileName: {Privileges: []string{testPrivilege}}},
+		Keys:     []entry{},
+	}
 	for i, key := range keys {
-		store.Keys = append(store.Keys, entry{Label: fmt.Sprintf("test-%d", i), SHA256: testDigest(key)})
+		store.Keys = append(store.Keys, entry{Label: fmt.Sprintf("test-%d", i), SHA256: testDigest(key), Profile: testProfileName})
 	}
 	data, err := json.Marshal(store)
 	if err != nil {
@@ -81,6 +97,14 @@ func startGateway(t *testing.T, routesJSON string, keys []string) *httptest.Serv
 	t.Helper()
 	dir := t.TempDir()
 	writeKeysFile(t, dir, keys...)
+	return serveGateway(t, dir, routesJSON)
+}
+
+// serveGateway loads the configuration and key store in dir (the relative
+// keys_file resolves against the config file) and serves the compiled
+// routes through an httptest server.
+func serveGateway(t *testing.T, dir, routesJSON string) *httptest.Server {
+	t.Helper()
 	cfgPath := filepath.Join(dir, "gateway.json")
 	cfgText := fmt.Sprintf(`{"listen":"127.0.0.1:0","keys_file":"keys.json","routes":%s}`, routesJSON)
 	if err := os.WriteFile(cfgPath, []byte(cfgText), 0o600); err != nil {
@@ -185,7 +209,7 @@ func TestGetWithQueryParameters(t *testing.T) {
 	defer backend.Close()
 
 	gw := startGateway(t, fmt.Sprintf(
-		`[{"prefix":"/api","upstream":%q,"strip_prefix":false}]`, backend.URL), []string{testKey})
+		`[{"prefix":"/api","upstream":%q,"strip_prefix":false,"required_privilege":"service.test"}]`, backend.URL), []string{testKey})
 	resp := getWithKey(t, gw, "/api/v1/items?search=go&page=2", testKey)
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
@@ -219,7 +243,7 @@ func TestPostJSONBody(t *testing.T) {
 	defer backend.Close()
 
 	gw := startGateway(t, fmt.Sprintf(
-		`[{"prefix":"/api","upstream":%q,"strip_prefix":false}]`, backend.URL), []string{testKey})
+		`[{"prefix":"/api","upstream":%q,"strip_prefix":false,"required_privilege":"service.test"}]`, backend.URL), []string{testKey})
 	payload := []byte(`{"name":"gateway","count":7}`)
 	req, err := http.NewRequest(http.MethodPost, gw.URL+"/api/submit", bytes.NewReader(payload))
 	if err != nil {
@@ -275,7 +299,7 @@ func TestUpstreamStatusCodePassthrough(t *testing.T) {
 			defer backend.Close()
 
 			gw := startGateway(t, fmt.Sprintf(
-				`[{"prefix":"/api","upstream":%q,"strip_prefix":false}]`, backend.URL), []string{testKey})
+				`[{"prefix":"/api","upstream":%q,"strip_prefix":false,"required_privilege":"service.test"}]`, backend.URL), []string{testKey})
 			resp := getWithKey(t, gw, "/api/probe", testKey)
 			defer resp.Body.Close()
 			body, _ := io.ReadAll(resp.Body)
@@ -299,7 +323,7 @@ func TestBinaryResponseUnchanged(t *testing.T) {
 	defer backend.Close()
 
 	gw := startGateway(t, fmt.Sprintf(
-		`[{"prefix":"/api","upstream":%q,"strip_prefix":false}]`, backend.URL), []string{testKey})
+		`[{"prefix":"/api","upstream":%q,"strip_prefix":false,"required_privilege":"service.test"}]`, backend.URL), []string{testKey})
 	resp := getWithKey(t, gw, "/api/blob", testKey)
 	defer resp.Body.Close()
 	got, _ := io.ReadAll(resp.Body)
@@ -345,7 +369,7 @@ func TestSSEFirstEventArrivesBeforeStreamEnd(t *testing.T) {
 	defer backend.Close()
 
 	gw := startGateway(t, fmt.Sprintf(
-		`[{"prefix":"/api","upstream":%q,"strip_prefix":false}]`, backend.URL), []string{testKey})
+		`[{"prefix":"/api","upstream":%q,"strip_prefix":false,"required_privilege":"service.test"}]`, backend.URL), []string{testKey})
 	req, err := http.NewRequest(http.MethodGet, gw.URL+"/api/events", nil)
 	if err != nil {
 		t.Fatalf("build request: %v", err)
@@ -414,7 +438,7 @@ func TestClientCancellationPropagatesToUpstream(t *testing.T) {
 	defer backend.Close()
 
 	gw := startGateway(t, fmt.Sprintf(
-		`[{"prefix":"/api","upstream":%q,"strip_prefix":false}]`, backend.URL), []string{testKey})
+		`[{"prefix":"/api","upstream":%q,"strip_prefix":false,"required_privilege":"service.test"}]`, backend.URL), []string{testKey})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, gw.URL+"/api/slow", nil)
@@ -458,7 +482,7 @@ func TestUnreachableUpstreamReturns502(t *testing.T) {
 	listener.Close() // nothing listens on this port anymore
 
 	gw := startGateway(t, fmt.Sprintf(
-		`[{"prefix":"/api","upstream":"http://%s","strip_prefix":false}]`, addr), []string{testKey})
+		`[{"prefix":"/api","upstream":"http://%s","strip_prefix":false,"required_privilege":"service.test"}]`, addr), []string{testKey})
 	resp := getWithKey(t, gw, "/api/anything", testKey)
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusBadGateway {
@@ -485,8 +509,8 @@ func TestRoutingToTwoBackends(t *testing.T) {
 	defer asr.Close()
 
 	gw := startGateway(t, fmt.Sprintf(
-		`[{"prefix":"/llm","upstream":%q,"strip_prefix":false},
-		   {"prefix":"/asr","upstream":%q,"strip_prefix":false}]`,
+		`[{"prefix":"/llm","upstream":%q,"strip_prefix":false,"required_privilege":"service.test"},
+		   {"prefix":"/asr","upstream":%q,"strip_prefix":false,"required_privilege":"service.test"}]`,
 		llm.URL, asr.URL), []string{testKey})
 
 	resp := getWithKey(t, gw, "/llm/v1/models", testKey)
@@ -524,7 +548,7 @@ func TestExactPrefixMatching(t *testing.T) {
 	defer backend.Close()
 
 	gw := startGateway(t, fmt.Sprintf(
-		`[{"prefix":"/llm","upstream":%q,"strip_prefix":false}]`, backend.URL), []string{testKey})
+		`[{"prefix":"/llm","upstream":%q,"strip_prefix":false,"required_privilege":"service.test"}]`, backend.URL), []string{testKey})
 
 	matching := []string{"/llm", "/llm/", "/llm/v1/models"}
 	for _, path := range matching {
@@ -572,8 +596,8 @@ func TestLongestPrefixWins(t *testing.T) {
 	// Configured shortest-first on purpose: buildRoutes must sort by
 	// prefix length so the longest match wins regardless of file order.
 	gw := startGateway(t, fmt.Sprintf(
-		`[{"prefix":"/llm","upstream":%q,"strip_prefix":false},
-		   {"prefix":"/llm/v1","upstream":%q,"strip_prefix":false}]`,
+		`[{"prefix":"/llm","upstream":%q,"strip_prefix":false,"required_privilege":"service.test"},
+		   {"prefix":"/llm/v1","upstream":%q,"strip_prefix":false,"required_privilege":"service.test"}]`,
 		backendA.URL, backendB.URL), []string{testKey})
 
 	cases := []struct {
@@ -623,7 +647,7 @@ func TestUnknownRouteReturns404(t *testing.T) {
 	// Empty key store on purpose: unknown routes must answer 404 without
 	// ever consulting the key store.
 	gw := startGateway(t, fmt.Sprintf(
-		`[{"prefix":"/llm","upstream":%q,"strip_prefix":false}]`, backend.URL), nil)
+		`[{"prefix":"/llm","upstream":%q,"strip_prefix":false,"required_privilege":"service.test"}]`, backend.URL), nil)
 
 	for _, path := range []string{"/", "/other", "/ll", "/lm/v1", "/asr"} {
 		resp := doGet(t, gw.URL+path)
@@ -644,8 +668,8 @@ func TestStripPrefix(t *testing.T) {
 	defer backend.Close()
 
 	gw := startGateway(t, fmt.Sprintf(
-		`[{"prefix":"/asr","upstream":%q,"strip_prefix":true},
-		   {"prefix":"/llm","upstream":%q,"strip_prefix":false}]`,
+		`[{"prefix":"/asr","upstream":%q,"strip_prefix":true,"required_privilege":"service.test"},
+		   {"prefix":"/llm","upstream":%q,"strip_prefix":false,"required_privilege":"service.test"}]`,
 		backend.URL, backend.URL), []string{testKey})
 
 	cases := []struct {
@@ -687,8 +711,8 @@ func TestQueryParametersPreserved(t *testing.T) {
 	defer backend.Close()
 
 	gw := startGateway(t, fmt.Sprintf(
-		`[{"prefix":"/llm","upstream":%q,"strip_prefix":true},
-		   {"prefix":"/api","upstream":%q,"strip_prefix":false}]`,
+		`[{"prefix":"/llm","upstream":%q,"strip_prefix":true,"required_privilege":"service.test"},
+		   {"prefix":"/api","upstream":%q,"strip_prefix":false,"required_privilege":"service.test"}]`,
 		backend.URL, backend.URL), []string{testKey})
 
 	cases := []struct {
@@ -727,8 +751,8 @@ func TestAmbiguousPathsRejected(t *testing.T) {
 	defer backend.Close()
 
 	gw := startGateway(t, fmt.Sprintf(
-		`[{"prefix":"/llm","upstream":%q,"strip_prefix":false},
-		   {"prefix":"/asr","upstream":%q,"strip_prefix":true}]`,
+		`[{"prefix":"/llm","upstream":%q,"strip_prefix":false,"required_privilege":"service.test"},
+		   {"prefix":"/asr","upstream":%q,"strip_prefix":true,"required_privilege":"service.test"}]`,
 		backend.URL, backend.URL), nil)
 
 	rejected := []string{
@@ -778,8 +802,8 @@ func TestOverlappingRoutesAndAmbiguousPaths(t *testing.T) {
 	// Configured shortest-first on purpose: buildRoutes must sort by
 	// prefix length so /llm/admin wins inside its subtree.
 	gw := startGateway(t, fmt.Sprintf(
-		`[{"prefix":"/llm","upstream":%q,"strip_prefix":false},
-		   {"prefix":"/llm/admin","upstream":%q,"strip_prefix":true}]`,
+		`[{"prefix":"/llm","upstream":%q,"strip_prefix":false,"required_privilege":"service.test"},
+		   {"prefix":"/llm/admin","upstream":%q,"strip_prefix":true,"required_privilege":"service.test"}]`,
 		llm.URL, admin.URL), []string{testKey})
 
 	cases := []struct {
@@ -944,7 +968,7 @@ func TestClientHeadersStrippedBeforeUpstream(t *testing.T) {
 	backendHost := strings.TrimPrefix(backend.URL, "http://")
 
 	gw := startGateway(t, fmt.Sprintf(
-		`[{"prefix":"/api","upstream":%q,"strip_prefix":false}]`, backend.URL), []string{testKey})
+		`[{"prefix":"/api","upstream":%q,"strip_prefix":false,"required_privilege":"service.test"}]`, backend.URL), []string{testKey})
 	req, err := http.NewRequest(http.MethodGet, gw.URL+"/api/v1/x", nil)
 	if err != nil {
 		t.Fatalf("build request: %v", err)
@@ -1056,7 +1080,7 @@ func TestRunAbortsOnInvalidConfiguration(t *testing.T) {
 		t.Fatalf("write config: %v", err)
 	}
 	noKeysField := filepath.Join(dir, "nokeysfield.json")
-	if err := os.WriteFile(noKeysField, []byte(`{"listen":"127.0.0.1:8080","routes":[{"prefix":"/api","upstream":"http://127.0.0.1:9","strip_prefix":false}]}`), 0o600); err != nil {
+	if err := os.WriteFile(noKeysField, []byte(`{"listen":"127.0.0.1:8080","routes":[{"prefix":"/api","upstream":"http://127.0.0.1:9","strip_prefix":false,"required_privilege":"service.test"}]}`), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 

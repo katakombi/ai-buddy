@@ -10,18 +10,19 @@
 // HTTP 400 so that they cannot bypass routing boundaries.
 //
 // Requests to configured routes authenticate against a SHA-256 key store
-// (Authorization: Bearer or X-API-Key) before being forwarded; a successful
-// match resolves the key identity together with the privileges of its
-// profile. Client forwarding headers and the credential headers are
-// removed so the external key never reaches the upstream. Missing or
-// invalid keys are answered with HTTP 401.
+// (Authorization: Bearer or X-API-Key) and are then authorized against
+// the route's required_privilege: the authenticated identity must carry
+// exactly that privilege from its profile (case-sensitive comparison, no
+// wildcards, no implicit grants). A valid key without the required
+// privilege is answered with HTTP 403 and never reaches the upstream.
+// Client forwarding headers and the credential headers are removed so
+// the external key never reaches the upstream. Missing or invalid keys
+// are answered with HTTP 401.
 //
-// This stage is intended for local testing only: no rate limiting, no
-// config hot reload, and no privilege enforcement — profiles are loaded
-// and assigned to keys, but requests are not gated by them yet. The key
-// store (keys and profiles together) is re-read every few seconds and
-// swapped atomically, so key changes apply without a restart (see
-// startKeyStoreReload).
+// This stage is intended for local testing only: no rate limiting and no
+// config hot reload. The key store (keys and profiles together) is
+// re-read every few seconds and swapped atomically, so key and privilege
+// changes apply without a restart (see startKeyStoreReload).
 package main
 
 import (
@@ -39,11 +40,13 @@ import (
 )
 
 // route is one compiled routing entry: a validated prefix bound to a
-// pre-created ReverseProxy for its upstream.
+// pre-created ReverseProxy for its upstream, plus the privilege a request
+// must hold to use it.
 type route struct {
-	prefix      string
-	stripPrefix bool
-	proxy       *httputil.ReverseProxy
+	prefix            string
+	stripPrefix       bool
+	requiredPrivilege string
+	proxy             *httputil.ReverseProxy
 }
 
 // newReverseProxy builds the reverse proxy for the given upstream origin.
@@ -76,9 +79,10 @@ func buildRoutes(cfg *Config) ([]route, error) {
 			return nil, fmt.Errorf("routes[%d]: %w", i, err)
 		}
 		routes = append(routes, route{
-			prefix:      rc.Prefix,
-			stripPrefix: rc.StripPrefix,
-			proxy:       newReverseProxy(target),
+			prefix:            rc.Prefix,
+			stripPrefix:       rc.StripPrefix,
+			requiredPrivilege: rc.RequiredPrivilege,
+			proxy:             newReverseProxy(target),
 		})
 	}
 	sort.Slice(routes, func(i, j int) bool {
@@ -178,6 +182,18 @@ func stripClientHeaders(h http.Header) {
 	}
 }
 
+// hasPrivilege reports whether privileges contains name. The comparison
+// is exact and case-sensitive; there are no wildcards and no implicit
+// grants. This is the whole authorization check of the gateway.
+func hasPrivilege(privileges []string, name string) bool {
+	for _, p := range privileges {
+		if p == name {
+			return true
+		}
+	}
+	return false
+}
+
 // newRouterHandler returns the gateway handler. The routes and their
 // ReverseProxy instances are fixed at startup; the key store is read from
 // the atomic pointer once per request, so every request authenticates
@@ -203,15 +219,20 @@ func newRouterHandler(routes []route, active *atomic.Pointer[keyStore]) http.Han
 			writeAuthError(w)
 			return
 		}
-		// The matched identity carries the key label and its profile
-		// privileges. Enforcement is a later stage; this stage only
-		// makes them available on success.
+		// The identity comes from the same store snapshot the request
+		// authenticated against; authorization never reloads the store.
 		ident, ok := store.matchKey(cred)
 		if !ok {
 			writeAuthError(w)
 			return
 		}
-		_ = ident
+		// Authorization: the identity must carry the route's required
+		// privilege. Keys without a profile carry no privileges and are
+		// denied here; rejected requests never reach the upstream.
+		if !hasPrivilege(ident.privileges, rt.requiredPrivilege) {
+			writeAuthzError(w)
+			return
+		}
 		// Forwarding metadata and the external credential must never
 		// reach the upstream.
 		stripClientHeaders(r.Header)

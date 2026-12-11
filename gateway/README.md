@@ -1,11 +1,10 @@
 <!-- pi-language: de -->
-# Gateway — Minimaler Reverse-Proxy mit Service-Routing, API-Key-Auth und Privilege-Profilen (Task 06a)
+# Gateway — Minimaler Reverse-Proxy mit Service-Routing, API-Key-Auth und Route-Autorisierung (Task 06b)
 
 Eigenständiges Go-Modul (`gateway/`) für das künftige AI-Buddy Access
 Gateway auf OpenWrt. **Entwicklungsstadium: ausschließlich für lokale
-Tests** — keine Durchsetzung von Privilegien, kein Rate Limiting, kein
-Config-Hot-Reload, keine zusätzlichen Dependencies (nur Go-
-Standardbibliothek).
+Tests** — kein Rate Limiting, kein Config-Hot-Reload, keine zusätzlichen
+Dependencies (nur Go-Standardbibliothek).
 
 Seit Task 03 wird das Upstream-Ziel über eine JSON-Konfiguration mit
 mehreren Routen gesetzt (`--config <datei>`). Seit Task 04 authentifiziert
@@ -21,9 +20,10 @@ blockierende Tests (R08). Seit Task 05 wird der Key-Store zusätzlich
 alle 5 Sekunden neu eingelesen, sodass Key-Änderungen ohne Neustart
 wirken. Seit Task 06a kann der Key-Store wiederverwendbare
 Privilege-Profile enthalten, die einem Key über das optionale Feld
-`profile` zugeordnet werden; Key-Identitäten und Privileges werden bei
-erfolgreicher Authentifizierung verfügbar, aber noch **nicht**
-durchgesetzt.
+`profile` zugeordnet werden. Seit Task 06b wird die Autorisierung
+durchgesetzt: Jede Route verlangt ein verpflichtendes
+`required_privilege`, den die authentifizierte Identität exakt
+(case-sensitiv) besitzen muss — sonst HTTP 403 ohne Upstream-Aufruf.
 
 ## Build
 
@@ -70,12 +70,14 @@ Neustart nötig.
     {
       "prefix": "/llm",
       "upstream": "http://127.0.0.1:8888",
-      "strip_prefix": false
+      "strip_prefix": false,
+      "required_privilege": "service.llm"
     },
     {
       "prefix": "/asr",
       "upstream": "http://127.0.0.1:5092",
-      "strip_prefix": true
+      "strip_prefix": true,
+      "required_privilege": "service.asr"
     }
   ]
 }
@@ -89,6 +91,7 @@ Neustart nötig.
 | `routes[].prefix` | string | Pfadpräfix, muss mit `/` beginnen |
 | `routes[].upstream` | string | HTTP(S)-Origin, z. B. `http://127.0.0.1:8888` |
 | `routes[].strip_prefix` | bool | Präfix aus dem Upstream-Pfad entfernen |
+| `routes[].required_privilege` | string | Erforderliches Privilege (verpflichtend, seit Task 06b); fehlt es, ist es leer oder ungültig → Konfigurationsfehler vor dem Listener-Start |
 
 Unbekannte Felder (auf jeder Ebene) werden abgelehnt. Lauffähige Vorlagen:
 `config.example.json` und `keys.example.json` (beide werden bei jedem
@@ -159,8 +162,11 @@ Profile sind benannte, wiederverwendbare Privilege-Listen auf oberster
 Ebene des Key-Stores (`profiles`). Pro Key ordnet das optionale Feld
 `profile` ein Profil zu. Regeln:
 
-- Privileges sind einfache, **case-sensitive** Strings; keine Wildcards,
-  keine Vererbung zwischen Profilen.
+- Privileges sind **case-sensitive** Strings im gemeinsamen Format (R14):
+  `[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*` — durch Punkte getrennte Segmente
+  aus Buchstaben, Ziffern, Unterstrichen und Bindestrichen. Leerzeichen,
+  Steuerzeichen, Kommas, Wildcards und leere Segmente werden abgelehnt.
+  Keine Wildcards, keine Vererbung zwischen Profilen.
 - Leere Privilege-Listen sind zulässig (das Profil gewährt nichts); ein
   fehlendes `privileges`-Feld entspricht einer leeren Liste.
 - Leere Privilege-Namen und exakt doppelte Privileges innerhalb eines
@@ -175,10 +181,56 @@ selben Profil teilen denselben (nie veränderten) Slice.
 - Die Validierung durchläuft die Profile in sortierter Namensreihenfolge,
 damit Fehlermeldungen deterministisch bleiben.
 
-**Task 06a durchsetzt keine Privileges** — kein Routing-Gate, keine
-Identity- oder Privilege-Header. Die Zuordnung (Key-Identität +
-Privileges) wird bei erfolgreicher Authentifizierung lediglich
-aufgelöst und steht späteren Aufgaben zur Verfügung.
+**Task 06a** löst die Zuordnung (Key-Identität + Privileges) bei
+erfolgreicher Authentifizierung lediglich auf, durchsetzt sie aber noch
+nicht; die Durchsetzung folgt mit Task 06b (Route-Autorisierung).
+Identity- oder Privilege-Header gibt es weiterhin nicht.
+
+## Route-Autorisierung (Task 06b)
+
+Jede Route verlangt ein verpflichtendes `required_privilege`. Nach
+erfolgender Authentifizierung und **vor** dem Upstream-Aufruf prüft der
+Gateway, ob die authentifizierte Identität dieses Privilege besitzt:
+
+- Exakter, **case-sensitiver** String-Vergleich gegen die Privileges des
+  Profils des Keys. Keine Wildcards, keine impliziten Berechtigungen,
+  keine Vererbung.
+- Keys ohne Profil (oder mit leerem Privilege-Liste) besitzen keine
+  Zugriffsrechte und werden abgelehnt.
+- Es wird ausschließlich die bereits authentifizierte Identität aus
+  demselben Key-Store-Snapshot verwendet — kein erneutes `active.Load()`
+  und keine zusätzliche Abfrage des Key-Stores.
+- Privilege-Namen unterliegen dem gemeinsamen Format (R14) aus den
+  Privilege-Profilen; dieselbe Validierungsfunktion prüft Key-Store und
+  Routenkonfiguration.
+
+Statusverteilung:
+
+| Situation | Antwort |
+|---|---|
+| Unbekannte Route | 404 |
+| Fehlender oder ungültiger Key | 401 |
+| Gültiger Key ohne das erforderliche Privilege | 403 |
+| Gültiger Key mit erforderlichem Privilege | normales Forwarding |
+
+HTTP 403 antwortet mit diesem Körper (ohne Challenge-Header — die
+Credential war gültig, es fehlt allein das Privilege):
+
+```json
+{
+  "error": {
+    "message": "insufficient privileges",
+    "type": "permission_error",
+    "code": "insufficient_privileges"
+  }
+}
+```
+
+Abgelehnte Requests erreichen den Upstream nie (durch Test mit
+zählendem Mock-Backend abgesichert). Bei überlappenden Präfixen
+entscheidet das längste Präfix, welches Privilege verlangt wird: ein
+Key mit dem Berechtigung des Elternpfads gelangt nicht in eine
+Unterroute, die ein anderes Privilege verlangt, und umgekehrt.
 
 ## Key-Store-Hot-Reload (Task 05)
 
@@ -204,6 +256,9 @@ Neustart:
   wenn der Worker-Goroutine tatsächlich beendet ist (done-Channel, R12);
   mehrfaches Aufrufen ist idempotent. Profile werden zusammen mit den
   Keys mit ausgetauscht.
+- Auch Privileges wirken ohne Neustart: Ein beim Reload entzogenes oder
+  erteiltes Privilege ändert ab dem nächsten Request die
+  Autorisierungsentscheidung (403 oder Forwarding).
 
 Bewusst **keine** mtime-Optimierung und **kein** Filesystem-Watcher: Das
 feste Intervall hält den Reload-Pfad identisch, ob sich etwas geändert
@@ -216,12 +271,14 @@ Unterstützt werden die bisherigen AI-Buddy-Mechanismen:
 - `Authorization: Bearer <key>` (Schema case-insensitive, RFC 7235)
 - `X-API-Key: <key>`
 
-Der SHA-256-Digest des übermittelten Keys wird gegen alle gespeicherten
-Digests mit `crypto/subtle.ConstantTimeCompare` verglichen (kein Early
-Exit; die Identitätsauflösung erfolgt erst nach diesem vollständigen
-Scan). Bei erfolgreicher Authentifizierung stehen Key-Identität (Label)
-und die Privileges des zugeordneten Profils zur Verfügung (Task 06a;
-die Durchsetzung folgt in späteren Tasks). Mehrdeutige oder widersprüchliche
+Der SHA-256-Digest des übermittelten Keys wird in einem einzigen
+vollständigen Scan mit `crypto/subtle.ConstantTimeCompare` gegen alle
+gespeicherten Digests verglichen (kein Early Exit, R13); der Index des
+Treffers wird über `subtle.ConstantTimeSelect` konstantzeitmäßig
+ermittelt. Bei erfolgreicher Authentifizierung stehen Key-Identität
+(Label) und die Privileges des zugeordneten Profils zur Verfügung
+(Task 06a); seit Task 06b prüft jede Route ihr `required_privilege`
+dagegen (siehe Route-Autorisierung). Mehrdeutige oder widersprüchliche
 Credential-Header werden abgelehnt: mehrere Header desselben Typs **oder**
 Credentials über beide Mechanismen gleichzeitig — unabhängig von ihren
 Werten (auch ein leerer Gegenpartner oder ein unbrauchbarer
@@ -245,7 +302,9 @@ HTTP 401 mit dem AI-Buddy-Standardfehler und dem Challenge-Header
 ```
 
 Unbekannte Routen liefern weiterhin HTTP 404 (Routing geschieht vor der
-Authentifizierung), mehrdeutige Pfade HTTP 400.
+Authentifizierung), mehrdeutige Pfade HTTP 400. Ein gültiger Key ohne
+das erforderliche Routen-Privilege erhält HTTP 403 (nach der
+Authentifizierung, vor dem Upstream-Aufruf).
 
 ## Credential-Schutz
 
@@ -375,6 +434,19 @@ Regressionstest prüft deterministisch, dass nach Rückkehr der
 Stop-Funktion keinerlei Reload-Aktivität mehr folgt (Reparatur der kaputten
 Datei erzeugt keine Recovery-Meldung) und dass Stop idempotent ist.
 
+Autorisierungs-Tests (Task 06b, `authz_test.go`): Zugriff mit passendem
+Privilege, Zugriff ohne erforderliches Privilege (403 mit exaktem
+Körper, ohne Challenge-Header), Key ohne Profil und Key mit leerer
+Privilege-Liste, unterschiedliche Berechtigungen für unterschiedliche
+Routen, Case-Sensitivität, überlappende Routen mit unterschiedlichen
+Privileges (längstes Präfix entscheidet), beide Credential-Mechanismen
+sowie 401 vor 403; ein zählendes Mock-Backend beweist, dass abgelehnte
+Requests den Upstream nicht erreichen. Dazu das gemeinsame
+Privilege-Format (R14) als Valid-/Invalid-Tabelle für Key-Store und
+Routenkonfiguration. In `reload_test.go` zeigt
+`TestKeyStoreReloadPrivilegeGrantAndRevoke`, dass ein Privilege per
+Hot-Reload entzogen (403) und wieder erteilt (200) werden kann.
+
 ## Verhalten
 
 - Methode, URL-Pfad, Query-Parameter und Request-Body gehen **unverändert**
@@ -387,12 +459,13 @@ Datei erzeugt keine Recovery-Meldung) und dass Stop idempotent ist.
   (Standard-Verhalten von `ReverseProxy`, in Tests verifiziert).
 - Nicht erreichbarer Upstream → HTTP 502 (Standard-`ErrorHandler`);
   mehrdeutiger Pfad → 400; keine Route → 404; fehlender/ungültiger Key →
-  401.
+  401; gültiger Key ohne das Route-Privilege → 403 (ohne
+  Upstream-Aufruf).
 
 ## Reihenfolge im Gateway-Plan
 
 Task 01 (`docs/gateway/proxy-inventory.md`) → Task 02 (Forwarding-Grundgerüst)
 → Task 03 (Service-Routing) → Task 04 (API-Key-Authentifizierung) →
 Task 04a (Review & Bugfixing R01–R08) → Task 05 (Key-Store-Hot-Reload) →
-**Task 06a (Privilege-Profile, dieses Update)** → spätere Tasks:
-Durchsetzung von Route-Privileges, Identity-Header, WireGuard.
+Task 06a (Privilege-Profile) → **Task 06b (Route-Autorisierung, dieses
+Update)** → spätere Tasks: Identity-Header, WireGuard.

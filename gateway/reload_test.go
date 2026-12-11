@@ -22,20 +22,31 @@ type labeledKey struct {
 }
 
 // writeLabeledStore writes a key store file holding SHA-256 digests of
-// the given plaintext keys under the given labels. No entries produce a
-// valid empty store.
+// the given plaintext keys under the given labels. Every key is assigned
+// to the default profile, which carries testPrivilege, so the harness
+// route (which requires testPrivilege) stays reachable. No entries
+// produce a valid empty store.
 func writeLabeledStore(t *testing.T, path string, entries ...labeledKey) {
 	t.Helper()
 	type entry struct {
-		Label  string `json:"label"`
-		SHA256 string `json:"sha256"`
+		Label   string `json:"label"`
+		SHA256  string `json:"sha256"`
+		Profile string `json:"profile"`
+	}
+	type profile struct {
+		Privileges []string `json:"privileges"`
 	}
 	store := struct {
-		Version int     `json:"version"`
-		Keys    []entry `json:"keys"`
-	}{Version: 1, Keys: []entry{}}
+		Version  int                `json:"version"`
+		Profiles map[string]profile `json:"profiles"`
+		Keys     []entry            `json:"keys"`
+	}{
+		Version:  1,
+		Profiles: map[string]profile{testProfileName: {Privileges: []string{testPrivilege}}},
+		Keys:     []entry{},
+	}
 	for _, e := range entries {
-		store.Keys = append(store.Keys, entry{Label: e.label, SHA256: testDigest(e.key)})
+		store.Keys = append(store.Keys, entry{Label: e.label, SHA256: testDigest(e.key), Profile: testProfileName})
 	}
 	data, err := json.Marshal(store)
 	if err != nil {
@@ -93,7 +104,11 @@ func startReloadHarness(t *testing.T, entries []labeledKey, interval time.Durati
 	}))
 	t.Cleanup(backend.Close)
 
-	routes, err := buildRoutes(&Config{Routes: []RouteConfig{{Prefix: "/api", Upstream: backend.URL}}})
+	routes, err := buildRoutes(&Config{Routes: []RouteConfig{{
+		Prefix:            "/api",
+		Upstream:          backend.URL,
+		RequiredPrivilege: testPrivilege,
+	}}})
 	if err != nil {
 		t.Fatalf("buildRoutes: %v", err)
 	}
@@ -293,7 +308,11 @@ func TestKeyStoreReloadDoesNotAbortInFlightRequests(t *testing.T) {
 	t.Cleanup(backend.Close) // runs after release (registered first, LIFO)
 	t.Cleanup(release)
 
-	routes, err := buildRoutes(&Config{Routes: []RouteConfig{{Prefix: "/api", Upstream: backend.URL}}})
+	routes, err := buildRoutes(&Config{Routes: []RouteConfig{{
+		Prefix:            "/api",
+		Upstream:          backend.URL,
+		RequiredPrivilege: testPrivilege,
+	}}})
 	if err != nil {
 		t.Fatalf("buildRoutes: %v", err)
 	}
@@ -455,50 +474,65 @@ func writeProfileStore(t *testing.T, path, profile string, privileges ...string)
 	}
 }
 
-// TestKeyStoreReloadProfileChange checks that changed profile privileges
-// apply atomically with the rest of the store: after a reload the
-// authenticated identity reports the new privileges, while the HTTP
-// behavior stays unchanged.
-func TestKeyStoreReloadProfileChange(t *testing.T) {
+// TestKeyStoreReloadPrivilegeGrantAndRevoke checks that privileges can
+// be granted and revoked through a hot reload: the harness route
+// requires testPrivilege, an extra privilege appears in and disappears
+// from the identity as the store changes, and revoking the route
+// privilege itself stops access with 403 until it is granted back.
+func TestKeyStoreReloadPrivilegeGrantAndRevoke(t *testing.T) {
 	h := startReloadHarness(t, []labeledKey{{"user-a", testKey}}, 0)
-	writeProfileStore(t, h.keysPath, "standard", "service.llm")
+
+	// Grant: the profile carries the route privilege plus an extra one.
+	writeProfileStore(t, h.keysPath, "standard", testPrivilege, "service.llm")
 	if err := h.reload(); err != nil {
-		t.Fatalf("reload with profiles: %v", err)
+		t.Fatalf("reload after the grant: %v", err)
 	}
 	if got := h.status(t, testKey); got != 200 {
-		t.Fatalf("status with profiles = %d, want 200", got)
+		t.Fatalf("status after the grant = %d, want 200", got)
 	}
 	ident, ok := h.active.Load().matchKey(testKey)
-	if !ok {
-		t.Fatal("the key must still match after the reload")
-	}
-	if len(ident.privileges) != 1 || ident.privileges[0] != "service.llm" {
-		t.Fatalf("privileges = %v, want [service.llm]", ident.privileges)
+	if !ok || len(ident.privileges) != 2 || ident.privileges[0] != testPrivilege || ident.privileges[1] != "service.llm" {
+		t.Fatalf("privileges after the grant = %v (ok %v), want [%s service.llm]", ident.privileges, ok, testPrivilege)
 	}
 
-	// Change the profile privileges and reload.
-	writeProfileStore(t, h.keysPath, "standard", "service.asr", "tool.time")
+	// Revoke the extra privilege: access stays, the identity shrinks.
+	writeProfileStore(t, h.keysPath, "standard", testPrivilege)
 	if err := h.reload(); err != nil {
-		t.Fatalf("reload after the privilege change: %v", err)
-	}
-	ident, ok = h.active.Load().matchKey(testKey)
-	if !ok {
-		t.Fatal("the key must still match after the reload")
-	}
-	if len(ident.privileges) != 2 || ident.privileges[0] != "service.asr" || ident.privileges[1] != "tool.time" {
-		t.Errorf("privileges = %v, want [service.asr tool.time]", ident.privileges)
+		t.Fatalf("reload after the revoke: %v", err)
 	}
 	if got := h.status(t, testKey); got != 200 {
-		t.Errorf("HTTP status after the privilege reload = %d, want 200", got)
+		t.Errorf("status after the revoke = %d, want 200", got)
+	}
+	ident, ok = h.active.Load().matchKey(testKey)
+	if !ok || len(ident.privileges) != 1 || ident.privileges[0] != testPrivilege {
+		t.Errorf("privileges after the revoke = %v (ok %v), want [%s]", ident.privileges, ok, testPrivilege)
+	}
+
+	// Revoke the route privilege itself: access must stop with 403.
+	writeProfileStore(t, h.keysPath, "standard", "service.other")
+	if err := h.reload(); err != nil {
+		t.Fatalf("reload after revoking the route privilege: %v", err)
+	}
+	if got := h.status(t, testKey); got != 403 {
+		t.Errorf("status after revoking the route privilege = %d, want 403", got)
+	}
+
+	// Grant it back: access returns.
+	writeProfileStore(t, h.keysPath, "standard", testPrivilege)
+	if err := h.reload(); err != nil {
+		t.Fatalf("reload after the re-grant: %v", err)
+	}
+	if got := h.status(t, testKey); got != 200 {
+		t.Errorf("status after the re-grant = %d, want 200", got)
 	}
 }
 
 // TestKeyStoreReloadInvalidProfileKeepsLastValidStore checks that a
 // profile configuration error during a reload keeps the last valid store
-// active: authentication and its privileges stay unchanged.
+// active: authentication, its privileges and access stay unchanged.
 func TestKeyStoreReloadInvalidProfileKeepsLastValidStore(t *testing.T) {
 	h := startReloadHarness(t, []labeledKey{{"user-a", testKey}}, 0)
-	writeProfileStore(t, h.keysPath, "standard", "service.llm")
+	writeProfileStore(t, h.keysPath, "standard", testPrivilege, "service.llm")
 	if err := h.reload(); err != nil {
 		t.Fatalf("initial profile reload: %v", err)
 	}
@@ -516,7 +550,8 @@ func TestKeyStoreReloadInvalidProfileKeepsLastValidStore(t *testing.T) {
 
 	// The last valid store is still active, unchanged.
 	ident, ok := h.active.Load().matchKey(testKey)
-	if !ok || ident.label != "user-a" || len(ident.privileges) != 1 || ident.privileges[0] != "service.llm" {
+	if !ok || ident.label != "user-a" || len(ident.privileges) != 2 ||
+		ident.privileges[0] != testPrivilege || ident.privileges[1] != "service.llm" {
 		t.Errorf("the last valid store must stay active, got (%+v, %v)", ident, ok)
 	}
 	if got := h.status(t, testKey); got != 200 {

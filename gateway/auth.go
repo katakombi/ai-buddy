@@ -81,14 +81,14 @@ type keyEntry struct {
 // digests are accepted: any "value" field (including an empty string or
 // null), malformed digests, empty or duplicated labels and duplicated
 // digests are errors. Profiles are validated before the keys that
-// reference them: empty profile names, empty or duplicated privilege
-// names within one profile, and references to unknown profiles are
-// errors; privilege lists may be empty and privilege names are compared
-// case-sensitively. Profiles and keys are loaded, validated and swapped
-// together as one immutable store. An empty but valid store ("keys": [])
-// is allowed and denies every request; a missing or invalid store fails
-// closed. Errors are returned before the listener starts, so an invalid
-// store aborts the program.
+// reference them: empty profile names, privilege names outside the shared
+// format, duplicated privilege names within one profile, and references
+// to unknown profiles are errors; privilege lists may be empty and
+// privilege names are compared case-sensitively. Profiles and keys are
+// loaded, validated and swapped together as one immutable store. An empty
+// but valid store ("keys": []) is allowed and denies every request; a
+// missing or invalid store fails closed. Errors are returned before the
+// listener starts, so an invalid store aborts the program.
 func loadKeyStore(path string) (*keyStore, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -132,8 +132,10 @@ func loadKeyStore(path string) (*keyStore, error) {
 		seen := make(map[string]bool, len(def.Privileges))
 		privileges := make([]string, 0, len(def.Privileges))
 		for j, priv := range def.Privileges {
-			if priv == "" {
-				return nil, fmt.Errorf("keys file %s: profiles.%s.privileges[%d] is empty", path, name, j)
+			// Privilege names follow the shared format (R14): the same
+			// rules a route's required_privilege must satisfy.
+			if err := validatePrivilegeName(priv); err != nil {
+				return nil, fmt.Errorf("keys file %s: profiles.%s.privileges[%d] is invalid: %w", path, name, j, err)
 			}
 			// Privileges are case-sensitive, so duplicates are exact
 			// repeats only; the same name in another profile is fine.
@@ -260,31 +262,29 @@ func parseDigest(s string) ([]byte, error) {
 }
 
 // matchKey reports the identity of the key that matches the candidate.
-// The digest of the candidate is compared against every stored digest
-// without early exit and in constant time, so neither a match nor its
-// position leaks through timing; the identity is resolved only after that
-// full scan, which is what decides acceptance. An empty store matches
+// The digest of the candidate is compared against every stored digest in
+// one full scan without early exit and in constant time; subtle.
+// ConstantTimeSelect tracks the index of the matching entry, so neither a
+// match nor its position leaks through timing. An empty store matches
 // nothing and denies every request.
 func (s *keyStore) matchKey(key string) (storedKey, bool) {
 	if s == nil {
 		return storedKey{}, false
 	}
 	sum := sha256.Sum256([]byte(key))
+	idx := -1
 	match := 0
-	for _, entry := range s.entries {
-		match |= subtle.ConstantTimeCompare(sum[:], entry.digest)
+	for i, entry := range s.entries {
+		eq := subtle.ConstantTimeCompare(sum[:], entry.digest)
+		// Select the candidate index in constant time: idx becomes i
+		// exactly when the digest compares equal, otherwise it is kept.
+		idx = subtle.ConstantTimeSelect(eq, i, idx)
+		match |= eq
 	}
 	if match != 1 {
 		return storedKey{}, false
 	}
-	// Digests are unique, so exactly one entry can match; this second
-	// scan only resolves the identity after the decision is made.
-	for _, entry := range s.entries {
-		if subtle.ConstantTimeCompare(sum[:], entry.digest) == 1 {
-			return entry, true
-		}
-	}
-	return storedKey{}, false // unreachable: match == 1 implies a hit
+	return s.entries[idx], true
 }
 
 const bearerScheme = "Bearer"
@@ -377,6 +377,27 @@ func writeAuthError(w http.ResponseWriter) {
 	if err != nil {
 		// Unreachable with fixed strings; keep the response well-formed.
 		fmt.Fprint(w, `{"error":{"message":"missing or unknown api key","type":"invalid_request_error","code":"invalid_api_key"}}`)
+		return
+	}
+	w.Write(body)
+}
+
+// writeAuthzError answers HTTP 403 with the standard privilege error
+// body. It carries no challenge header: the credential was valid, the
+// identity simply lacks the route's required privilege.
+func writeAuthzError(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusForbidden)
+	body, err := json.Marshal(authErrorResponse{
+		Error: authErrorDetail{
+			Message: "insufficient privileges",
+			Type:    "permission_error",
+			Code:    "insufficient_privileges",
+		},
+	})
+	if err != nil {
+		// Unreachable with fixed strings; keep the response well-formed.
+		fmt.Fprint(w, `{"error":{"message":"insufficient privileges","type":"permission_error","code":"insufficient_privileges"}}`)
 		return
 	}
 	w.Write(body)

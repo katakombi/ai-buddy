@@ -258,7 +258,7 @@ func TestParseDigest(t *testing.T) {
 func TestKeysFilePathResolution(t *testing.T) {
 	dir := t.TempDir()
 	writeKeysFile(t, dir, testKey)
-	routes := `[{"prefix":"/api","upstream":"http://127.0.0.1:9","strip_prefix":false}]`
+	routes := `[{"prefix":"/api","upstream":"http://127.0.0.1:9","strip_prefix":false,"required_privilege":"service.test"}]`
 
 	relCfg := filepath.Join(dir, "gateway.json")
 	if err := os.WriteFile(relCfg, []byte(fmt.Sprintf(
@@ -425,7 +425,7 @@ func TestValidBearerKeyAuthenticates(t *testing.T) {
 	hits := make(chan string, 4)
 	backend := authBackend(t, hits)
 	gw := startGateway(t, fmt.Sprintf(
-		`[{"prefix":"/api","upstream":%q,"strip_prefix":false}]`, backend.URL), []string{testKey})
+		`[{"prefix":"/api","upstream":%q,"strip_prefix":false,"required_privilege":"service.test"}]`, backend.URL), []string{testKey})
 
 	resp := getWithKey(t, gw, "/api/x", testKey)
 	defer resp.Body.Close()
@@ -442,7 +442,7 @@ func TestValidAPIKeyHeaderAuthenticates(t *testing.T) {
 	hits := make(chan string, 4)
 	backend := authBackend(t, hits)
 	gw := startGateway(t, fmt.Sprintf(
-		`[{"prefix":"/api","upstream":%q,"strip_prefix":false}]`, backend.URL), []string{testKey})
+		`[{"prefix":"/api","upstream":%q,"strip_prefix":false,"required_privilege":"service.test"}]`, backend.URL), []string{testKey})
 
 	req, err := http.NewRequest(http.MethodGet, gw.URL+"/api/x", nil)
 	if err != nil {
@@ -466,7 +466,7 @@ func TestAnyStoreKeyAuthenticates(t *testing.T) {
 	hits := make(chan string, 4)
 	backend := authBackend(t, hits)
 	gw := startGateway(t, fmt.Sprintf(
-		`[{"prefix":"/api","upstream":%q,"strip_prefix":false}]`, backend.URL),
+		`[{"prefix":"/api","upstream":%q,"strip_prefix":false,"required_privilege":"service.test"}]`, backend.URL),
 		[]string{testKey, secondTestKey})
 
 	for _, key := range []string{testKey, secondTestKey} {
@@ -483,7 +483,7 @@ func TestMissingKeyRejected(t *testing.T) {
 	hits := make(chan string, 4)
 	backend := authBackend(t, hits)
 	gw := startGateway(t, fmt.Sprintf(
-		`[{"prefix":"/api","upstream":%q,"strip_prefix":false}]`, backend.URL), []string{testKey})
+		`[{"prefix":"/api","upstream":%q,"strip_prefix":false,"required_privilege":"service.test"}]`, backend.URL), []string{testKey})
 
 	resp, err := http.Get(gw.URL + "/api/x")
 	if err != nil {
@@ -509,7 +509,7 @@ func TestWrongKeyRejected(t *testing.T) {
 	hits := make(chan string, 4)
 	backend := authBackend(t, hits)
 	gw := startGateway(t, fmt.Sprintf(
-		`[{"prefix":"/api","upstream":%q,"strip_prefix":false}]`, backend.URL), []string{testKey})
+		`[{"prefix":"/api","upstream":%q,"strip_prefix":false,"required_privilege":"service.test"}]`, backend.URL), []string{testKey})
 
 	resp := getWithKey(t, gw, "/api/x", "gw-definitely-wrong-key")
 	defer resp.Body.Close()
@@ -563,7 +563,7 @@ func TestAmbiguousCredentialHeadersRejected(t *testing.T) {
 			hits := make(chan string, 4)
 			backend := authBackend(t, hits)
 			gw := startGateway(t, fmt.Sprintf(
-				`[{"prefix":"/api","upstream":%q,"strip_prefix":false}]`, backend.URL),
+				`[{"prefix":"/api","upstream":%q,"strip_prefix":false,"required_privilege":"service.test"}]`, backend.URL),
 				[]string{testKey, secondTestKey})
 
 			req, err := http.NewRequest(http.MethodGet, gw.URL+"/api/x", nil)
@@ -588,7 +588,7 @@ func TestEmptyKeyStoreRejectsAll(t *testing.T) {
 	hits := make(chan string, 4)
 	backend := authBackend(t, hits)
 	gw := startGateway(t, fmt.Sprintf(
-		`[{"prefix":"/api","upstream":%q,"strip_prefix":false}]`, backend.URL), nil)
+		`[{"prefix":"/api","upstream":%q,"strip_prefix":false,"required_privilege":"service.test"}]`, backend.URL), nil)
 
 	resp := getWithKey(t, gw, "/api/x", testKey)
 	resp.Body.Close()
@@ -632,8 +632,8 @@ func TestCredentialHeadersStrippedBeforeUpstream(t *testing.T) {
 	defer backend.Close()
 
 	gw := startGateway(t, fmt.Sprintf(
-		`[{"prefix":"/api","upstream":%q,"strip_prefix":false},
-		   {"prefix":"/asr","upstream":%q,"strip_prefix":true}]`,
+		`[{"prefix":"/api","upstream":%q,"strip_prefix":false,"required_privilege":"service.test"},
+		   {"prefix":"/asr","upstream":%q,"strip_prefix":true,"required_privilege":"service.test"}]`,
 		backend.URL, backend.URL), []string{testKey})
 
 	// Bearer credential on a plain route.
@@ -689,7 +689,7 @@ func TestCredentialHeadersStrippedBeforeUpstream(t *testing.T) {
 // invalid key store stops the program before the listener starts.
 func TestRunAbortsOnMissingOrInvalidKeyStore(t *testing.T) {
 	dir := t.TempDir()
-	routes := `[{"prefix":"/api","upstream":"http://127.0.0.1:9","strip_prefix":false}]`
+	routes := `[{"prefix":"/api","upstream":"http://127.0.0.1:9","strip_prefix":false,"required_privilege":"service.test"}]`
 	writeCfg := func(name, keysFile string) string {
 		path := filepath.Join(dir, name)
 		cfg := fmt.Sprintf(`{"listen":"127.0.0.1:0","keys_file":%q,"routes":%s}`, keysFile, routes)
