@@ -7,7 +7,9 @@
         "service.llm",
         "service.asr",
         "tool.time"
-      ]
+      ],
+      "weight": 5,
+      "fair_share_per_ip": true
     }
   },
   "keys": [

@@ -1,5 +1,5 @@
 <!-- pi-language: de -->
-# Gateway — Minimaler Reverse-Proxy mit Service-Routing, API-Key-Auth, Route-Autorisierung, Authorization-Context und vertrauenswürdiger Client-IP (Task 08)
+# Gateway — Minimaler Reverse-Proxy mit Service-Routing, API-Key-Auth, Route-Autorisierung, Authorization-Context, Client-IP und Ressourcenpools (Task 09)
 
 Eigenständiges Go-Modul (`gateway/`) für das künftige AI-Buddy Access
 Gateway auf OpenWrt. **Entwicklungsstadium: ausschließlich für lokale
@@ -29,7 +29,10 @@ Requests zusätzlich einen vertrauenswürdigen Authorization-Context als
 interne `X-AI-Buddy-*`-Header (siehe eigener Abschnitt). Seit Task 08
 ermittelt der Gateway zusätzlich die vertrauenswürdige Client-IP
 (unmittelbarer Absender oder, bei vertrauenswürdigen Proxys, `X-Real-IP`)
-und gibt sie als `X-AI-Buddy-Client-IP` an den Upstream weiter.
+und gibt sie als `X-AI-Buddy-Client-IP` an den Upstream weiter. Seit Task 09
+gattern Routen optional benannte Ressourcenpools mit Token-Bucket-Kapazität
+und können Key-Store-Profile relative Gewichte (`weight`) tragen (siehe
+eigener Abschnitt).
 
 ## Build
 
@@ -77,18 +80,32 @@ Neustart nötig.
       "prefix": "/llm",
       "upstream": "http://127.0.0.1:8888",
       "strip_prefix": false,
-      "required_privilege": "service.llm"
+      "required_privilege": "service.llm",
+      "resource_pool": "dialog"
     },
     {
       "prefix": "/asr",
       "upstream": "http://127.0.0.1:5092",
       "strip_prefix": true,
-      "required_privilege": "service.asr"
+      "required_privilege": "service.asr",
+      "resource_pool": "orchestrator"
     }
   ],
   "trusted_proxies": [
     "10.10.0.2/32"
-  ]
+  ],
+  "resource_pools": {
+    "dialog": {
+      "requests_per_minute": 20,
+      "burst": 2,
+      "max_concurrent": 2
+    },
+    "orchestrator": {
+      "requests_per_minute": 30,
+      "burst": 2,
+      "max_concurrent": 2
+    }
+  }
 }
 ```
 
@@ -102,6 +119,8 @@ Neustart nötig.
 | `routes[].strip_prefix` | bool | Präfix aus dem Upstream-Pfad entfernen |
 | `routes[].required_privilege` | string | Erforderliches Privilege (verpflichtend, seit Task 06b); fehlt es, ist es leer oder ungültig → Konfigurationsfehler vor dem Listener-Start |
 | `trusted_proxies` | array | optionale CIDR-Liste vertrauenswürdiger Proxys (seit Task 08); ungültige CIDRs → Konfigurationsfehler vor dem Listener-Start; fehlende oder leere Liste bedeutet: kein vertrauenswürdiger Proxy |
+| `routes[].resource_pool` | string | optionaler Name eines `resource_pools`-Eintrags (seit Task 09); unbekannter Name → Konfigurationsfehler; ohne Pool bleibt die Route unbegrenzt |
+| `resource_pools` | object | optionale Map Name → Kapazität (seit Task 09); `requests_per_minute` (Auffüllrate, 0 = unbegrenzt), `burst` (max. Kapazität, positiv wenn Rate-Limit aktiv), `max_concurrent` (geplante Parallelität, hier nur validiert/gespeichert, 0 = unbegrenzt); negative Werte → Konfigurationsfehler |
 
 Unbekannte Felder (auf jeder Ebene) werden abgelehnt. Lauffähige Vorlagen:
 `config.example.json` und `keys.example.json` (beide werden bei jedem
@@ -122,7 +141,9 @@ SHA-256 beschränkten Variante, ergänzt um Privilege-Profile:
         "service.llm",
         "service.asr",
         "tool.time"
-      ]
+      ],
+      "weight": 5,
+      "fair_share_per_ip": true
     }
   },
   "keys": [
@@ -324,6 +345,47 @@ sonst kann er die von ihm gemeldete Client-IP nicht von einem
 forgten Wert unterscheiden. Nur Proxys in `trusted_proxies` dürfen
 `X-Real-IP` setzten; alle anderen Absender werden aus ihrer
 unmittelbaren IP bestimmt, unabhängig von ihren Headern.
+
+## Ressourcenpools & Profilgewichte (Task 09)
+
+Grundlage für eine spätere dynamische, gewichtete Ressourcenverteilung.
+
+**Ressourcenpools** (Gateway-Konfiguration): Routen referenzieren über das
+optionale Feld `resource_pool` einen benannten Pool; mehrere Routen können
+denselben Pool verwenden und teilen sich dann denselben Token-Bucket. Jeder
+Pool besitzt einen unabhängigen Kapazitätszustand. Routen ohne Pool bleiben
+unbegrenzt. Unbekannte Pool-Referenzen sind Konfigurationsfehler vor dem
+Listener-Start.
+
+**Token Bucket** pro Pool (nebenläufig sicher, ohne Hintergrund-Worker):
+
+- Kontinuierliche Auffüllung mit `requests_per_minute` Tokens/Minute,
+  anhand verstrichener Zeit (lazy bei jedem Aufruf), initial vollständig
+  gefüllt bis `burst`.
+- Ein zugelassener Request kostet einen Token; keine Akkumulation oberhalb
+  von `burst`.
+- `requests_per_minute: 0` bedeutet unbegrenzt — solche Pools erhalten gar
+  keinen Bucket. `max_concurrent` wird in Task 09 nur validiert und
+  gespeichert (0 = unbegrenzt); negative Werte sind Konfigurationsfehler.
+- Die Prüfung erfolgt nach Authentifizierung, Autorisierung und
+  Client-IP-Ermittlung unmittelbar vor dem Upstream-Aufruf: ungültige oder
+  nicht autorisierte Requests verbrauchen keine Tokens.
+- Bei erschöpftem Bucket: **HTTP 429** mit statischer JSON-Fehlerantwort
+  `{"error":{"message":"rate limit exceeded","type":"rate_limit_error","code":"rate_limit_exceeded"}}`
+  und `Retry-After` als aufgerundete Anzahl Sekunden bis zum nächsten
+  verfügbaren Token; kein Upstream-Aufruf.
+- Der Bucket-Zustand lebt mit den Routen und wird durch Key-Store-Reloads
+  **nie** zurückgesetzt (testabgesichert).
+
+**Profilgewichte** (Key-Store-Profile): optionale Felder `weight` (relatives
+Gewicht, Wertebereich 1–100, **keine** Prozentangabe und **kein** festes
+Rate Limit; fehlendes Gewicht entspricht 1, explizite 0 ist ungültig) und
+`fair_share_per_ip` (optional, Standard `false`). Beide werden analog zu den
+Privileges beim Laden aufgelöst, über den bestehenden atomaren Hot-Reload
+ausgetauscht und sind mit dem geladenen Store unveränderlich; Keys desselben
+Profils bleiben eigenständige Identitäten. Die Gewichte werden erst in
+Task 10 zur Ressourcenverteilung verwendet — in Task 09 werden sie nur
+validiert, aufgelöst und über den Key-Store bereitgestellt.
 
 ## Key-Store-Hot-Reload (Task 05)
 
@@ -571,6 +633,19 @@ Client-IP-Prüfung (401), CIDR-Parsing der Konfiguration
 (`TestTrustedProxiesConfigParsing`) sowie gültige/ungültige
 `trusted_proxies`-Zeilen in `config_test.go`.
 
+Ressourcenpools-Tests (Task 09, `pool_test.go`): Bucket-Lebenszyklus mit
+expliziten Zeitwerten über eine injizierbare Uhr statt Sleeps (initial
+voll, Verbrauch, Auffüllung, Burst-Obergrenze, Retry-After-Aufrundung),
+unabhängige Bucket-Zustände, nebenläufige Zugriffe auf denselben Bucket
+(exakt Burst-Zulassungen unter `-race`); HTTP-Verhalten mit 429 +
+`Retry-After` + statischem JSON-Körper, gemeinsamem Bucket mehrerer Routen
+desselben Pools, unabhängigen Pools, unbegrenzten Routen ohne Pool, 401/403
+ohne Token-Verbrauch und Bucket-Erhalt über einen Key-Store-Reload hinweg.
+Profilgewichte: Auflösungstest (gültig, fehlend, `null`, Randwerte 1/100,
+Key ohne Profil) plus Ungültig-Tabelle (0, 101, negativ, Bruch, Nicht-Zahl,
+Nicht-Boolean) in `auth_test.go` und Gewichtwechsel per Hot-Reload in
+`reload_test.go`; Pool-/R17-Konfigurationszeilen in `config_test.go`.
+
 ## Verhalten
 
 - Methode, URL-Pfad, Query-Parameter und Request-Body gehen **unverändert**
@@ -593,6 +668,9 @@ Client-IP-Prüfung (401), CIDR-Parsing der Konfiguration
   ermittelt (unmittelbarer Absender oder `X-Real-IP` eines
   vertrauenswürdigen Proxys); fehlendes/mehrfaches/ungültiges
   `X-Real-IP` → 400 ohne Upstream-Aufruf.
+- Pools mit Token-Bucket werden nach Auth/Authz/Client-IP unmittelbar vor
+dem Upstream geprüft; erschöpfter Bucket → 429 mit `Retry-After`, abgelehnte
+  Requests verbrauchen keine Tokens und erreichen den Upstream nicht.
 
 ## Reihenfolge im Gateway-Plan
 
@@ -600,6 +678,6 @@ Task 01 (`docs/gateway/proxy-inventory.md`) → Task 02 (Forwarding-Grundgerüst
 → Task 03 (Service-Routing) → Task 04 (API-Key-Authentifizierung) →
 Task 04a (Review & Bugfixing R01–R08) → Task 05 (Key-Store-Hot-Reload) →
 Task 06a (Privilege-Profile) → Task 06b (Route-Autorisierung) →
-Task 07 (Authorization-Context) →
-**Task 08 (Vertrauenswürdige Client-IP, dieses Update)** → spätere
-Tasks: Rate Limiting, WireGuard.
+Task 07 (Authorization-Context) → Task 08 (Vertrauenswürdige Client-IP) →
+**Task 09 (Ressourcenpools & Kapazitätsverwaltung, dieses Update)** →
+spätere Tasks: gewichtete Ressourcenverteilung, WireGuard.

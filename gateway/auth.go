@@ -28,14 +28,18 @@ type keyStore struct {
 
 // storedKey is one accepted API key in memory: its label (metadata only,
 // never sent to clients), the decoded SHA-256 digest of the plaintext,
-// and the privileges resolved from its profile. Keys without a profile
-// carry no privileges. The privilege slice is built once at load time and
-// never mutated afterwards, so a loaded store stays immutable even when
-// several keys share one profile.
+// the privileges and the resource weights resolved from its profile. Keys
+// without a profile carry no privileges and use the default weight 1. The
+// privilege slice and the weights are built once at load time and never
+// mutated afterwards, so a loaded store stays immutable even when several
+// keys share one profile; keys of the same profile remain distinct
+// identities.
 type storedKey struct {
-	label      string
-	digest     []byte
-	privileges []string
+	label          string
+	digest         []byte
+	privileges     []string
+	weight         int
+	fairSharePerIP bool
 }
 
 // keysFile mirrors the AI-Buddy key store format, limited to SHA-256
@@ -51,11 +55,26 @@ type keysFile struct {
 }
 
 // profileDef is the file representation of one privilege profile: a flat
-// list of plain, case-sensitive privilege names. There are no wildcards
-// and no inheritance between profiles. An empty or missing privilege list
-// is a valid profile that grants nothing.
+// list of plain, case-sensitive privilege names plus the optional resource
+// settings. There are no wildcards and no inheritance between profiles. An
+// empty or missing privilege list is a valid profile that grants nothing.
+// Weight is a relative weight (1..100, not a percentage and not a fixed
+// rate limit); a missing weight means 1 and an explicit 0 is invalid. It
+// is used by the later resource distribution task. FairSharePerIP is
+// optional and defaults to false.
 type profileDef struct {
-	Privileges []string `json:"privileges"`
+	Privileges     []string `json:"privileges"`
+	Weight         *int     `json:"weight"`
+	FairSharePerIP bool     `json:"fair_share_per_ip"`
+}
+
+// resolvedProfile is the in-memory form of one profile: the validated
+// privilege list plus the resolved resource settings. A missing weight
+// resolves to 1; fair_share_per_ip defaults to false.
+type resolvedProfile struct {
+	privileges     []string
+	weight         int
+	fairSharePerIP bool
 }
 
 // keyEntry is one entry of the key store. Value is kept as raw JSON only
@@ -85,10 +104,11 @@ type keyEntry struct {
 // [A-Za-z0-9_-]+ because they travel verbatim in the
 // X-AI-Buddy-Principal header. Profiles are validated before the keys that
 // reference them: empty profile names, privilege names outside the shared
-// format, duplicated privilege names within one profile, and references
-// to unknown profiles are errors; privilege lists may be empty and
-// privilege names are compared case-sensitively. Profiles and keys are
-// loaded, validated and swapped together as one immutable store. An empty
+// format, duplicated privilege names within one profile, profile weights
+// outside 1..100, and references to unknown profiles are errors; privilege
+// lists may be empty and privilege names are compared case-sensitively.
+// Profiles and keys are loaded, validated and swapped together as one
+// immutable store. An empty
 // but valid store ("keys": []) is allowed and denies every request; a
 // missing or invalid store fails closed. Errors are returned before the
 // listener starts, so an invalid store aborts the program.
@@ -121,7 +141,7 @@ func loadKeyStore(path string) (*keyStore, error) {
 	}
 	// Profiles are validated before the keys that reference them. Names
 	// are visited in sorted order so error messages stay deterministic.
-	profiles := make(map[string][]string, len(kf.Profiles))
+	profiles := make(map[string]resolvedProfile, len(kf.Profiles))
 	names := make([]string, 0, len(kf.Profiles))
 	for name := range kf.Profiles {
 		names = append(names, name)
@@ -132,6 +152,16 @@ func loadKeyStore(path string) (*keyStore, error) {
 			return nil, fmt.Errorf("keys file %s: profiles contains an empty profile name", path)
 		}
 		def := kf.Profiles[name]
+		// Weight is a relative weight in 1..100; a missing weight
+		// resolves to 1, an explicit 0 (or any other out-of-range
+		// value) is invalid.
+		weight := 1
+		if def.Weight != nil {
+			if *def.Weight < 1 || *def.Weight > 100 {
+				return nil, fmt.Errorf("keys file %s: profiles.%s.weight %d is outside the allowed range 1..100", path, name, *def.Weight)
+			}
+			weight = *def.Weight
+		}
 		seen := make(map[string]bool, len(def.Privileges))
 		privileges := make([]string, 0, len(def.Privileges))
 		for j, priv := range def.Privileges {
@@ -148,7 +178,7 @@ func loadKeyStore(path string) (*keyStore, error) {
 			seen[priv] = true
 			privileges = append(privileges, priv)
 		}
-		profiles[name] = privileges
+		profiles[name] = resolvedProfile{privileges: privileges, weight: weight, fairSharePerIP: def.FairSharePerIP}
 	}
 	store := &keyStore{entries: make([]storedKey, 0, len(*kf.Keys))}
 	labels := make(map[string]int, len(*kf.Keys))
@@ -176,16 +206,26 @@ func loadKeyStore(path string) (*keyStore, error) {
 		}
 		digests[hexDigest] = i
 		// Resolve the optional profile reference. Keys without a profile
-		// stay valid and simply carry no privileges.
+		// stay valid, carry no privileges and use the default weight 1.
 		var privileges []string
+		weight := 1
+		var fairSharePerIP bool
 		if entry.Profile != "" {
-			var known bool
-			privileges, known = profiles[entry.Profile]
+			prof, known := profiles[entry.Profile]
 			if !known {
 				return nil, fmt.Errorf("keys file %s: keys[%d] (label %q) references unknown profile %q", path, i, entry.Label, entry.Profile)
 			}
+			privileges = prof.privileges
+			weight = prof.weight
+			fairSharePerIP = prof.fairSharePerIP
 		}
-		store.entries = append(store.entries, storedKey{label: entry.Label, digest: digest, privileges: privileges})
+		store.entries = append(store.entries, storedKey{
+			label:          entry.Label,
+			digest:         digest,
+			privileges:     privileges,
+			weight:         weight,
+			fairSharePerIP: fairSharePerIP,
+		})
 	}
 	return store, nil
 }

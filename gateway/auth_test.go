@@ -225,6 +225,12 @@ func TestLoadKeyStoreProfilesInvalid(t *testing.T) {
 		{"profiles not an object", `{"version":1,"keys":[],"profiles":[]}`},
 		{"profile entry not an object", `{"version":1,"keys":[],"profiles":{"standard":[]}}`},
 		{"duplicate profile names", `{"version":1,"keys":[],"profiles":{"standard":{"privileges":[]},"standard":{"privileges":["tool.time"]}}}`},
+		{"weight zero", `{"version":1,"keys":[],"profiles":{"standard":{"privileges":[],"weight":0}}}`},
+		{"weight above 100", `{"version":1,"keys":[],"profiles":{"standard":{"privileges":[],"weight":101}}}`},
+		{"weight negative", `{"version":1,"keys":[],"profiles":{"standard":{"privileges":[],"weight":-1}}}`},
+		{"weight fractional", `{"version":1,"keys":[],"profiles":{"standard":{"privileges":[],"weight":2.5}}}`},
+		{"weight not a number", `{"version":1,"keys":[],"profiles":{"standard":{"privileges":[],"weight":"five"}}}`},
+		{"fair_share_per_ip not a boolean", `{"version":1,"keys":[],"profiles":{"standard":{"privileges":[],"fair_share_per_ip":"yes"}}}`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -232,6 +238,59 @@ func TestLoadKeyStoreProfilesInvalid(t *testing.T) {
 				t.Fatalf("loadKeyStore accepted an invalid key store:\n%s", tc.content)
 			}
 		})
+	}
+}
+
+// TestLoadKeyStoreProfileWeights verifies the profile weight resolution:
+// weight is a relative value in 1..100, a missing weight (or an explicit
+// null) resolves to 1, fair_share_per_ip defaults to false, and keys
+// without a profile use the default weight 1. The weights are resolved at
+// load time and travel with the immutable store; the boundary values 1 and
+// 100 are valid.
+func TestLoadKeyStoreProfileWeights(t *testing.T) {
+	content := fmt.Sprintf(`{"version":1,"profiles":{
+			"heavy":{"privileges":["service.llm"],"weight":5,"fair_share_per_ip":true},
+			"plain":{"privileges":["service.llm"]},
+			"nullweight":{"privileges":["service.llm"],"weight":null},
+			"minw":{"privileges":["service.llm"],"weight":1},
+			"maxw":{"privileges":["service.llm"],"weight":100}
+		},"keys":[
+			{"label":"k-heavy","sha256":%q,"profile":"heavy"},
+			{"label":"k-plain","sha256":%q,"profile":"plain"},
+			{"label":"k-null","sha256":%q,"profile":"nullweight"},
+			{"label":"k-min","sha256":%q,"profile":"minw"},
+			{"label":"k-max","sha256":%q,"profile":"maxw"},
+			{"label":"k-bare","sha256":%q}
+		]}`,
+		testDigest("key-heavy"), testDigest("key-plain"), testDigest("key-null"),
+		testDigest("key-min"), testDigest("key-max"), testDigest("key-bare"))
+	store, err := loadKeyStore(writeKeysFileText(t, content))
+	if err != nil {
+		t.Fatalf("loadKeyStore: %v", err)
+	}
+	cases := []struct {
+		key           string
+		wantWeight    int
+		wantFairShare bool
+	}{
+		{"key-heavy", 5, true},
+		{"key-plain", 1, false},
+		{"key-null", 1, false},
+		{"key-min", 1, false},
+		{"key-max", 100, false},
+		{"key-bare", 1, false},
+	}
+	for _, tc := range cases {
+		ident, ok := store.matchKey(tc.key)
+		if !ok {
+			t.Fatalf("%s: matchKey denied a valid key", tc.key)
+		}
+		if ident.weight != tc.wantWeight {
+			t.Errorf("%s: weight = %d, want %d", tc.key, ident.weight, tc.wantWeight)
+		}
+		if ident.fairSharePerIP != tc.wantFairShare {
+			t.Errorf("%s: fairSharePerIP = %v, want %v", tc.key, ident.fairSharePerIP, tc.wantFairShare)
+		}
 	}
 }
 

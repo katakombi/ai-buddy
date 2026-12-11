@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -21,11 +22,28 @@ import (
 // whose profile carries exactly this privilege (exact, case-sensitive
 // comparison; no wildcards, no implicit grants). Missing or malformed
 // values are configuration errors before the listener starts.
+// ResourcePool optionally names a resource_pools entry whose token bucket
+// gates the route; several routes may share one pool and routes without
+// a pool are unlimited. Unknown pool references are configuration errors.
 type RouteConfig struct {
 	Prefix            string `json:"prefix"`
 	Upstream          string `json:"upstream"`
 	StripPrefix       bool   `json:"strip_prefix"`
 	RequiredPrivilege string `json:"required_privilege"`
+	ResourcePool      string `json:"resource_pool"`
+}
+
+// ResourcePoolConfig is one entry of the resource_pools map: the capacity
+// settings of a resource pool. RequestsPerMinute is the continuous refill
+// rate of the pool's token bucket (0 means unlimited), Burst is the
+// bucket's maximum capacity and must be positive whenever rate limiting
+// is enabled, MaxConcurrent is the future maximum number of parallel
+// requests (0 means unlimited) and is only validated and stored for now.
+// Negative values are configuration errors.
+type ResourcePoolConfig struct {
+	RequestsPerMinute int `json:"requests_per_minute"`
+	Burst             int `json:"burst"`
+	MaxConcurrent     int `json:"max_concurrent"`
 }
 
 // Config is the layout of the JSON configuration file.
@@ -40,6 +58,12 @@ type Config struct {
 	// list means no trusted proxy; such requests then use their
 	// immediate sender IP and all forwarding headers are ignored.
 	TrustedProxies []string `json:"trusted_proxies"`
+
+	// ResourcePools maps pool names to their capacity settings. Routes
+	// reference pools by name through routes[].resource_pool; several
+	// routes may share one pool, and each pool keeps an independent
+	// capacity state. A missing or empty map means no pools.
+	ResourcePools map[string]ResourcePoolConfig `json:"resource_pools"`
 
 	// keysPath is the resolved location of the key store. Relative
 	// keys_file paths resolve against the configuration file's directory;
@@ -123,6 +147,11 @@ func (c *Config) validate() error {
 		if err := validatePrivilegeName(rc.RequiredPrivilege); err != nil {
 			return fmt.Errorf("routes[%d] (prefix %q): required_privilege %w", i, rc.Prefix, err)
 		}
+		if rc.ResourcePool != "" {
+			if _, ok := c.ResourcePools[rc.ResourcePool]; !ok {
+				return fmt.Errorf("routes[%d] (prefix %q): resource_pool %q is not defined in resource_pools", i, rc.Prefix, rc.ResourcePool)
+			}
+		}
 	}
 	// trusted_proxies is optional; every entry must be a valid CIDR
 	// (net/netip). A missing or empty list means no trusted proxy.
@@ -134,7 +163,34 @@ func (c *Config) validate() error {
 			if err != nil {
 				return fmt.Errorf("trusted_proxies[%d]: %q is not a valid CIDR", i, entry)
 			}
+			// R17: IPv4-mapped IPv6 CIDRs are rejected; use a plain
+			// IPv4 CIDR for IPv4 proxies instead.
+			if prefix.Addr().Is4In6() {
+				return fmt.Errorf("trusted_proxies[%d]: %q is an IPv4-mapped IPv6 CIDR; use a plain IPv4 CIDR", i, entry)
+			}
 			c.trustedPrefixes = append(c.trustedPrefixes, prefix)
+		}
+	}
+	// resource_pools is optional; pool names are visited in sorted order
+	// so error messages stay deterministic.
+	poolNames := make([]string, 0, len(c.ResourcePools))
+	for name := range c.ResourcePools {
+		poolNames = append(poolNames, name)
+	}
+	sort.Strings(poolNames)
+	for _, name := range poolNames {
+		pool := c.ResourcePools[name]
+		if pool.RequestsPerMinute < 0 {
+			return fmt.Errorf("resource_pools.%s: requests_per_minute must not be negative", name)
+		}
+		if pool.Burst < 0 {
+			return fmt.Errorf("resource_pools.%s: burst must not be negative", name)
+		}
+		if pool.RequestsPerMinute > 0 && pool.Burst == 0 {
+			return fmt.Errorf("resource_pools.%s: burst must be positive when requests_per_minute enables rate limiting", name)
+		}
+		if pool.MaxConcurrent < 0 {
+			return fmt.Errorf("resource_pools.%s: max_concurrent must not be negative", name)
 		}
 	}
 	return nil

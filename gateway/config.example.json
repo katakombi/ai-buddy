@@ -6,16 +6,30 @@
       "prefix": "/llm",
       "upstream": "http://127.0.0.1:8888",
       "strip_prefix": false,
-      "required_privilege": "service.llm"
+      "required_privilege": "service.llm",
+      "resource_pool": "dialog"
     },
     {
       "prefix": "/asr",
       "upstream": "http://127.0.0.1:5092",
       "strip_prefix": true,
-      "required_privilege": "service.asr"
+      "required_privilege": "service.asr",
+      "resource_pool": "orchestrator"
     }
   ],
   "trusted_proxies": [
     "10.10.0.2/32"
-  ]
+  ],
+  "resource_pools": {
+    "dialog": {
+      "requests_per_minute": 20,
+      "burst": 2,
+      "max_concurrent": 2
+    },
+    "orchestrator": {
+      "requests_per_minute": 30,
+      "burst": 2,
+      "max_concurrent": 2
+    }
+  }
 }

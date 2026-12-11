@@ -41,10 +41,21 @@
 // addresses are unmapped and addresses with a zone identifier are
 // invalid.
 //
-// This stage is intended for local testing only: no rate limiting and no
-// config hot reload. The key store (keys and profiles together) is
-// re-read every few seconds and swapped atomically, so key and privilege
-// changes apply without a restart (see startKeyStoreReload).
+// Task 09 adds resource pools: routes may reference a named pool whose
+// token bucket (continuous refill at requests_per_minute, capacity burst)
+// is checked after authentication, authorization and client IP resolution
+// and immediately before the upstream call; an exhausted pool is answered
+// with HTTP 429 and a Retry-After header, and rejected requests never
+// consume tokens. Key store profiles may carry a relative weight (1..100)
+// and a fair_share_per_ip flag, resolved at load time and swapped
+// atomically with the keys; the weights are used by a later resource
+// distribution task.
+//
+// This stage is intended for local testing only: no weighted resource
+// distribution, no queues and no concurrency limiting. The key store
+// (keys and profiles together) is re-read every few seconds and swapped
+// atomically, so key, privilege and weight changes apply without a restart
+// (see startKeyStoreReload).
 package main
 
 import (
@@ -64,6 +75,7 @@ import (
 	"sort"
 	"strings"
 	"sync/atomic"
+	"time"
 )
 
 // route is one compiled routing entry: a validated prefix bound to a
@@ -73,7 +85,11 @@ type route struct {
 	prefix            string
 	stripPrefix       bool
 	requiredPrivilege string
-	proxy             *httputil.ReverseProxy
+	// bucket gates the route when it references a resource pool with
+	// rate limiting enabled; nil means the route is unlimited. Routes
+	// sharing a pool share the same bucket instance.
+	bucket *tokenBucket
+	proxy  *httputil.ReverseProxy
 }
 
 // Internal authorization-context headers. They are set by the gateway
@@ -209,16 +225,31 @@ func newReverseProxy(target *url.URL) *httputil.ReverseProxy {
 // ReverseProxy instance per entry exactly once at startup. The result is
 // sorted by prefix length so that the longest matching prefix wins.
 func buildRoutes(cfg *Config) ([]route, error) {
+	// One token bucket per pooled route; routes sharing a pool share the
+	// same bucket. Pools with requests_per_minute 0 are unlimited and get
+	// no bucket. Buckets live with the routes, so key store reloads never
+	// reset pool capacity.
+	buckets := make(map[string]*tokenBucket)
 	routes := make([]route, 0, len(cfg.Routes))
 	for i, rc := range cfg.Routes {
 		target, err := parseUpstreamOrigin(rc.Upstream)
 		if err != nil {
 			return nil, fmt.Errorf("routes[%d]: %w", i, err)
 		}
+		var bucket *tokenBucket
+		if rc.ResourcePool != "" && cfg.ResourcePools[rc.ResourcePool].RequestsPerMinute > 0 {
+			pool := cfg.ResourcePools[rc.ResourcePool]
+			bucket, _ = buckets[rc.ResourcePool]
+			if bucket == nil {
+				bucket = newTokenBucket(pool.RequestsPerMinute, pool.Burst, time.Now)
+				buckets[rc.ResourcePool] = bucket
+			}
+		}
 		routes = append(routes, route{
 			prefix:            rc.Prefix,
 			stripPrefix:       rc.StripPrefix,
 			requiredPrivilege: rc.RequiredPrivilege,
+			bucket:            bucket,
 			proxy:             newReverseProxy(target),
 		})
 	}
@@ -381,6 +412,17 @@ func newRouterHandler(routes []route, trustedProxies []netip.Prefix, active *ato
 		if !ok {
 			http.Error(w, "Bad Request: invalid client IP", http.StatusBadRequest)
 			return
+		}
+		// Resource pool capacity (task 09): checked after authentication,
+		// authorization and client IP resolution, immediately before the
+		// upstream call, so invalid or unauthenticated requests never
+		// consume tokens. An exhausted bucket is answered with HTTP 429
+		// and never reaches the upstream.
+		if rt.bucket != nil {
+			if allowed, retryAfter := rt.bucket.allow(); !allowed {
+				writeRateLimitError(w, retryAfter)
+				return
+			}
 		}
 		// Build the request-local authorization context from the same
 		// identity the request authenticated against; the key store is

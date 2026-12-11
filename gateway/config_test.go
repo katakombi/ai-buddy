@@ -12,9 +12,13 @@ func TestLoadConfigValid(t *testing.T) {
 		"listen": "127.0.0.1:8080",
 		"keys_file": "keys.json",
 		"routes": [
-			{"prefix": "/llm", "upstream": "http://127.0.0.1:8888", "strip_prefix": false, "required_privilege": "service.llm"},
+			{"prefix": "/llm", "upstream": "http://127.0.0.1:8888", "strip_prefix": false, "required_privilege": "service.llm", "resource_pool": "dialog"},
 			{"prefix": "/asr", "upstream": "http://127.0.0.1:5092", "strip_prefix": true, "required_privilege": "service.asr"}
-		]
+		],
+		"resource_pools": {
+			"dialog": {"requests_per_minute": 20, "burst": 2, "max_concurrent": 2},
+			"batch": {"requests_per_minute": 0, "burst": 0, "max_concurrent": 0}
+		}
 	}`)
 	cfg, err := loadConfig(path)
 	if err != nil {
@@ -34,6 +38,21 @@ func TestLoadConfigValid(t *testing.T) {
 	}
 	if cfg.Routes[1].Prefix != "/asr" || cfg.Routes[1].Upstream != "http://127.0.0.1:5092" || !cfg.Routes[1].StripPrefix || cfg.Routes[1].RequiredPrivilege != "service.asr" {
 		t.Errorf("routes[1] = %+v, want /asr -> http://127.0.0.1:5092 strip true service.asr", cfg.Routes[1])
+	}
+	if cfg.Routes[0].ResourcePool != "dialog" {
+		t.Errorf("routes[0].ResourcePool = %q, want dialog", cfg.Routes[0].ResourcePool)
+	}
+	if cfg.Routes[1].ResourcePool != "" {
+		t.Errorf("routes[1].ResourcePool = %q, want empty (unpooled route)", cfg.Routes[1].ResourcePool)
+	}
+	if len(cfg.ResourcePools) != 2 {
+		t.Fatalf("resource_pools = %d, want 2", len(cfg.ResourcePools))
+	}
+	if dialog := cfg.ResourcePools["dialog"]; dialog.RequestsPerMinute != 20 || dialog.Burst != 2 || dialog.MaxConcurrent != 2 {
+		t.Errorf("resource_pools.dialog = %+v, want 20/2/2", dialog)
+	}
+	if batch := cfg.ResourcePools["batch"]; batch.RequestsPerMinute != 0 || batch.Burst != 0 || batch.MaxConcurrent != 0 {
+		t.Errorf("resource_pools.batch = %+v, want the unlimited 0/0/0", batch)
 	}
 }
 
@@ -90,6 +109,15 @@ func TestLoadConfigInvalid(t *testing.T) {
 		{"trusted_proxies empty entry", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[` + goodRoute + `],"trusted_proxies":[""]}`},
 		{"trusted_proxies with trailing space", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[` + goodRoute + `],"trusted_proxies":["10.0.0.0/8 "]}`},
 		{"trusted_proxies not an array", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[` + goodRoute + `],"trusted_proxies":"10.0.0.0/8"}`},
+		{"trusted_proxies IPv4-mapped IPv6 (R17)", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[` + goodRoute + `],"trusted_proxies":["::ffff:10.10.0.2/120"]}`},
+		{"resource_pool unknown reference", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[{"prefix":"/api","upstream":"http://127.0.0.1:8888","strip_prefix":false,"required_privilege":"service.test","resource_pool":"ghost"}]}`},
+		{"negative requests_per_minute", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[` + goodRoute + `],"resource_pools":{"dialog":{"requests_per_minute":-1,"burst":2,"max_concurrent":2}}}`},
+		{"negative burst", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[` + goodRoute + `],"resource_pools":{"dialog":{"requests_per_minute":60,"burst":-1,"max_concurrent":2}}}`},
+		{"burst zero with rate limiting", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[` + goodRoute + `],"resource_pools":{"dialog":{"requests_per_minute":60,"burst":0,"max_concurrent":2}}}`},
+		{"negative max_concurrent", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[` + goodRoute + `],"resource_pools":{"dialog":{"requests_per_minute":60,"burst":2,"max_concurrent":-1}}}`},
+		{"fractional requests_per_minute", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[` + goodRoute + `],"resource_pools":{"dialog":{"requests_per_minute":1.5,"burst":2,"max_concurrent":2}}}`},
+		{"pool entry not an object", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[` + goodRoute + `],"resource_pools":{"dialog":5}}`},
+		{"unknown field in pool", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[` + goodRoute + `],"resource_pools":{"dialog":{"requests_per_minute":60,"burst":2,"max_concurrent":2,"extra":1}}}`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

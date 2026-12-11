@@ -727,3 +727,45 @@ func TestKeyStoreReloadPrivilegeChangeReachesContext(t *testing.T) {
 		t.Error("request ids must differ between requests")
 	}
 }
+
+// TestKeyStoreReloadWeightChange verifies that profile weight changes
+// take effect through the existing atomic hot reload: after a reload,
+// matchKey returns the new weight for the same key, and the keys of a
+// profile remain distinct identities.
+func TestKeyStoreReloadWeightChange(t *testing.T) {
+	dir := t.TempDir()
+	keysPath := filepath.Join(dir, "keys.json")
+	writeStore := func(weight string) {
+		content := fmt.Sprintf(
+			`{"version":1,"profiles":{"test":{"privileges":[%q],"weight":%s}},"keys":[{"label":"user-a","sha256":%q,"profile":"test"}]}`,
+			testPrivilege, weight, testDigest(testKey))
+		if err := os.WriteFile(keysPath, []byte(content), 0o600); err != nil {
+			t.Fatalf("write keys: %v", err)
+		}
+	}
+	writeStore("5")
+	store, err := loadKeyStore(keysPath)
+	if err != nil {
+		t.Fatalf("loadKeyStore: %v", err)
+	}
+	active := &atomic.Pointer[keyStore]{}
+	active.Store(store)
+
+	ident, ok := active.Load().matchKey(testKey)
+	if !ok || ident.weight != 5 {
+		t.Fatalf("before reload: weight = %d (ok = %v), want 5", ident.weight, ok)
+	}
+
+	// Reload with a changed weight.
+	writeStore("7")
+	if err := reloadKeyStore(keysPath, active); err != nil {
+		t.Fatalf("reloadKeyStore: %v", err)
+	}
+	ident, ok = active.Load().matchKey(testKey)
+	if !ok {
+		t.Fatal("after reload: matchKey denied the key")
+	}
+	if ident.weight != 7 {
+		t.Errorf("after reload: weight = %d, want 7", ident.weight)
+	}
+}
