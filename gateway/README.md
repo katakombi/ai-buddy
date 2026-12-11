@@ -1,10 +1,11 @@
 <!-- pi-language: de -->
-# Gateway — Minimaler Reverse-Proxy mit Service-Routing, API-Key-Auth und Key-Store-Hot-Reload (Task 05)
+# Gateway — Minimaler Reverse-Proxy mit Service-Routing, API-Key-Auth und Privilege-Profilen (Task 06a)
 
 Eigenständiges Go-Modul (`gateway/`) für das künftige AI-Buddy Access
 Gateway auf OpenWrt. **Entwicklungsstadium: ausschließlich für lokale
-Tests** — keine Privileges, kein Rate Limiting, kein Config-Hot-Reload,
-keine zusätzlichen Dependencies (nur Go-Standardbibliothek).
+Tests** — keine Durchsetzung von Privilegien, kein Rate Limiting, kein
+Config-Hot-Reload, keine zusätzlichen Dependencies (nur Go-
+Standardbibliothek).
 
 Seit Task 03 wird das Upstream-Ziel über eine JSON-Konfiguration mit
 mehreren Routen gesetzt (`--config <datei>`). Seit Task 04 authentifiziert
@@ -18,7 +19,11 @@ strikte JSON-Validierung inklusive doppelter Feldnamen (R04/R05/R07),
 vereinachte Credential-Header-Prüfung (R06) und Absicherungen gegen
 blockierende Tests (R08). Seit Task 05 wird der Key-Store zusätzlich
 alle 5 Sekunden neu eingelesen, sodass Key-Änderungen ohne Neustart
-wirken.
+wirken. Seit Task 06a kann der Key-Store wiederverwendbare
+Privilege-Profile enthalten, die einem Key über das optionale Feld
+`profile` zugeordnet werden; Key-Identitäten und Privileges werden bei
+erfolgreicher Authentifizierung verfügbar, aber noch **nicht**
+durchgesetzt.
 
 ## Build
 
@@ -92,16 +97,26 @@ Unbekannte Felder (auf jeder Ebene) werden abgelehnt. Lauffähige Vorlagen:
 ## Key-Store (API-Keys)
 
 Das Gateway verwendet das bestehende AI-Buddy-Format in einer auf
-SHA-256 beschränkten Variante:
+SHA-256 beschränkten Variante, ergänzt um Privilege-Profile:
 
 ```json
 {
   "version": 1,
   "default": "example-user",
+  "profiles": {
+    "standard": {
+      "privileges": [
+        "service.llm",
+        "service.asr",
+        "tool.time"
+      ]
+    }
+  },
   "keys": [
     {
       "label": "example-user",
       "sha256": "<64 Hexzeichen>",
+      "profile": "standard",
       "created": "2026-12-11T00:00:00Z"
     }
   ]
@@ -115,6 +130,9 @@ SHA-256 beschränkten Variante:
   abgelehnt; doppelte Feldnamen (case-insensitive gefaltet, wie `encoding/json`
   Felder zuordnet) sind ein Fehler.
 - Eindeutige, nicht leere Labels; keine doppelten Digests.
+- Das optionale Feld `profile` verweist auf einen Namen aus dem
+  `profiles`-Block; Keys ohne Profil bleiben gültig und besitzen keine
+  Privileges. Verweise auf unbekannte Profile werden abgelehnt.
 - Vorhandene Metadaten (`default`, `created`, `rotated`) werden akzeptiert
   und ignoriert; `created` und `rotated` sind Zeitstempel-Strings (so
   speichert sie `buddy-keys.py`), ein boolesches `rotated` wird abgelehnt;
@@ -134,6 +152,33 @@ Der Beispiel-Digest in `keys.example.json` ist zufällig erzeugt; es gibt
 bewusst keinen zugehörigen Klartext. Vor dem Einsatz durch einen echten
 Store ersetzen (z. B. mit `proxy/buddy-keys.py` erzeugte Digests
 übernehmen).
+
+## Privilege-Profile (Task 06a)
+
+Profile sind benannte, wiederverwendbare Privilege-Listen auf oberster
+Ebene des Key-Stores (`profiles`). Pro Key ordnet das optionale Feld
+`profile` ein Profil zu. Regeln:
+
+- Privileges sind einfache, **case-sensitive** Strings; keine Wildcards,
+  keine Vererbung zwischen Profilen.
+- Leere Privilege-Listen sind zulässig (das Profil gewährt nichts); ein
+  fehlendes `privileges`-Feld entspricht einer leeren Liste.
+- Leere Privilege-Namen und exakt doppelte Privileges innerhalb eines
+  Profils werden abgelehnt; denselben Namen in einem anderen Profil zu
+  führen ist erlaubt.
+- Leere Profilnamen werden abgelehnt.
+- Profile werden **gemeinsam mit den Keys** gelesen, validiert und über
+dasselbe `atomic.Pointer` ausgetauscht — es gibt nie einen Moment, in dem
+Keys und Profile inkonsistent sind.
+- Geladene Stores und Privilege-Slices sind immutable; mehrere Keys im
+selben Profil teilen denselben (nie veränderten) Slice.
+- Die Validierung durchläuft die Profile in sortierter Namensreihenfolge,
+damit Fehlermeldungen deterministisch bleiben.
+
+**Task 06a durchsetzt keine Privileges** — kein Routing-Gate, keine
+Identity- oder Privilege-Header. Die Zuordnung (Key-Identität +
+Privileges) wird bei erfolgreicher Authentifizierung lediglich
+aufgelöst und steht späteren Aufgaben zur Verfügung.
 
 ## Key-Store-Hot-Reload (Task 05)
 
@@ -155,8 +200,10 @@ Neustart:
   die Meldungen nennen nur Pfade, Feldnamen und Labels, niemals Key-Material.
 - Ein gültiger **leerer** Store verweigert nach dem Swap sämtliche weiteren
   Requests (401).
-- Der Reload-Worker endet kontrolliert über ein Stop-Signal, wenn der
-  Server beendet wird.
+- Der Reload-Worker endet kontrolliert: Die Stop-Funktion schließt erst,
+  wenn der Worker-Goroutine tatsächlich beendet ist (done-Channel, R12);
+  mehrfaches Aufrufen ist idempotent. Profile werden zusammen mit den
+  Keys mit ausgetauscht.
 
 Bewusst **keine** mtime-Optimierung und **kein** Filesystem-Watcher: Das
 feste Intervall hält den Reload-Pfad identisch, ob sich etwas geändert
@@ -171,13 +218,16 @@ Unterstützt werden die bisherigen AI-Buddy-Mechanismen:
 
 Der SHA-256-Digest des übermittelten Keys wird gegen alle gespeicherten
 Digests mit `crypto/subtle.ConstantTimeCompare` verglichen (kein Early
-Exit). Mehrdeutige oder widersprüchliche Credential-Header werden
-abgelehnt: mehrere Header desselben Typs **oder** Credentials über beide
-Mechanismen gleichzeitig — unabhängig von ihren Werten (auch ein leerer
-Gegenpartner oder ein unbrauchbarer `Authorization`-Header neben einem
-brauchbaren `X-API-Key`). Werte mit eingebetteten Whitespace oder Kommata
-(zusammengefasste, kommagetrennte Credentials) gelten ebensowenig als
-gültiger einzelner Key.
+Exit; die Identitätsauflösung erfolgt erst nach diesem vollständigen
+Scan). Bei erfolgreicher Authentifizierung stehen Key-Identität (Label)
+und die Privileges des zugeordneten Profils zur Verfügung (Task 06a;
+die Durchsetzung folgt in späteren Tasks). Mehrdeutige oder widersprüchliche
+Credential-Header werden abgelehnt: mehrere Header desselben Typs **oder**
+Credentials über beide Mechanismen gleichzeitig — unabhängig von ihren
+Werten (auch ein leerer Gegenpartner oder ein unbrauchbarer
+`Authorization`-Header neben einem brauchbaren `X-API-Key`). Werte mit
+eingebetteten Whitespace oder Kommata (zusammengefasste, kommagetrennte
+Credentials) gelten ebensowenig als gültiger einzelner Key.
 
 Authentifiziert werden sämtliche Requests an konfigurierte Backend-Routen,
 **bevor** der ReverseProxy aufruft. Fehlende oder ungültige Keys liefern
@@ -314,6 +364,17 @@ Reload-Auslösung selbst wird direkt und deterministisch über
 `reloadKeyStore` getestet; die Worker-Tests nutzen 5–10 ms Intervalle und
 begrenzte Poll-Fenster.
 
+Profil-Tests (Task 06a): gültige Profile und ihre Zuordnung (inkl.
+Case-Sensitivität und leerer/fehlender Privilege-Listen), Keys ohne
+Profil, unbekannte Profilverweise, leere und doppelte Privileges,
+fehlende/leere Profilnamen und falsche Profilstrukturen (table-driven
+in `auth_test.go`); atomarer Reload geänderter Privileges sowie
+ungültige Profilkonfiguration beim Reload (letzter gültiger Store bleibt
+aktiv, HTTP-Verhalten unverändert — in `reload_test.go`). Der R12-
+Regressionstest prüft deterministisch, dass nach Rückkehr der
+Stop-Funktion keinerlei Reload-Aktivität mehr folgt (Reparatur der kaputten
+Datei erzeugt keine Recovery-Meldung) und dass Stop idempotent ist.
+
 ## Verhalten
 
 - Methode, URL-Pfad, Query-Parameter und Request-Body gehen **unverändert**
@@ -332,5 +393,6 @@ begrenzte Poll-Fenster.
 
 Task 01 (`docs/gateway/proxy-inventory.md`) → Task 02 (Forwarding-Grundgerüst)
 → Task 03 (Service-Routing) → Task 04 (API-Key-Authentifizierung) →
-Task 04a (Review & Bugfixing R01–R08) → **Task 05 (Key-Store-Hot-Reload,
-dieses Update)** → spätere Tasks: Privileges/Identity-Header, WireGuard.
+Task 04a (Review & Bugfixing R01–R08) → Task 05 (Key-Store-Hot-Reload) →
+**Task 06a (Privilege-Profile, dieses Update)** → spätere Tasks:
+Durchsetzung von Route-Privileges, Identity-Header, WireGuard.

@@ -49,10 +49,13 @@ func TestLoadKeyStoreValid(t *testing.T) {
 	if !strings.EqualFold(hex.EncodeToString(store.entries[0].digest), hex.EncodeToString(wantA[:])) {
 		t.Error("digest of user-a does not match sha256(key-a)")
 	}
-	if !store.matchKey("key-a") || !store.matchKey("key-b") {
+	if _, ok := store.matchKey("key-a"); !ok {
 		t.Error("stored keys must match")
 	}
-	if store.matchKey("key-c") {
+	if _, ok := store.matchKey("key-b"); !ok {
+		t.Error("stored keys must match")
+	}
+	if _, ok := store.matchKey("key-c"); ok {
 		t.Error("unknown key must not match")
 	}
 }
@@ -66,7 +69,7 @@ func TestLoadKeyStoreEmptyIsValid(t *testing.T) {
 	if len(store.entries) != 0 {
 		t.Errorf("entries = %d, want 0", len(store.entries))
 	}
-	if store.matchKey(testKey) {
+	if _, ok := store.matchKey(testKey); ok {
 		t.Error("an empty key store must deny every key")
 	}
 }
@@ -135,6 +138,95 @@ func TestLoadKeyStoreInvalid(t *testing.T) {
 func TestLoadKeyStoreMissingFile(t *testing.T) {
 	if _, err := loadKeyStore(filepath.Join(t.TempDir(), "does-not-exist.json")); err == nil {
 		t.Fatal("loadKeyStore accepted a missing file")
+	}
+}
+
+// TestLoadKeyStoreProfiles checks that profiles load together with the
+// keys and that an authenticated key resolves its label and the
+// privileges of its profile. Keys without a profile (or with an empty or
+// missing privilege list) stay valid and carry no privileges; privilege
+// names are case-sensitive and order is preserved.
+func TestLoadKeyStoreProfiles(t *testing.T) {
+	digestA := testDigest("key-a")
+	digestB := testDigest("key-b")
+	digestC := testDigest("key-c")
+	digestD := testDigest("key-d")
+	content := fmt.Sprintf(`{
+		"version": 1,
+		"profiles": {
+			"standard": {"privileges": ["service.llm", "service.asr"]},
+			"empty": {"privileges": []},
+			"no-list": {},
+			"casey": {"privileges": ["tool.time", "Tool.time"]}
+		},
+		"keys": [
+			{"label": "user-a", "sha256": %q, "profile": "standard"},
+			{"label": "user-b", "sha256": %q, "profile": "empty"},
+			{"label": "user-c", "sha256": %q},
+			{"label": "user-d", "sha256": %q, "profile": "casey"}
+		]
+	}`, digestA, digestB, digestC, digestD)
+	store, err := loadKeyStore(writeKeysFileText(t, content))
+	if err != nil {
+		t.Fatalf("loadKeyStore: %v", err)
+	}
+	cases := []struct {
+		key       string
+		wantLabel string
+		wantPrivs []string
+	}{
+		{"key-a", "user-a", []string{"service.llm", "service.asr"}},
+		{"key-b", "user-b", nil}, // empty privilege list grants nothing
+		{"key-c", "user-c", nil}, // no profile at all
+		{"key-d", "user-d", []string{"tool.time", "Tool.time"}},
+	}
+	for _, tc := range cases {
+		ident, ok := store.matchKey(tc.key)
+		if !ok {
+			t.Errorf("matchKey(%q): the key must match", tc.key)
+			continue
+		}
+		if ident.label != tc.wantLabel {
+			t.Errorf("matchKey(%q): label = %q, want %q", tc.key, ident.label, tc.wantLabel)
+		}
+		if len(ident.privileges) != len(tc.wantPrivs) {
+			t.Errorf("matchKey(%q): privileges = %v, want %v", tc.key, ident.privileges, tc.wantPrivs)
+			continue
+		}
+		for i, priv := range tc.wantPrivs {
+			if ident.privileges[i] != priv {
+				t.Errorf("matchKey(%q): privilege[%d] = %q, want %q", tc.key, i, ident.privileges[i], priv)
+			}
+		}
+	}
+}
+
+// TestLoadKeyStoreProfilesInvalid covers the profile validation rules:
+// empty profile names, empty or duplicated privilege names, references to
+// unknown profiles and malformed profile structures are all rejected.
+func TestLoadKeyStoreProfilesInvalid(t *testing.T) {
+	digestA := testDigest("key-a")
+	cases := []struct {
+		name    string
+		content string
+	}{
+		{"empty profile name", `{"version":1,"keys":[],"profiles":{"":{"privileges":["tool.time"]}}}`},
+		{"empty privilege name", `{"version":1,"keys":[],"profiles":{"standard":{"privileges":["tool.time",""]}}}`},
+		{"duplicate privilege", `{"version":1,"keys":[],"profiles":{"standard":{"privileges":["tool.time","tool.time"]}}}`},
+		{"unknown profile reference", fmt.Sprintf(`{"version":1,"keys":[{"label":"user-a","sha256":%q,"profile":"ghost"}]}`, digestA)},
+		{"privilege not a string", `{"version":1,"keys":[],"profiles":{"standard":{"privileges":[1]}}}`},
+		{"privileges not an array", `{"version":1,"keys":[],"profiles":{"standard":{"privileges":"tool.time"}}}`},
+		{"unknown field in profile", `{"version":1,"keys":[],"profiles":{"standard":{"privileges":[],"wildcards":true}}}`},
+		{"profiles not an object", `{"version":1,"keys":[],"profiles":[]}`},
+		{"profile entry not an object", `{"version":1,"keys":[],"profiles":{"standard":[]}}`},
+		{"duplicate profile names", `{"version":1,"keys":[],"profiles":{"standard":{"privileges":[]},"standard":{"privileges":["tool.time"]}}}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := loadKeyStore(writeKeysFileText(t, tc.content)); err == nil {
+				t.Fatalf("loadKeyStore accepted an invalid key store:\n%s", tc.content)
+			}
+		})
 	}
 }
 

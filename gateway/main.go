@@ -10,15 +10,18 @@
 // HTTP 400 so that they cannot bypass routing boundaries.
 //
 // Requests to configured routes authenticate against a SHA-256 key store
-// (Authorization: Bearer or X-API-Key) before being forwarded; client
-// forwarding headers and the credential headers are removed so the
-// external key never reaches the upstream. Missing or invalid keys are
-// answered with HTTP 401.
+// (Authorization: Bearer or X-API-Key) before being forwarded; a successful
+// match resolves the key identity together with the privileges of its
+// profile. Client forwarding headers and the credential headers are
+// removed so the external key never reaches the upstream. Missing or
+// invalid keys are answered with HTTP 401.
 //
 // This stage is intended for local testing only: no rate limiting, no
-// config hot reload, no extra privileges. The key store is re-read every
-// few seconds and swapped atomically, so key changes apply without a
-// restart (see startKeyStoreReload).
+// config hot reload, and no privilege enforcement — profiles are loaded
+// and assigned to keys, but requests are not gated by them yet. The key
+// store (keys and profiles together) is re-read every few seconds and
+// swapped atomically, so key changes apply without a restart (see
+// startKeyStoreReload).
 package main
 
 import (
@@ -196,10 +199,19 @@ func newRouterHandler(routes []route, active *atomic.Pointer[keyStore]) http.Han
 		// change the store this request authenticates against midway.
 		store := active.Load()
 		cred, hasCred := extractCredential(r)
-		if !hasCred || !store.matchKey(cred) {
+		if !hasCred {
 			writeAuthError(w)
 			return
 		}
+		// The matched identity carries the key label and its profile
+		// privileges. Enforcement is a later stage; this stage only
+		// makes them available on success.
+		ident, ok := store.matchKey(cred)
+		if !ok {
+			writeAuthError(w)
+			return
+		}
+		_ = ident
 		// Forwarding metadata and the external credential must never
 		// reach the upstream.
 		stripClientHeaders(r.Header)

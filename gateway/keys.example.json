@@ -1,10 +1,20 @@
 {
   "version": 1,
   "default": "example-user",
+  "profiles": {
+    "standard": {
+      "privileges": [
+        "service.llm",
+        "service.asr",
+        "tool.time"
+      ]
+    }
+  },
   "keys": [
     {
       "label": "example-user",
       "sha256": "68a258bb358cd33532ee18285c7664d01383bd586d138581e33394d79f75c646",
+      "profile": "standard",
       "created": "2026-12-11T00:00:00Z"
     }
   ]

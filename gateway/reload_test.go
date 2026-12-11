@@ -400,6 +400,130 @@ func TestKeyStoreReloadWorkerLogsOncePerFailure(t *testing.T) {
 	}
 }
 
+// TestKeyStoreReloadStopWaitsForWorkerExit is the regression test for R12:
+// the stop function only returns once the worker goroutine has exited, and
+// repeated calls stay idempotent. The observable contract is that no reload
+// activity can follow a returned stop: repairing the broken file must not
+// produce a recovery log, and the last valid store stays active.
+func TestKeyStoreReloadStopWaitsForWorkerExit(t *testing.T) {
+	h := startReloadHarness(t, []labeledKey{{"user-a", testKey}}, 10*time.Millisecond)
+
+	// Break the file so the worker logs its first failure; that proves
+	// the worker is alive and ticking.
+	if err := os.WriteFile(h.keysPath, []byte(`{"version":2,"keys":[]}`), 0o600); err != nil {
+		t.Fatalf("write invalid keys: %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for h.logs.count("reload failed") == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the reload failure was never logged")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Stop must return only after the worker has exited; calling it twice
+	// must stay idempotent.
+	h.stopWork()
+	h.stopWork()
+
+	// Repair the file. A worker still running would reload successfully
+	// and log the recovery within one interval; the stopped worker must
+	// leave no trace at all.
+	writeLabeledStore(t, h.keysPath, labeledKey{"user-a", testKey})
+	time.Sleep(100 * time.Millisecond) // ten worker intervals
+	if n := h.logs.count("recovered"); n != 0 {
+		t.Errorf("the worker was still running after stop returned (%d recovery log(s))", n)
+	}
+	if got := h.status(t, testKey); got != 200 {
+		t.Errorf("the last valid store must stay active, status = %d, want 200", got)
+	}
+}
+
+// writeProfileStore writes a key store with one profile and a single key
+// (the harness testKey under label user-a) assigned to that profile.
+func writeProfileStore(t *testing.T, path, profile string, privileges ...string) {
+	t.Helper()
+	quoted := make([]string, len(privileges))
+	for i, priv := range privileges {
+		quoted[i] = fmt.Sprintf("%q", priv)
+	}
+	content := fmt.Sprintf(`{"version":1,"profiles":{%q:{"privileges":[%s]}},`+
+		`"keys":[{"label":"user-a","sha256":%q,"profile":%q}]}`,
+		profile, strings.Join(quoted, ","), testDigest(testKey), profile)
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("write profile store: %v", err)
+	}
+}
+
+// TestKeyStoreReloadProfileChange checks that changed profile privileges
+// apply atomically with the rest of the store: after a reload the
+// authenticated identity reports the new privileges, while the HTTP
+// behavior stays unchanged.
+func TestKeyStoreReloadProfileChange(t *testing.T) {
+	h := startReloadHarness(t, []labeledKey{{"user-a", testKey}}, 0)
+	writeProfileStore(t, h.keysPath, "standard", "service.llm")
+	if err := h.reload(); err != nil {
+		t.Fatalf("reload with profiles: %v", err)
+	}
+	if got := h.status(t, testKey); got != 200 {
+		t.Fatalf("status with profiles = %d, want 200", got)
+	}
+	ident, ok := h.active.Load().matchKey(testKey)
+	if !ok {
+		t.Fatal("the key must still match after the reload")
+	}
+	if len(ident.privileges) != 1 || ident.privileges[0] != "service.llm" {
+		t.Fatalf("privileges = %v, want [service.llm]", ident.privileges)
+	}
+
+	// Change the profile privileges and reload.
+	writeProfileStore(t, h.keysPath, "standard", "service.asr", "tool.time")
+	if err := h.reload(); err != nil {
+		t.Fatalf("reload after the privilege change: %v", err)
+	}
+	ident, ok = h.active.Load().matchKey(testKey)
+	if !ok {
+		t.Fatal("the key must still match after the reload")
+	}
+	if len(ident.privileges) != 2 || ident.privileges[0] != "service.asr" || ident.privileges[1] != "tool.time" {
+		t.Errorf("privileges = %v, want [service.asr tool.time]", ident.privileges)
+	}
+	if got := h.status(t, testKey); got != 200 {
+		t.Errorf("HTTP status after the privilege reload = %d, want 200", got)
+	}
+}
+
+// TestKeyStoreReloadInvalidProfileKeepsLastValidStore checks that a
+// profile configuration error during a reload keeps the last valid store
+// active: authentication and its privileges stay unchanged.
+func TestKeyStoreReloadInvalidProfileKeepsLastValidStore(t *testing.T) {
+	h := startReloadHarness(t, []labeledKey{{"user-a", testKey}}, 0)
+	writeProfileStore(t, h.keysPath, "standard", "service.llm")
+	if err := h.reload(); err != nil {
+		t.Fatalf("initial profile reload: %v", err)
+	}
+
+	// Break the store: the key references a profile that no longer
+	// exists.
+	broken := fmt.Sprintf(`{"version":1,"profiles":{"standard":{"privileges":["service.llm"]}},`+
+		`"keys":[{"label":"user-a","sha256":%q,"profile":"ghost"}]}`, testDigest(testKey))
+	if err := os.WriteFile(h.keysPath, []byte(broken), 0o600); err != nil {
+		t.Fatalf("write broken store: %v", err)
+	}
+	if err := h.reload(); err == nil {
+		t.Fatal("reload with an unknown profile reference must fail")
+	}
+
+	// The last valid store is still active, unchanged.
+	ident, ok := h.active.Load().matchKey(testKey)
+	if !ok || ident.label != "user-a" || len(ident.privileges) != 1 || ident.privileges[0] != "service.llm" {
+		t.Errorf("the last valid store must stay active, got (%+v, %v)", ident, ok)
+	}
+	if got := h.status(t, testKey); got != 200 {
+		t.Errorf("status after the failed reload = %d, want 200", got)
+	}
+}
+
 // TestKeyStoreReloadConcurrentAuth hammers authentication while the
 // background worker swaps between valid, empty and invalid stores. Every
 // response must be a well-formed 200 or 401, and the final state must be
