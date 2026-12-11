@@ -16,7 +16,9 @@
 // answered with HTTP 401.
 //
 // This stage is intended for local testing only: no rate limiting, no
-// config hot reload, no key store hot reload, no extra privileges.
+// config hot reload, no extra privileges. The key store is re-read every
+// few seconds and swapped atomically, so key changes apply without a
+// restart (see startKeyStoreReload).
 package main
 
 import (
@@ -30,6 +32,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync/atomic"
 )
 
 // route is one compiled routing entry: a validated prefix bound to a
@@ -172,12 +175,13 @@ func stripClientHeaders(h http.Header) {
 	}
 }
 
-// newRouterHandler returns the gateway handler. The routes, their
-// ReverseProxy instances and the key store are fixed at startup; every
-// request is matched once, authenticated against the key store and
-// forwarded. With strip_prefix enabled the configured prefix is removed
-// from the upstream path; an empty resulting path becomes '/'.
-func newRouterHandler(routes []route, store *keyStore) http.Handler {
+// newRouterHandler returns the gateway handler. The routes and their
+// ReverseProxy instances are fixed at startup; the key store is read from
+// the atomic pointer once per request, so every request authenticates
+// against exactly one consistent snapshot even while a hot reload swaps
+// the store underneath. With strip_prefix enabled the configured prefix
+// is removed from the upstream path; an empty resulting path becomes '/'.
+func newRouterHandler(routes []route, active *atomic.Pointer[keyStore]) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if ambiguousPath(r.URL) {
 			http.Error(w, "Bad Request: ambiguous path", http.StatusBadRequest)
@@ -188,6 +192,9 @@ func newRouterHandler(routes []route, store *keyStore) http.Handler {
 			http.NotFound(w, r)
 			return
 		}
+		// One store snapshot per request: a hot reload swap can never
+		// change the store this request authenticates against midway.
+		store := active.Load()
 		cred, hasCred := extractCredential(r)
 		if !hasCred || !store.matchKey(cred) {
 			writeAuthError(w)
@@ -242,7 +249,14 @@ func run(args []string) error {
 		return err
 	}
 
-	srv := &http.Server{Addr: cfg.Listen, Handler: newRouterHandler(routes, store)}
+	// The key store is validated before the listener starts, then kept
+	// current in the background; the worker stops when the server does.
+	active := &atomic.Pointer[keyStore]{}
+	active.Store(store)
+	stopReload := startKeyStoreReload(cfg.keysPath, active, keyStoreReloadInterval, log.Printf)
+	defer stopReload()
+
+	srv := &http.Server{Addr: cfg.Listen, Handler: newRouterHandler(routes, active)}
 	log.Printf("gateway listening on %s with %d route(s) and %d api key(s)", cfg.Listen, len(routes), len(store.entries))
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err

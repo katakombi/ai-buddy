@@ -181,9 +181,22 @@ func parseUpstreamOrigin(raw string) (*url.URL, error) {
 // once within the same JSON object. encoding/json lets the last occurrence
 // of a duplicated field win and matches struct fields case-insensitively
 // as a fallback, so duplicates would silently overwrite each other; the
-// gateway rejects them instead. The fold comparison uses strings.ToLower,
-// mirroring how encoding/json folds field names, so "label" and "Label"
-// count as the same field.
+// gateway rejects them instead. Field names are folded with strings.ToLower,
+// which matches encoding/json for ASCII names, so "label" and "Label" count
+// as the same field. Non-ASCII field names are rejected outright: encoding/json
+// folds with unicode.SimpleFold (e.g. U+017F LONG S folds to 's'), which can
+// disagree with strings.ToLower, and the gateway refuses to guess which
+// folding applies. Values (labels, digests) may still contain non-ASCII.
+// hasNonASCII reports whether s contains any byte outside the ASCII range.
+func hasNonASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return true
+		}
+	}
+	return false
+}
+
 func checkDuplicateJSONFields(data []byte) error {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	type level struct {
@@ -219,6 +232,9 @@ func checkDuplicateJSONFields(data []byte) error {
 			if len(stack) > 0 && stack[len(stack)-1].isObject {
 				cur := &stack[len(stack)-1]
 				if cur.awaiting {
+					if hasNonASCII(v) {
+						return errors.New("non-ASCII object field name")
+					}
 					key := strings.ToLower(v)
 					if _, dup := cur.seen[key]; dup {
 						return fmt.Errorf("duplicate field %q", v)

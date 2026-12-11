@@ -21,12 +21,13 @@ import (
 func TestLoadKeyStoreValid(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "keys.json")
-	// Metadata fields (default, created, rotated) must be tolerated.
+	// Metadata fields (default, created, rotated) must be tolerated;
+	// buddy-keys.py stores timestamps in created and rotated.
 	content := fmt.Sprintf(`{
 		"version": 1,
 		"default": "user-a",
 		"keys": [
-			{"label": "user-a", "sha256": %q, "created": "2026-12-11T00:00:00Z", "rotated": false},
+			{"label": "user-a", "sha256": %q, "created": "2026-12-11T00:00:00Z", "rotated": "2026-12-11T12:00:00Z"},
 			{"label": "user-b", "sha256": %q}
 		]
 	}`, testDigest("key-a"), testDigest("key-b"))
@@ -105,6 +106,8 @@ func TestLoadKeyStoreInvalid(t *testing.T) {
 		{"missing sha256", `{"version":1,"keys":[{"label":"user-a"}]}`},
 		{"plaintext key without digest", `{"version":1,"keys":[{"label":"user-a","value":"gw-plaintext-secret"}]}`},
 		{"plaintext key with digest", fmt.Sprintf(`{"version":1,"keys":[{"label":"user-a","value":"gw-plaintext-secret","sha256":%q}]}`, digestA)},
+		{"rotated boolean (format stores timestamps)", fmt.Sprintf(`{"version":1,"keys":[{"label":"user-a","sha256":%q,"rotated":true}]}`, digestA)},
+		{"non-ASCII field name", fmt.Sprintf(`{"version":1,"keys":[{"l\u00e4bel":"user-a","sha256":%q}]}`, digestA)},
 		{"value null", fmt.Sprintf(`{"version":1,"keys":[{"label":"user-a","sha256":%q,"value":null}]}`, digestA)},
 		{"value empty string", fmt.Sprintf(`{"version":1,"keys":[{"label":"user-a","sha256":%q,"value":""}]}`, digestA)},
 		{"unknown top-level field", `{"version":1,"keys":[],"bogus":true}`},

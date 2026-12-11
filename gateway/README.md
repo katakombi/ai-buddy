@@ -1,23 +1,24 @@
 <!-- pi-language: de -->
-# Gateway — Minimaler Reverse-Proxy mit Service-Routing und API-Key-Auth (Task 04a)
+# Gateway — Minimaler Reverse-Proxy mit Service-Routing, API-Key-Auth und Key-Store-Hot-Reload (Task 05)
 
 Eigenständiges Go-Modul (`gateway/`) für das künftige AI-Buddy Access
 Gateway auf OpenWrt. **Entwicklungsstadium: ausschließlich für lokale
 Tests** — keine Privileges, kein Rate Limiting, kein Config-Hot-Reload,
-kein Key-Store-Hot-Reload, keine zusätzlichen Dependencies (nur Go-
-Standardbibliothek).
+keine zusätzlichen Dependencies (nur Go-Standardbibliothek).
 
 Seit Task 03 wird das Upstream-Ziel über eine JSON-Konfiguration mit
 mehreren Routen gesetzt (`--config <datei>`). Seit Task 04 authentifiziert
 sich der Gateway vor dem Weiterleiten gegen einen SHA-256-Key-Store im
 bestehenden AI-Buddy-Format.
 
-Das Härtungspaket Task 04a ergänzt: den ReverseProxy via `Rewrite`/`SetURL`
+Das Härtungspaket Task 04a ergänzte: den ReverseProxy via `Rewrite`/`SetURL`
 mit bereinigten Client-Headern (R01), die konservative Ablehnung
 mehrdeutiger Pfade (R02), Fehlermeldungen ohne URL-Rückspiegelung (R03),
 strikte JSON-Validierung inklusive doppelter Feldnamen (R04/R05/R07),
-vereinachte Credential-Header-Prüfung (R06) und absicherungen gegen
-blockierende Tests (R08).
+vereinachte Credential-Header-Prüfung (R06) und Absicherungen gegen
+blockierende Tests (R08). Seit Task 05 wird der Key-Store zusätzlich
+alle 5 Sekunden neu eingelesen, sodass Key-Änderungen ohne Neustart
+wirken.
 
 ## Build
 
@@ -49,8 +50,10 @@ Auch lokale produktive Key-Dateien (`keys.json`, `keys.*.json`,
 
 Einziger CLI-Parameter ist `--config` (erforderlich). Lausch-Adresse,
 Key-Store und Routen kommen vollständig aus der Konfigurationsdatei.
-Der Key-Store wird **einmal beim Programmstart** eingelesen; Änderungen
-erstreckt nach einem Neustart.
+Der Key-Store wird beim Start validiert eingelesen und danach im
+Hintergrund alle 5 Sekunden neu eingelesen (siehe „Key-Store-Hot-Reload“);
+die Konfiguration selbst wird **nicht** hot-reloadet — dafür ist ein
+Neustart nötig.
 
 ## Konfigurationsformat
 
@@ -113,7 +116,14 @@ SHA-256 beschränkten Variante:
   Felder zuordnet) sind ein Fehler.
 - Eindeutige, nicht leere Labels; keine doppelten Digests.
 - Vorhandene Metadaten (`default`, `created`, `rotated`) werden akzeptiert
-  und ignoriert; `version` muss `1` sein; leere Key-Listen sind zulässig.
+  und ignoriert; `created` und `rotated` sind Zeitstempel-Strings (so
+  speichert sie `buddy-keys.py`), ein boolesches `rotated` wird abgelehnt;
+  `version` muss `1` sein; leere Key-Listen sind zulässig.
+- Objektfeldnamen mit Nicht-ASCII-Zeichen werden abgelehnt: `encoding/json`
+  faltet Feldnamen per `unicode.SimpleFold` (z. B. ſ → s), `strings.ToLower`
+  kann davon abweichen — der Gateway lehnt solche Feldnamen ab, statt zu
+  raten, welche Faltung gilt. Werte (Labels, Digeste) dürfen weiterhin
+  Nicht-ASCII enthalten.
 - Ungültige oder nicht lesbare Key-Datei → Programmabbruch **vor** dem
   Listener-Start (Exit-Code 1).
 - Ein gültiger leerer Key-Store (`"keys": []`) ist zulässig und verweigert
@@ -124,6 +134,33 @@ Der Beispiel-Digest in `keys.example.json` ist zufällig erzeugt; es gibt
 bewusst keinen zugehörigen Klartext. Vor dem Einsatz durch einen echten
 Store ersetzen (z. B. mit `proxy/buddy-keys.py` erzeugte Digests
 übernehmen).
+
+## Key-Store-Hot-Reload (Task 05)
+
+Nach dem erfolgreichen Start liest der Gateway die Key-Datei alle
+**5 Sekunden** erneut ein (`keyStoreReloadInterval`). Änderungen an
+Labels, Digesten oder die Ersetzung durch einen leeren Store wirken ohne
+Neustart:
+
+- Der aktive Store wird über einen `atomic.Pointer[keyStore]` ausgetauscht;
+  jeder Request authentifiziert gegen **genau einen** konsistenten
+  Snapshot — ein laufender Request wird durch einen Reload nie unterbrochen
+  oder mitten im Lauf umgeschaltet.
+- Geladene Stores sind immutable; ersetzt wird der aktive Store
+  ausschließlich durch einen vollständig validierten neuen Store.
+- Fehlende, nicht lesbare oder ungültige Dateien lassen den **letzten
+  gültigen Store** aktiv (kein Fail-Open).
+- Reload-Fehler werden **einmal pro Fehlerepisode** protokolliert (kein
+  Log-Spam bei dauerhaft kaputter Datei) plus einmalig bei Wiederherstellung;
+  die Meldungen nennen nur Pfade, Feldnamen und Labels, niemals Key-Material.
+- Ein gültiger **leerer** Store verweigert nach dem Swap sämtliche weiteren
+  Requests (401).
+- Der Reload-Worker endet kontrolliert über ein Stop-Signal, wenn der
+  Server beendet wird.
+
+Bewusst **keine** mtime-Optimierung und **kein** Filesystem-Watcher: Das
+feste Intervall hält den Reload-Pfad identisch, ob sich etwas geändert
+hat oder nicht.
 
 ## Authentifizierung
 
@@ -263,10 +300,25 @@ Testabbruch freigegeben (`sync.Once` + `t.Cleanup` + Context-Select);
 Synchronisation erfolgt über Channels statt fester Wartezeiten. Die
 Suite läuft unter `go test -count=20 -timeout=120s` stabil.
 
+Hot-Reload-Tests (Task 05, `reload_test.go`): Hinzufügen/Entfernen/
+Rotieren eines Keys ohne Neustart, Swap gegen einen gültigen leeren
+Store, fehlende/ungültige Datei nach erfolgreichem Start (letzter gültiger
+Store bleibt aktiv), Wiederherstellung nach Reload-Fehler, laufende
+Requests werden durch einen Mid-Flight-Swap nicht abgebrochen, der
+Hintergrund-Worker greift Dateiänderungen selbst auf und endet kontrolliert
+(negatives Fenster nach Stop), Reload-Fehler werden genau einmal pro
+Episode protokolliert, sowie ein Nebenläufigkeitstest (mehrere
+Auth-Requests während des Worker-Churns zwischen gültigen, leeren und
+ungültigen Stores — alle Antworten 200/401, unter `-race`). Die
+Reload-Auslösung selbst wird direkt und deterministisch über
+`reloadKeyStore` getestet; die Worker-Tests nutzen 5–10 ms Intervalle und
+begrenzte Poll-Fenster.
+
 ## Verhalten
 
 - Methode, URL-Pfad, Query-Parameter und Request-Body gehen **unverändert**
-  an den Upstream (`httputil.NewSingleHostReverseProxy`, kein Director-Eingriff).
+  an den Upstream (`httputil.ReverseProxy` mit `Rewrite`/`SetURL`, kein
+  Director-Eingriff).
 - Upstream-Statuscodes und Response-Bodies werden 1:1 durchgereicht.
 - `FlushInterval = -1`: jeder Response-Write wird sofort geflusht — SSE-
   Events erreichen den Client ohne zusätzliche Pufferung.
@@ -280,5 +332,5 @@ Suite läuft unter `go test -count=20 -timeout=120s` stabil.
 
 Task 01 (`docs/gateway/proxy-inventory.md`) → Task 02 (Forwarding-Grundgerüst)
 → Task 03 (Service-Routing) → Task 04 (API-Key-Authentifizierung) →
-**Task 04a (Review & Bugfixing R01–R08, dieses Update)** → spätere Tasks:
-Privileges/Identity-Header, WireGuard.
+Task 04a (Review & Bugfixing R01–R08) → **Task 05 (Key-Store-Hot-Reload,
+dieses Update)** → spätere Tasks: Privileges/Identity-Header, WireGuard.

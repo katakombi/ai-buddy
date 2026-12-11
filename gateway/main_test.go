@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -97,7 +98,9 @@ func startGateway(t *testing.T, routesJSON string, keys []string) *httptest.Serv
 	if err != nil {
 		t.Fatalf("buildRoutes: %v", err)
 	}
-	srv := httptest.NewServer(newRouterHandler(routes, store))
+	active := &atomic.Pointer[keyStore]{}
+	active.Store(store)
+	srv := httptest.NewServer(newRouterHandler(routes, active))
 	t.Cleanup(srv.Close)
 	return srv
 }

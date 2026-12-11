@@ -12,10 +12,14 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 )
 
-// keyStore holds the SHA-256 digests of the accepted API keys. It is
-// loaded once at startup (see loadKeyStore); there is no hot reload.
+// keyStore holds the SHA-256 digests of the accepted API keys. Loaded
+// stores are immutable; the gateway swaps them atomically on hot reload
+// (see reloadKeyStore and startKeyStoreReload).
 type keyStore struct {
 	entries []storedKey
 }
@@ -41,13 +45,15 @@ type keysFile struct {
 // keyEntry is one entry of the key store. Value is kept as raw JSON only
 // to detect and reject plaintext keys — any "value" field, including an
 // empty string or null, is an error; the gateway store accepts SHA-256
-// digests only. Created and Rotated are the per-entry metadata fields of
-// the original format.
+// digests only. Created and Rotated carry the per-entry metadata of the
+// original AI-Buddy format; buddy-keys.py stores timestamps there, so
+// Rotated is a string, not a boolean. Both fields are accepted and
+// ignored.
 type keyEntry struct {
 	Label   string          `json:"label"`
 	SHA256  string          `json:"sha256"`
 	Created string          `json:"created"`
-	Rotated bool            `json:"rotated"`
+	Rotated string          `json:"rotated"`
 	Value   json.RawMessage `json:"value"`
 }
 
@@ -113,6 +119,59 @@ func loadKeyStore(path string) (*keyStore, error) {
 		store.entries = append(store.entries, storedKey{label: entry.Label, digest: digest})
 	}
 	return store, nil
+}
+
+// keyStoreReloadInterval is how often the running gateway re-reads the
+// key store file.
+const keyStoreReloadInterval = 5 * time.Second
+
+// reloadKeyStore performs one hot reload attempt: it reads and validates
+// the key store file and swaps the active store if and only if the result
+// is fully valid. Loaded stores are immutable and the atomic pointer
+// hands each request exactly one consistent snapshot, so a swap never
+// disturbs a request that is already running. On any error the previous
+// store stays active.
+func reloadKeyStore(path string, active *atomic.Pointer[keyStore]) error {
+	next, err := loadKeyStore(path)
+	if err != nil {
+		return err
+	}
+	active.Store(next)
+	return nil
+}
+
+// startKeyStoreReload re-reads the key store every interval in the
+// background and returns the function that stops the worker. Errors are
+// logged once per failure episode so a broken file cannot spam the log;
+// loadKeyStore errors only name paths, field names and labels, never key
+// material. There is no mtime shortcut and no filesystem watcher on
+// purpose: the fixed interval keeps the reload path identical whether or
+// not anything changed.
+func startKeyStoreReload(path string, active *atomic.Pointer[keyStore], interval time.Duration, logf func(string, ...any)) func() {
+	stop := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		failed := false
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				err := reloadKeyStore(path, active)
+				switch {
+				case err != nil && !failed:
+					logf("key store reload failed, keeping last valid store: %v", err)
+					failed = true
+				case err == nil && failed:
+					logf("key store reload recovered")
+					failed = false
+				}
+			}
+		}
+	}()
+	var once sync.Once
+	return func() { once.Do(func() { close(stop) }) }
 }
 
 // parseDigest decodes a SHA-256 digest given as 64 hexadecimal characters

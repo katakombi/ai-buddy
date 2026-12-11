@@ -216,10 +216,25 @@ func TestCheckDuplicateJSONFields(t *testing.T) {
 		`[{"a":1},{"a":2}]`, // separate array elements
 		`{"empty":{},"also_empty":[]}`,
 		`{"a":"1","b":"1"}`, // equal values, distinct keys
+
+		`{"label":"user \u00e9","keys":[]}`, // non-ASCII inside a value is fine
 	}
 	for _, doc := range valid {
 		if err := checkDuplicateJSONFields([]byte(doc)); err != nil {
 			t.Errorf("checkDuplicateJSONFields(%s) = %v, want nil", doc, err)
+		}
+	}
+	// Non-ASCII field names are rejected (their folding is ambiguous
+	// between strings.ToLower and encoding/json); the JSON escapes keep
+	// this test source ASCII.
+	rejected := []string{
+		`{"label":"x","l\u00e4bel":"y"}`,
+		`{"keys":[{"l\u00e4bel":"x"}],"version":1}`,
+		`{"\u212a":1}`,
+	}
+	for _, doc := range rejected {
+		if err := checkDuplicateJSONFields([]byte(doc)); err == nil {
+			t.Errorf("checkDuplicateJSONFields(%s) = nil, want non-ASCII field name error", doc)
 		}
 	}
 	duplicates := []string{

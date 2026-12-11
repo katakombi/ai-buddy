@@ -1,0 +1,490 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// labeledKey pairs a key store label with its plaintext test key.
+type labeledKey struct {
+	label string
+	key   string
+}
+
+// writeLabeledStore writes a key store file holding SHA-256 digests of
+// the given plaintext keys under the given labels. No entries produce a
+// valid empty store.
+func writeLabeledStore(t *testing.T, path string, entries ...labeledKey) {
+	t.Helper()
+	type entry struct {
+		Label  string `json:"label"`
+		SHA256 string `json:"sha256"`
+	}
+	store := struct {
+		Version int     `json:"version"`
+		Keys    []entry `json:"keys"`
+	}{Version: 1, Keys: []entry{}}
+	for _, e := range entries {
+		store.Keys = append(store.Keys, entry{Label: e.label, SHA256: testDigest(e.key)})
+	}
+	data, err := json.Marshal(store)
+	if err != nil {
+		t.Fatalf("marshal keys: %v", err)
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatalf("write keys file: %v", err)
+	}
+}
+
+// logCollector captures the reload worker's log lines so tests can assert
+// on them without touching the global logger.
+type logCollector struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (c *logCollector) logf(format string, args ...any) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.lines = append(c.lines, fmt.Sprintf(format, args...))
+}
+
+func (c *logCollector) count(substr string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := 0
+	for _, line := range c.lines {
+		if strings.Contains(line, substr) {
+			n++
+		}
+	}
+	return n
+}
+
+// reloadHarness bundles a gateway server whose key store file can be
+// swapped under it, plus the optional background reload worker and its
+// captured log. With interval 0 no worker runs and tests drive reloads
+// synchronously via reload().
+type reloadHarness struct {
+	srv      *httptest.Server
+	keysPath string
+	active   *atomic.Pointer[keyStore]
+	logs     logCollector
+	stopWork func()
+}
+
+func startReloadHarness(t *testing.T, entries []labeledKey, interval time.Duration) *reloadHarness {
+	t.Helper()
+	keysPath := filepath.Join(t.TempDir(), "keys.json")
+	writeLabeledStore(t, keysPath, entries...)
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "ok")
+	}))
+	t.Cleanup(backend.Close)
+
+	routes, err := buildRoutes(&Config{Routes: []RouteConfig{{Prefix: "/api", Upstream: backend.URL}}})
+	if err != nil {
+		t.Fatalf("buildRoutes: %v", err)
+	}
+	store, err := loadKeyStore(keysPath)
+	if err != nil {
+		t.Fatalf("loadKeyStore: %v", err)
+	}
+	active := &atomic.Pointer[keyStore]{}
+	active.Store(store)
+
+	h := &reloadHarness{
+		srv:      httptest.NewServer(newRouterHandler(routes, active)),
+		keysPath: keysPath,
+		active:   active,
+	}
+	t.Cleanup(h.srv.Close)
+	if interval > 0 {
+		h.stopWork = startKeyStoreReload(keysPath, active, interval, h.logs.logf)
+		t.Cleanup(h.stopWork)
+	}
+	return h
+}
+
+// reload performs one synchronous reload attempt and returns its error.
+func (h *reloadHarness) reload() error {
+	return reloadKeyStore(h.keysPath, h.active)
+}
+
+// status performs an authenticated GET and returns the response status.
+func (h *reloadHarness) status(t *testing.T, key string) int {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, h.srv.URL+"/api/x", nil)
+	if err != nil {
+		t.Fatalf("build request: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+key)
+	resp, err := testHTTPClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET: %v", err)
+	}
+	defer resp.Body.Close()
+	io.Copy(io.Discard, resp.Body)
+	return resp.StatusCode
+}
+
+// waitForStatus polls status() until the expected code arrives or the
+// timeout expires; used where the background worker must apply a change.
+func (h *reloadHarness) waitForStatus(t *testing.T, key string, want int, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		if got := h.status(t, key); got == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("status for key did not reach %d within %v", want, timeout)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// TestKeyStoreReloadAddRemoveRotate checks that keys can be added,
+// removed and rotated without restarting the gateway.
+func TestKeyStoreReloadAddRemoveRotate(t *testing.T) {
+	h := startReloadHarness(t, []labeledKey{{"user-a", testKey}}, 0)
+	if got := h.status(t, testKey); got != 200 {
+		t.Fatalf("initial key status = %d, want 200", got)
+	}
+	if got := h.status(t, secondTestKey); got != 401 {
+		t.Fatalf("unknown key status = %d, want 401", got)
+	}
+
+	// Add a second key.
+	writeLabeledStore(t, h.keysPath,
+		labeledKey{"user-a", testKey}, labeledKey{"user-b", secondTestKey})
+	if err := h.reload(); err != nil {
+		t.Fatalf("reload after add: %v", err)
+	}
+	if got := h.status(t, secondTestKey); got != 200 {
+		t.Errorf("added key status = %d, want 200", got)
+	}
+
+	// Remove the first key again.
+	writeLabeledStore(t, h.keysPath, labeledKey{"user-b", secondTestKey})
+	if err := h.reload(); err != nil {
+		t.Fatalf("reload after remove: %v", err)
+	}
+	if got := h.status(t, testKey); got != 401 {
+		t.Errorf("removed key status = %d, want 401", got)
+	}
+	if got := h.status(t, secondTestKey); got != 200 {
+		t.Errorf("remaining key status = %d, want 200", got)
+	}
+
+	// Rotate user-b: same label, new plaintext key (as buddy-keys.py
+	// rotate does).
+	rotatedKey := "gw-rotated-test-key"
+	writeLabeledStore(t, h.keysPath, labeledKey{"user-b", rotatedKey})
+	if err := h.reload(); err != nil {
+		t.Fatalf("reload after rotate: %v", err)
+	}
+	if got := h.status(t, secondTestKey); got != 401 {
+		t.Errorf("rotated-out key status = %d, want 401", got)
+	}
+	if got := h.status(t, rotatedKey); got != 200 {
+		t.Errorf("rotated-in key status = %d, want 200", got)
+	}
+}
+
+// TestKeyStoreReloadEmptyStoreDeniesAll checks that swapping in a valid
+// empty store denies every subsequent request.
+func TestKeyStoreReloadEmptyStoreDeniesAll(t *testing.T) {
+	h := startReloadHarness(t, []labeledKey{{"user-a", testKey}}, 0)
+	if got := h.status(t, testKey); got != 200 {
+		t.Fatalf("initial key status = %d, want 200", got)
+	}
+	writeLabeledStore(t, h.keysPath) // valid empty store
+	if err := h.reload(); err != nil {
+		t.Fatalf("empty store must be a valid reload target: %v", err)
+	}
+	if got := h.status(t, testKey); got != 401 {
+		t.Errorf("status after empty-store swap = %d, want 401", got)
+	}
+}
+
+// TestKeyStoreReloadKeepsLastValidStore checks that a missing or invalid
+// file after a successful startup keeps the last valid store active.
+func TestKeyStoreReloadKeepsLastValidStore(t *testing.T) {
+	h := startReloadHarness(t, []labeledKey{{"user-a", testKey}}, 0)
+
+	// Invalid content: the reload fails and the old store stays.
+	if err := os.WriteFile(h.keysPath, []byte(`{"version":1,"keys":[{"label":"`), 0o600); err != nil {
+		t.Fatalf("write invalid keys: %v", err)
+	}
+	if err := h.reload(); err == nil {
+		t.Error("reload with an invalid file must fail")
+	}
+	if got := h.status(t, testKey); got != 200 {
+		t.Errorf("last valid store must stay active, status = %d, want 200", got)
+	}
+
+	// Missing file: same behavior.
+	if err := os.Remove(h.keysPath); err != nil {
+		t.Fatalf("remove keys file: %v", err)
+	}
+	if err := h.reload(); err == nil {
+		t.Error("reload with a missing file must fail")
+	}
+	if got := h.status(t, testKey); got != 200 {
+		t.Errorf("last valid store must stay active, status = %d, want 200", got)
+	}
+}
+
+// TestKeyStoreReloadRecoversAfterFailure checks that after a failed
+// reload the next valid file takes effect again.
+func TestKeyStoreReloadRecoversAfterFailure(t *testing.T) {
+	h := startReloadHarness(t, []labeledKey{{"user-a", testKey}}, 0)
+
+	if err := os.WriteFile(h.keysPath, []byte(`not json at all`), 0o600); err != nil {
+		t.Fatalf("write invalid keys: %v", err)
+	}
+	if err := h.reload(); err == nil {
+		t.Fatal("reload with an invalid file must fail")
+	}
+
+	writeLabeledStore(t, h.keysPath,
+		labeledKey{"user-a", testKey}, labeledKey{"user-b", secondTestKey})
+	if err := h.reload(); err != nil {
+		t.Fatalf("recovery reload failed: %v", err)
+	}
+	if got := h.status(t, secondTestKey); got != 200 {
+		t.Errorf("recovered store: new key status = %d, want 200", got)
+	}
+	if got := h.status(t, testKey); got != 200 {
+		t.Errorf("recovered store: old key status = %d, want 200", got)
+	}
+}
+
+// TestKeyStoreReloadDoesNotAbortInFlightRequests checks that a store
+// swap while a request is being served leaves that request untouched:
+// every request authenticates against exactly one snapshot.
+func TestKeyStoreReloadDoesNotAbortInFlightRequests(t *testing.T) {
+	var releaseOnce sync.Once
+	releaseCh := make(chan struct{})
+	release := func() { releaseOnce.Do(func() { close(releaseCh) }) }
+	started := make(chan struct{}, 1)
+	var startedOnce sync.Once
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		startedOnce.Do(func() { close(started) })
+		select {
+		case <-releaseCh:
+		case <-r.Context().Done():
+		}
+		fmt.Fprint(w, "ok")
+	}))
+	t.Cleanup(backend.Close) // runs after release (registered first, LIFO)
+	t.Cleanup(release)
+
+	routes, err := buildRoutes(&Config{Routes: []RouteConfig{{Prefix: "/api", Upstream: backend.URL}}})
+	if err != nil {
+		t.Fatalf("buildRoutes: %v", err)
+	}
+	keysPath := filepath.Join(t.TempDir(), "keys.json")
+	writeLabeledStore(t, keysPath, labeledKey{"user-a", testKey})
+	active := &atomic.Pointer[keyStore]{}
+	store, err := loadKeyStore(keysPath)
+	if err != nil {
+		t.Fatalf("loadKeyStore: %v", err)
+	}
+	active.Store(store)
+	srv := httptest.NewServer(newRouterHandler(routes, active))
+	t.Cleanup(srv.Close)
+
+	results := make(chan int, 1)
+	go func() {
+		req, err := http.NewRequest(http.MethodGet, srv.URL+"/api/x", nil)
+		if err != nil {
+			results <- -1
+			return
+		}
+		req.Header.Set("Authorization", "Bearer "+testKey)
+		resp, err := testHTTPClient.Do(req)
+		if err != nil {
+			results <- -1
+			return
+		}
+		defer resp.Body.Close()
+		results <- resp.StatusCode
+	}()
+
+	waitFor(t, started, 5*time.Second, "backend to receive the in-flight request")
+
+	// Swap the whole store while the request is mid-flight.
+	writeLabeledStore(t, keysPath, labeledKey{"user-b", secondTestKey})
+	if err := reloadKeyStore(keysPath, active); err != nil {
+		t.Fatalf("mid-flight reload: %v", err)
+	}
+
+	release()
+	if got := waitFor(t, results, 5*time.Second, "in-flight response"); got != 200 {
+		t.Errorf("in-flight request status = %d, want 200 (the swap must not disturb it)", got)
+	}
+}
+
+// TestKeyStoreReloadWorkerLifecycle checks that the background worker
+// applies file changes on its own and stops cleanly when asked.
+func TestKeyStoreReloadWorkerLifecycle(t *testing.T) {
+	h := startReloadHarness(t, []labeledKey{{"user-a", testKey}}, 10*time.Millisecond)
+	if got := h.status(t, testKey); got != 200 {
+		t.Fatalf("initial key status = %d, want 200", got)
+	}
+
+	// Change the file; the worker must pick it up without a restart.
+	writeLabeledStore(t, h.keysPath,
+		labeledKey{"user-a", testKey}, labeledKey{"user-b", secondTestKey})
+	h.waitForStatus(t, secondTestKey, 200, 5*time.Second)
+
+	// Stop the worker; further file changes must no longer apply.
+	h.stopWork()
+	writeLabeledStore(t, h.keysPath, labeledKey{"user-b", secondTestKey})
+	time.Sleep(100 * time.Millisecond) // many worker intervals
+	if got := h.status(t, testKey); got != 200 {
+		t.Errorf("after worker stop the store changed anyway: user-a status = %d, want 200", got)
+	}
+	if got := h.status(t, secondTestKey); got != 200 {
+		t.Errorf("after worker stop: user-b status = %d, want 200", got)
+	}
+}
+
+// TestKeyStoreReloadWorkerLogsOncePerFailure checks that a broken file
+// is logged once per failure episode (no log spam) and that recovery is
+// logged once as well.
+func TestKeyStoreReloadWorkerLogsOncePerFailure(t *testing.T) {
+	h := startReloadHarness(t, []labeledKey{{"user-a", testKey}}, 10*time.Millisecond)
+
+	// Break the file and let many ticks pass.
+	if err := os.WriteFile(h.keysPath, []byte(`{"version":2,"keys":[]}`), 0o600); err != nil {
+		t.Fatalf("write invalid keys: %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for h.logs.count("reload failed") == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the reload failure was never logged")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(150 * time.Millisecond) // many more failed ticks
+	if n := h.logs.count("reload failed"); n != 1 {
+		t.Errorf("the failure was logged %d times, want exactly 1", n)
+	}
+
+	// Restore a valid store: recovery gets logged and the store works.
+	writeLabeledStore(t, h.keysPath, labeledKey{"user-a", testKey})
+	deadline = time.Now().Add(5 * time.Second)
+	for h.logs.count("recovered") == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the recovery was never logged")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := h.status(t, testKey); got != 200 {
+		t.Errorf("status after recovery = %d, want 200", got)
+	}
+}
+
+// TestKeyStoreReloadConcurrentAuth hammers authentication while the
+// background worker swaps between valid, empty and invalid stores. Every
+// response must be a well-formed 200 or 401, and the final state must be
+// consistent; run with -race to prove the atomic swap is safe.
+func TestKeyStoreReloadConcurrentAuth(t *testing.T) {
+	h := startReloadHarness(t, []labeledKey{{"user-a", testKey}}, 5*time.Millisecond)
+
+	// Precompute the churn states as raw file content so the churn
+	// goroutine never needs to fail the test itself.
+	states := make([][]byte, 0, 4)
+	for _, entries := range [][]labeledKey{
+		{{"user-a", testKey}},
+		{{"user-a", testKey}, {"user-b", secondTestKey}},
+		{}, // valid empty store
+	} {
+		p := filepath.Join(t.TempDir(), "keys.json")
+		writeLabeledStore(t, p, entries...)
+		data, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatalf("read churn state: %v", err)
+		}
+		states = append(states, data)
+	}
+	states = append(states, []byte(`{"version":1,"keys":[`)) // invalid content
+
+	churnDone := make(chan struct{})
+	go func() {
+		defer close(churnDone)
+		for i := 0; i < 200; i++ {
+			if err := os.WriteFile(h.keysPath, states[i%len(states)], 0o600); err != nil {
+				t.Errorf("churn write: %v", err)
+				return
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+	}()
+
+	results := make(chan int, 512)
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 100; i++ {
+				key := testKey
+				if i%3 == 0 {
+					key = secondTestKey
+				}
+				req, err := http.NewRequest(http.MethodGet, h.srv.URL+"/api/x", nil)
+				if err != nil {
+					results <- -1
+					continue
+				}
+				req.Header.Set("Authorization", "Bearer "+key)
+				resp, err := testHTTPClient.Do(req)
+				if err != nil {
+					results <- -1
+					continue
+				}
+				resp.Body.Close()
+				results <- resp.StatusCode
+			}
+		}()
+	}
+
+	<-churnDone
+	wg.Wait()
+	close(results)
+	for code := range results {
+		if code != 200 && code != 401 {
+			t.Fatalf("unexpected status %d during concurrent reloads", code)
+		}
+	}
+
+	// Final consistency: stop the worker, restore the original store
+	// synchronously and assert the end state deterministically.
+	h.stopWork()
+	writeLabeledStore(t, h.keysPath, labeledKey{"user-a", testKey})
+	if err := h.reload(); err != nil {
+		t.Fatalf("final reload: %v", err)
+	}
+	if got := h.status(t, testKey); got != 200 {
+		t.Errorf("after churn the first key status = %d, want 200", got)
+	}
+	if got := h.status(t, secondTestKey); got != 401 {
+		t.Errorf("after churn the second key status = %d, want 401", got)
+	}
+}
