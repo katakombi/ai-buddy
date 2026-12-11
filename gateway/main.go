@@ -31,6 +31,16 @@
 // alter the generated ones. Backends must accept these headers only from
 // a trusted gateway (see README).
 //
+// The authorization context also carries the trusted client IP of the
+// request as X-AI-Buddy-Client-IP. The immediate sender (the host part
+// of RemoteAddr) is the client IP unless it matches a configured
+// trusted_proxies CIDR; for a request from a trusted proxy the single
+// X-Real-IP header value is the client IP, and missing, multiple or
+// invalid values are answered with HTTP 400 without reaching the
+// upstream. X-Forwarded-For is never evaluated, IPv4-mapped IPv6
+// addresses are unmapped and addresses with a zone identifier are
+// invalid.
+//
 // This stage is intended for local testing only: no rate limiting and no
 // config hot reload. The key store (keys and profiles together) is
 // re-read every few seconds and swapped atomically, so key and privilege
@@ -45,8 +55,10 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/netip"
 	"net/url"
 	"os"
 	"sort"
@@ -73,6 +85,7 @@ const (
 	headerPrincipal  = "X-AI-Buddy-Principal"
 	headerPrivileges = "X-AI-Buddy-Privileges"
 	headerRequestID  = "X-AI-Buddy-Request-ID"
+	headerClientIP   = "X-AI-Buddy-Client-IP"
 )
 
 // authContextKey is the private context key under which the handler
@@ -81,13 +94,14 @@ const (
 type authContextKey struct{}
 
 // authContext is the trusted authorization context of one request: the
-// label of the authenticated key, its privileges and a per-request ID.
-// It travels request-locally through the request context to the
-// Rewrite function; nothing global is mutated and no request data is
-// shared between requests.
+// label of the authenticated key, its privileges, the trusted client IP
+// and a per-request ID. It travels request-locally through the request
+// context to the Rewrite function; nothing global is mutated and no
+// request data is shared between requests.
 type authContext struct {
 	principal  string
 	privileges []string
+	clientIP   netip.Addr
 	requestID  string
 }
 
@@ -100,6 +114,63 @@ func newRequestID() (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(b[:]), nil
+}
+
+// parseClientAddr parses a bare IP address as found in X-Real-IP or in
+// the host part of RemoteAddr. Addresses with a zone identifier are
+// rejected: the zone is link-local scope information that is
+// meaningless once the packet has arrived. IPv4-mapped IPv6 addresses
+// are unmapped so an IPv4 client is reported consistently as IPv4.
+func parseClientAddr(s string) (netip.Addr, bool) {
+	addr, err := netip.ParseAddr(s)
+	if err != nil || addr.Zone() != "" {
+		return netip.Addr{}, false
+	}
+	return addr.Unmap(), true
+}
+
+// isTrustedProxy reports whether the immediate sender addr falls into
+// any of the configured trusted-proxy CIDRs.
+func isTrustedProxy(prefixes []netip.Prefix, addr netip.Addr) bool {
+	for _, p := range prefixes {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveClientIP determines the trusted client IP of a request.
+//
+// The immediate sender (the host part of r.RemoteAddr) is the only
+// source when it is not a configured trusted proxy: in that case every
+// forwarding header is ignored. When the sender is a trusted proxy, the
+// single X-Real-IP header value is the only source; it must contain
+// exactly one valid IP address, otherwise resolution fails and the
+// request is answered with HTTP 400 before any upstream call. X-Real-
+// IP is read before the forwarding headers are stripped. X-Forwarded-
+// For is never evaluated.
+func resolveClientIP(r *http.Request, trustedPrefixes []netip.Prefix) (netip.Addr, bool) {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	sender, ok := parseClientAddr(host)
+	if !ok {
+		return netip.Addr{}, false
+	}
+	if !isTrustedProxy(trustedPrefixes, sender) {
+		return sender, true
+	}
+	values := r.Header.Values("X-Real-IP")
+	if len(values) != 1 {
+		return netip.Addr{}, false
+	}
+	client, ok := parseClientAddr(strings.TrimSpace(values[0]))
+	if !ok {
+		return netip.Addr{}, false
+	}
+	return client, true
 }
 
 // newReverseProxy builds the reverse proxy for the given upstream origin.
@@ -127,6 +198,7 @@ func newReverseProxy(target *url.URL) *httputil.ReverseProxy {
 			if ac, ok := pr.Out.Context().Value(authContextKey{}).(*authContext); ok {
 				pr.Out.Header.Set(headerPrincipal, ac.principal)
 				pr.Out.Header.Set(headerPrivileges, strings.Join(ac.privileges, ","))
+				pr.Out.Header.Set(headerClientIP, ac.clientIP.String())
 				pr.Out.Header.Set(headerRequestID, ac.requestID)
 			}
 		},
@@ -263,9 +335,11 @@ func hasPrivilege(privileges []string, name string) bool {
 // ReverseProxy instances are fixed at startup; the key store is read from
 // the atomic pointer once per request, so every request authenticates
 // against exactly one consistent snapshot even while a hot reload swaps
-// the store underneath. With strip_prefix enabled the configured prefix
-// is removed from the upstream path; an empty resulting path becomes '/'.
-func newRouterHandler(routes []route, active *atomic.Pointer[keyStore]) http.Handler {
+// the store underneath. trustedProxies holds the validated CIDRs whose
+// senders may supply the client IP via X-Real-IP. With strip_prefix
+// enabled the configured prefix is removed from the upstream path; an
+// empty resulting path becomes '/'.
+func newRouterHandler(routes []route, trustedProxies []netip.Prefix, active *atomic.Pointer[keyStore]) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if ambiguousPath(r.URL) {
 			http.Error(w, "Bad Request: ambiguous path", http.StatusBadRequest)
@@ -298,6 +372,16 @@ func newRouterHandler(routes []route, active *atomic.Pointer[keyStore]) http.Han
 			writeAuthzError(w)
 			return
 		}
+		// Trusted client IP (task 08): resolved from the immediate sender
+		// or — for a trusted proxy — from its X-Real-IP header, before
+		// the incoming forwarding headers are stripped. A request whose
+		// client IP cannot be determined is rejected with 400 and never
+		// reaches the upstream.
+		clientIP, ok := resolveClientIP(r, trustedProxies)
+		if !ok {
+			http.Error(w, "Bad Request: invalid client IP", http.StatusBadRequest)
+			return
+		}
 		// Build the request-local authorization context from the same
 		// identity the request authenticated against; the key store is
 		// not loaded again here.
@@ -310,6 +394,7 @@ func newRouterHandler(routes []route, active *atomic.Pointer[keyStore]) http.Han
 		r = r.WithContext(context.WithValue(r.Context(), authContextKey{}, &authContext{
 			principal:  ident.label,
 			privileges: ident.privileges,
+			clientIP:   clientIP,
 			requestID:  requestID,
 		}))
 		// Forwarding metadata and the external credential must never
@@ -368,7 +453,7 @@ func run(args []string) error {
 	stopReload := startKeyStoreReload(cfg.keysPath, active, keyStoreReloadInterval, log.Printf)
 	defer stopReload()
 
-	srv := &http.Server{Addr: cfg.Listen, Handler: newRouterHandler(routes, active)}
+	srv := &http.Server{Addr: cfg.Listen, Handler: newRouterHandler(routes, cfg.trustedPrefixes, active)}
 	log.Printf("gateway listening on %s with %d route(s) and %d api key(s)", cfg.Listen, len(routes), len(store.entries))
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err

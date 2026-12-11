@@ -102,11 +102,17 @@ func startGateway(t *testing.T, routesJSON string, keys []string) *httptest.Serv
 
 // serveGateway loads the configuration and key store in dir (the relative
 // keys_file resolves against the config file) and serves the compiled
-// routes through an httptest server.
+// routes through an httptest server. The configuration trusts no proxy.
 func serveGateway(t *testing.T, dir, routesJSON string) *httptest.Server {
 	t.Helper()
+	return serveGatewayWithConfig(t, dir, fmt.Sprintf(`{"listen":"127.0.0.1:0","keys_file":"keys.json","routes":%s}`, routesJSON))
+}
+
+// serveGatewayWithConfig serves a gateway from a complete configuration
+// JSON text; the keys_file resolves against dir.
+func serveGatewayWithConfig(t *testing.T, dir, cfgText string) *httptest.Server {
+	t.Helper()
 	cfgPath := filepath.Join(dir, "gateway.json")
-	cfgText := fmt.Sprintf(`{"listen":"127.0.0.1:0","keys_file":"keys.json","routes":%s}`, routesJSON)
 	if err := os.WriteFile(cfgPath, []byte(cfgText), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
@@ -124,7 +130,7 @@ func serveGateway(t *testing.T, dir, routesJSON string) *httptest.Server {
 	}
 	active := &atomic.Pointer[keyStore]{}
 	active.Store(store)
-	srv := httptest.NewServer(newRouterHandler(routes, active))
+	srv := httptest.NewServer(newRouterHandler(routes, cfg.trustedPrefixes, active))
 	t.Cleanup(srv.Close)
 	return srv
 }

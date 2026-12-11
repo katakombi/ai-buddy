@@ -84,6 +84,12 @@ func TestLoadConfigInvalid(t *testing.T) {
 		{"required_privilege trailing dot", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[{"prefix":"/api","upstream":"http://127.0.0.1:8888","strip_prefix":false,"required_privilege":"service."}]}`},
 		{"required_privilege empty segment", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[{"prefix":"/api","upstream":"http://127.0.0.1:8888","strip_prefix":false,"required_privilege":"service..llm"}]}`},
 		{"required_privilege with comma", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[{"prefix":"/api","upstream":"http://127.0.0.1:8888","strip_prefix":false,"required_privilege":"service,llm"}]}`},
+		{"trusted_proxies bare IP without prefix", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[` + goodRoute + `],"trusted_proxies":["10.10.0.2"]}`},
+		{"trusted_proxies not a CIDR", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[` + goodRoute + `],"trusted_proxies":["not-a-cidr"]}`},
+		{"trusted_proxies out of range bits", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[` + goodRoute + `],"trusted_proxies":["10.0.0.0/99"]}`},
+		{"trusted_proxies empty entry", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[` + goodRoute + `],"trusted_proxies":[""]}`},
+		{"trusted_proxies with trailing space", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[` + goodRoute + `],"trusted_proxies":["10.0.0.0/8 "]}`},
+		{"trusted_proxies not an array", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[` + goodRoute + `],"trusted_proxies":"10.0.0.0/8"}`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -1,5 +1,5 @@
 <!-- pi-language: de -->
-# Gateway — Minimaler Reverse-Proxy mit Service-Routing, API-Key-Auth, Route-Autorisierung und Authorization-Context (Task 07)
+# Gateway — Minimaler Reverse-Proxy mit Service-Routing, API-Key-Auth, Route-Autorisierung, Authorization-Context und vertrauenswürdiger Client-IP (Task 08)
 
 Eigenständiges Go-Modul (`gateway/`) für das künftige AI-Buddy Access
 Gateway auf OpenWrt. **Entwicklungsstadium: ausschließlich für lokale
@@ -26,7 +26,10 @@ durchgesetzt: Jede Route verlangt ein verpflichtendes
 (case-sensitiv) besitzen muss — sonst HTTP 403 ohne Upstream-Aufruf.
 Seit Task 07 erhält der Upstream für authentifizierte und autorisierte
 Requests zusätzlich einen vertrauenswürdigen Authorization-Context als
-interne `X-AI-Buddy-*`-Header (siehe eigener Abschnitt).
+interne `X-AI-Buddy-*`-Header (siehe eigener Abschnitt). Seit Task 08
+ermittelt der Gateway zusätzlich die vertrauenswürdige Client-IP
+(unmittelbarer Absender oder, bei vertrauenswürdigen Proxys, `X-Real-IP`)
+und gibt sie als `X-AI-Buddy-Client-IP` an den Upstream weiter.
 
 ## Build
 
@@ -82,6 +85,9 @@ Neustart nötig.
       "strip_prefix": true,
       "required_privilege": "service.asr"
     }
+  ],
+  "trusted_proxies": [
+    "10.10.0.2/32"
   ]
 }
 ```
@@ -95,6 +101,7 @@ Neustart nötig.
 | `routes[].upstream` | string | HTTP(S)-Origin, z. B. `http://127.0.0.1:8888` |
 | `routes[].strip_prefix` | bool | Präfix aus dem Upstream-Pfad entfernen |
 | `routes[].required_privilege` | string | Erforderliches Privilege (verpflichtend, seit Task 06b); fehlt es, ist es leer oder ungültig → Konfigurationsfehler vor dem Listener-Start |
+| `trusted_proxies` | array | optionale CIDR-Liste vertrauenswürdiger Proxys (seit Task 08); ungültige CIDRs → Konfigurationsfehler vor dem Listener-Start; fehlende oder leere Liste bedeutet: kein vertrauenswürdiger Proxy |
 
 Unbekannte Felder (auf jeder Ebene) werden abgelehnt. Lauffähige Vorlagen:
 `config.example.json` und `keys.example.json` (beide werden bei jedem
@@ -248,6 +255,7 @@ interne Header:
 | `X-AI-Buddy-Principal` | Label des authentifizierten Keys (Format `[A-Za-z0-9_-]+`, R15) |
 | `X-AI-Buddy-Privileges` | vollständige Privilege-Liste des Keys, kommagetrennt ohne Leerzeichen; da die Route ein nicht leeres Privilege verlangt, enthält jeder weitergeleitete Request mindestens einen Eintrag |
 | `X-AI-Buddy-Request-ID` | 16 Zufallsbytes aus `crypto/rand`, hexadezimal kodiert (32 Kleinbuchstaben), eindeutig pro Request — für Korrelation/Logging, **nicht** zur Authentifizierung |
+| `X-AI-Buddy-Client-IP` | vertrauenswürdige Client-IP des Requests (Task 08); unveränderte Darstellung, IPv4-mapped IPv6 wird entmappt, keine /64-Aggregation (siehe Abschnitt Vertrauenswürdige Client-IP) |
 
 Mechanik:
 
@@ -278,6 +286,44 @@ offener LoadBalancer, Sidecar ohne Firewall), kann die Header fälschen.
 Der Backend muss daher sicherstellen, dass er nur vom Gateway erreichbar
 ist (z. B. Binden an `127.0.0.1`/privates Interface, Firewall,
 mTLS) — die Header selbst sind keine Authentifizierung.
+
+## Vertrauenswürdige Client-IP (Task 08)
+
+Grundlage für späteres Rate Limiting. Die Client-IP wird **vor** dem
+Entfernen der eingehenden Forwarding-Header ermittelt:
+
+1. Unmittelbarer Absender = Host-Teil von `RemoteAddr`.
+2. Absender ist **kein** konfigurierter vertrauenswürdiger Proxy →
+   ausschließlich die unmittelbare IP wird verwendet; sämtliche
+   übermittelten Forwarding-Header werden ignoriert.
+3. Absender **ist** vertrauenswürdiger Proxy (Treffer in einer
+   `trusted_proxies`-CIDR, `net/netip`) → ausschließlich `X-Real-IP`
+   wird verwendet. Der Header muss **genau eine** gültige IP-Adresse
+   enthalten; fehlen, mehrfach (auch kommagetrennt) oder ungültig
+   (inkl. Zonen-Identifier) → **HTTP 400 ohne Upstream-Aufruf**.
+
+Weitere Regeln:
+
+- `X-Forwarded-For` wird **nie** ausgewertet.
+- IPv4-mapped IPv6-Adressen werden via `Unmap()` normalisiert
+  (`::ffff:203.0.113.7` → `203.0.113.7`).
+- Adressen mit Zonen-Identifier (`fe80::1%eth0`) werden abgelehnt.
+- Authentication und Autorisierung laufen vor der Client-IP-Prüfung:
+  ohne gültigen Key gibt es weiterhin 401, ohne Privilege 403; der 400
+  trifft nur Requests, die sonst weitergeleitet worden wären.
+- Die ermittelte Adresse reist im Authorization-Context als
+  `X-AI-Buddy-Client-IP` zum Upstream; clientseitige Kopien werden
+  weiterhin entfernt (Task 04a).
+- Die tatsächliche IPv6-Adresse bleibt unverändert erhalten — eine
+  Aggregation auf /64 erfolgt erst beim späteren Rate Limiting, nicht
+  hier.
+
+**Vertrauensmodell — ausdrücklich:** Der vertrauenswürdige Proxy muss
+`X-Real-IP` **selbst setzen und clientseitige Kopien überschreiben**,
+sonst kann er die von ihm gemeldete Client-IP nicht von einem
+forgten Wert unterscheiden. Nur Proxys in `trusted_proxies` dürfen
+`X-Real-IP` setzten; alle anderen Absender werden aus ihrer
+unmittelbaren IP bestimmt, unabhängig von ihren Headern.
 
 ## Key-Store-Hot-Reload (Task 05)
 
@@ -512,6 +558,19 @@ zeigt, dass eine Privilege-Änderung per Hot-Reload bei neuen Requests
 korrekt weitergegeben wird. R15 liefert Label-Formatzeilen in
 table-driven Invalid-Tests von `auth_test.go`.
 
+Client-IP-Tests (Task 08, `clientip_test.go`): direkter IPv4-Client
+(Absender-IP, gefälschtes `X-Real-IP` und `X-Forwarded-For` werden
+ignoriert), direkter IPv6-Client über den IPv6-Loopback (übersprungen,
+falls kein IPv6 verfügbar), vertrauenswürdiger Proxy mit gültigem
+`X-Real-IP` (inkl. Unmapping IPv4-mapped IPv6, ignoriertem
+`X-Forwarded-For`), manipulierter `Connection`-Header gegen
+das erzeugte `X-AI-Buddy-Client-IP`, Tabelle aus fehlendem/leerem/
+ungültigem/mehrfachem/kommagetrenntem `X-Real-IP` (jeweils 400,
+Backend wird nie getroffen), Vorrang von Authentication vor der
+Client-IP-Prüfung (401), CIDR-Parsing der Konfiguration
+(`TestTrustedProxiesConfigParsing`) sowie gültige/ungültige
+`trusted_proxies`-Zeilen in `config_test.go`.
+
 ## Verhalten
 
 - Methode, URL-Pfad, Query-Parameter und Request-Body gehen **unverändert**
@@ -530,6 +589,10 @@ table-driven Invalid-Tests von `auth_test.go`.
   Authorization-Context als interne `X-AI-Buddy-*`-Header zum Upstream
   (siehe Abschnitt Authorization-Context); abgelehnte Requests tragen
   keine.
+- Die vertrauenswürdige Client-IP wird vor dem Header-Stripping
+  ermittelt (unmittelbarer Absender oder `X-Real-IP` eines
+  vertrauenswürdigen Proxys); fehlendes/mehrfaches/ungültiges
+  `X-Real-IP` → 400 ohne Upstream-Aufruf.
 
 ## Reihenfolge im Gateway-Plan
 
@@ -537,5 +600,6 @@ Task 01 (`docs/gateway/proxy-inventory.md`) → Task 02 (Forwarding-Grundgerüst
 → Task 03 (Service-Routing) → Task 04 (API-Key-Authentifizierung) →
 Task 04a (Review & Bugfixing R01–R08) → Task 05 (Key-Store-Hot-Reload) →
 Task 06a (Privilege-Profile) → Task 06b (Route-Autorisierung) →
-**Task 07 (Authorization-Context, dieses Update)** → spätere Tasks:
-WireGuard.
+Task 07 (Authorization-Context) →
+**Task 08 (Vertrauenswürdige Client-IP, dieses Update)** → spätere
+Tasks: Rate Limiting, WireGuard.

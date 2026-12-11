@@ -99,6 +99,7 @@ type upstreamRequest struct {
 	principal  string
 	privileges string
 	requestID  string
+	clientIP   string
 	bearerSeen bool
 	apiKeySeen bool
 }
@@ -117,6 +118,7 @@ func (l *contextLog) record(r *http.Request) {
 		principal:  r.Header.Get("X-AI-Buddy-Principal"),
 		privileges: r.Header.Get("X-AI-Buddy-Privileges"),
 		requestID:  r.Header.Get("X-AI-Buddy-Request-ID"),
+		clientIP:   r.Header.Get("X-AI-Buddy-Client-IP"),
 		bearerSeen: r.Header.Get("Authorization") != "",
 		apiKeySeen: r.Header.Get("X-API-Key") != "",
 	})

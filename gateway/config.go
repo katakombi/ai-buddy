@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -33,10 +34,21 @@ type Config struct {
 	KeysFile string        `json:"keys_file"`
 	Routes   []RouteConfig `json:"routes"`
 
+	// TrustedProxies lists CIDRs whose sender IP the gateway accepts as
+	// a trusted proxy: for a request arriving from one of them, the
+	// single X-Real-IP header value is the client IP. A missing or empty
+	// list means no trusted proxy; such requests then use their
+	// immediate sender IP and all forwarding headers are ignored.
+	TrustedProxies []string `json:"trusted_proxies"`
+
 	// keysPath is the resolved location of the key store. Relative
 	// keys_file paths resolve against the configuration file's directory;
 	// loadConfig fills this field.
 	keysPath string
+
+	// trustedPrefixes holds the validated trusted_proxies CIDRs;
+	// validate fills this field.
+	trustedPrefixes []netip.Prefix
 }
 
 // loadConfig reads, decodes and validates the JSON configuration file.
@@ -76,7 +88,8 @@ func loadConfig(path string) (*Config, error) {
 	return &cfg, nil
 }
 
-// validate checks the listen address and every route entry.
+// validate checks the listen address, every route entry and the
+// trusted_proxies CIDRs.
 func (c *Config) validate() error {
 	if c.Listen == "" {
 		return errors.New("listen address is required")
@@ -109,6 +122,19 @@ func (c *Config) validate() error {
 		}
 		if err := validatePrivilegeName(rc.RequiredPrivilege); err != nil {
 			return fmt.Errorf("routes[%d] (prefix %q): required_privilege %w", i, rc.Prefix, err)
+		}
+	}
+	// trusted_proxies is optional; every entry must be a valid CIDR
+	// (net/netip). A missing or empty list means no trusted proxy.
+	c.trustedPrefixes = nil
+	if len(c.TrustedProxies) > 0 {
+		c.trustedPrefixes = make([]netip.Prefix, 0, len(c.TrustedProxies))
+		for i, entry := range c.TrustedProxies {
+			prefix, err := netip.ParsePrefix(entry)
+			if err != nil {
+				return fmt.Errorf("trusted_proxies[%d]: %q is not a valid CIDR", i, entry)
+			}
+			c.trustedPrefixes = append(c.trustedPrefixes, prefix)
 		}
 	}
 	return nil

@@ -120,7 +120,7 @@ func startReloadHarness(t *testing.T, entries []labeledKey, interval time.Durati
 	active.Store(store)
 
 	h := &reloadHarness{
-		srv:      httptest.NewServer(newRouterHandler(routes, active)),
+		srv:      httptest.NewServer(newRouterHandler(routes, nil, active)),
 		keysPath: keysPath,
 		active:   active,
 	}
@@ -324,7 +324,7 @@ func TestKeyStoreReloadDoesNotAbortInFlightRequests(t *testing.T) {
 		t.Fatalf("loadKeyStore: %v", err)
 	}
 	active.Store(store)
-	srv := httptest.NewServer(newRouterHandler(routes, active))
+	srv := httptest.NewServer(newRouterHandler(routes, nil, active))
 	t.Cleanup(srv.Close)
 
 	results := make(chan int, 1)
@@ -681,7 +681,7 @@ func TestKeyStoreReloadPrivilegeChangeReachesContext(t *testing.T) {
 	}
 	active := &atomic.Pointer[keyStore]{}
 	active.Store(store)
-	srv := httptest.NewServer(newRouterHandler(routes, active))
+	srv := httptest.NewServer(newRouterHandler(routes, nil, active))
 	t.Cleanup(srv.Close)
 
 	get := func() {

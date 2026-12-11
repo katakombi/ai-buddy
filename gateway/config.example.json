@@ -14,5 +14,8 @@
       "strip_prefix": true,
       "required_privilege": "service.asr"
     }
+  ],
+  "trusted_proxies": [
+    "10.10.0.2/32"
   ]
 }
