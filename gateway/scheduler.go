@@ -30,13 +30,13 @@ func writeRateLimitError(w http.ResponseWriter, retryAfter int) {
 // poolIdentityQueueCap derives the per-identity queue cap from the
 // configured pool queue size: one identity may queue at most half of
 // the queue (rounded up), so at least half of the queue always stays
-// available for other identities (queue protection, task 10).
+// available for other identities (queue protection).
 func poolIdentityQueueCap(queueSize int) int {
 	return (queueSize + 1) / 2
 }
 
 // poolIPQueueCap derives the per-IP-group queue cap from the identity
-// cap (task 11, R23): when fair sharing is enabled, one IP group may
+// cap (R23): when fair sharing is enabled, one IP group may
 // queue at most half of its identity's queue capacity (rounded up,
 // minimum 1), so a single client address cannot occupy all admission
 // slots of its key. With very small queue sizes no full reservation for
@@ -96,19 +96,21 @@ func (a *admission) release() {
 
 // acquireResult is the outcome of a scheduler admission attempt: either
 // an admission (adm != nil), a rate-limit rejection (retryAfter > 0:
-// queue bound reached or maximum wait exceeded), a shutdown rejection
-// (the graceful shutdown began; answered with 503) or a cancellation
-// because the client disconnected while queued.
+// queue bound reached or maximum wait exceeded; timedOut tells the two
+// apart), a shutdown rejection (the graceful shutdown began; answered
+// with 503) or a cancellation because the client disconnected while
+// queued.
 type acquireResult struct {
 	adm        *admission
 	retryAfter int
+	timedOut   bool
 	shutdown   bool
 	cancelled  bool
 }
 
 // keyQueue holds every waiting request of one identity plus the
-// scheduling parameters snapshotted when the queue was created (task
-// 10a, R22: weight and fair sharing stay constant until the queue
+// scheduling parameters snapshotted when the queue was created
+// (R22: weight and fair sharing stay constant until the queue
 // drains; the next freshly created queue uses the then-current
 // parameters). The deficit credit is discarded together with the queue
 // once it drains (R19), so a reactivated identity starts without
@@ -586,8 +588,18 @@ func (s *poolScheduler) onEntryTimeout(e *queueEntry) {
 	close(e.expired)
 }
 
+// snapshot returns the current capacity state of the pool for
+// observability logging: running requests holding a slot, waiting
+// requests and waiting key identities. It takes the scheduler mutex
+// only for the counter read; logging itself happens outside.
+func (s *poolScheduler) snapshot() (running, waiting, identities int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.active, s.queued, len(s.keys)
+}
+
 // drainForShutdown releases every waiting request with HTTP 503 and
-// stops all timers (task 11). Admitted requests keep their slots and
+// stops all timers. Admitted requests keep their slots and
 // finish normally; their release path is unchanged, so no slot is lost
 // or double-freed. It is idempotent and safe under concurrent use.
 func (s *poolScheduler) drainForShutdown() {
@@ -717,7 +729,7 @@ func (s *poolScheduler) acquire(ctx context.Context, identity string, weight int
 		if admitted {
 			return acquireResult{adm: &admission{s: s, entry: e}}
 		}
-		return acquireResult{retryAfter: s.maxWaitSeconds}
+		return acquireResult{retryAfter: s.maxWaitSeconds, timedOut: true}
 	case <-e.shutdownCh:
 		// The graceful shutdown released this waiter; drainForShutdown
 		// already removed it from the queue under the mutex.

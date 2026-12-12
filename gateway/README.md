@@ -1,5 +1,5 @@
 <!-- pi-language: de -->
-# Gateway — Minimaler Reverse-Proxy mit Service-Routing, API-Key-Auth, Route-Autorisierung, Authorization-Context, Client-IP, Ressourcen-Pools mit gewichteter Admission und HTTP-Härtung (Task 11)
+# Gateway — Minimaler Reverse-Proxy mit Service-Routing, API-Key-Auth, Route-Autorisierung, Authorization-Context, Client-IP, Ressourcen-Pools mit gewichteter Admission, HTTP-Härtung und Privacy-Logging (Task 12)
 
 Eigenständiges Go-Modul (`gateway/`) für das künftige AI-Buddy Access
 Gateway auf OpenWrt. **Entwicklungsstadium: ausschließlich für lokale
@@ -43,6 +43,12 @@ Betrieb: konfigurierbare Server-Timeouts und Größenlimits, explizit
 konfigurierte Upstream-Transporte mit Verbindungs-Timeouts, Upload-
 Grenzen pro Route, kontrollierte Fehlerantworten (502/504/413) und
 Graceful Shutdown auf SIGINT/SIGTERM (siehe eigener Abschnitt).
+Seit Task 12 protokolliert der Gateway optional jede Anfrage als eine
+einzelne, datenschutzfreundliche JSON-Zeile (Access-Log) mit serverseitig
+erzeugter Request-ID, einer einheitlichen Outcome-Taxonomie und ohne
+sensible Daten; konfiguriert wird dies über den optionalen Abschnitt
+`logging` sowie `http.upload_timeout_seconds` mit Routen-Override
+(siehe eigener Abschnitt).
 
 ## Build
 
@@ -90,7 +96,13 @@ Neustart nötig.
     "idle_timeout_seconds": 60,
     "max_header_bytes": 32768,
     "max_body_bytes": 33554432,
+    "upload_timeout_seconds": 120,
     "shutdown_timeout_seconds": 30
+  },
+  "logging": {
+    "level": "info",
+    "requests": true,
+    "client_ip": false
   },
   "routes": [
     {
@@ -106,7 +118,8 @@ Neustart nötig.
       "strip_prefix": true,
       "required_privilege": "service.asr",
       "resource_pool": "orchestrator",
-      "max_body_bytes": 20971520
+      "max_body_bytes": 20971520,
+      "upload_timeout_seconds": 300
     }
   ],
   "trusted_proxies": [
@@ -136,7 +149,8 @@ Neustart nötig.
 | `listen` | string | Lausch-Adresse `host:port` (erforderlich, z. B. `127.0.0.1:8080`) |
 | `keys_file` | string | Pfad zum Key-Store (erforderlich); relative Pfade werden relativ zur Konfigurationsdatei aufgelöst |
 | `routes` | array | mindestens eine Route (erforderlich) |
-| `http` | object | optionaler Härtungsabschnitt (seit Task 11): `read_header_timeout_seconds` (Standard 10), `idle_timeout_seconds` (Standard 60), `max_header_bytes` (Standard 32768), `max_body_bytes` (Standard 33554432), `shutdown_timeout_seconds` (Standard 30); explizite Werte müssen positiv sein, Timeouts dürfen den `time.Duration`-Bereich nicht überschreiten; fehlende Felder verwenden die Defaults |
+| `http` | object | optionaler Härtungsabschnitt (seit Task 11): `read_header_timeout_seconds` (Standard 10), `idle_timeout_seconds` (Standard 60), `max_header_bytes` (Standard 32768), `max_body_bytes` (Standard 33554432), `upload_timeout_seconds` (Standard 120, seit Task 12), `shutdown_timeout_seconds` (Standard 30); explizite Werte müssen positiv sein, Timeouts dürfen den `time.Duration`-Bereich nicht überschreiten; fehlende Felder verwenden die Defaults |
+| `logging` | object | optionaler Abschnitt für die Anfragenprotokollierung (seit Task 12): `level` (`debug`/`info`/`warn`/`error`, Standard `info`), `requests` (Access-Log pro Anfrage, Standard `true`), `client_ip` (Client-IP ins Access-Log aufnehmen, Standard `false`); ungültige Werte → Konfigurationsfehler vor dem Listener-Start |
 | `routes[].prefix` | string | Pfadpräfix, muss mit `/` beginnen |
 | `routes[].upstream` | string | HTTP(S)-Origin, z. B. `http://127.0.0.1:8888` |
 | `routes[].strip_prefix` | bool | Präfix aus dem Upstream-Pfad entfernen |
@@ -148,6 +162,7 @@ Neustart nötig.
 | `resource_pools[].max_wait_seconds` | int | optionale maximale Wartezeit in der Queue (seit Task 10a); Standard 30; muss positiv sein (0 oder negativ → Konfigurationsfehler); nach Ablauf entfernt der Scheduler den Wartenden und antwortet 429; die Grenze betrifft ausschließlich die Queue, nicht die Upstream-Verarbeitung |
 | `routes[].max_body_bytes` | int | optionales Upload-Limit dieser Route (seit Task 11), z. B. für Audio-/Bild-Uploads; muss positiv sein; fehlt das Feld, gilt das globale `http.max_body_bytes` |
 | `routes[].response_header_timeout_seconds` | int | optionaler Überschreibung des Upstream-Antwort-Header-Timeouts dieser Route (seit Task 11); muss positiv sein; fehlt das Feld, gilt der Transport-Standard (120 s); für überschreibende Routen wird bei Bedarf eine zusätzliche Transport-Instanz gebaut |
+| `routes[].upload_timeout_seconds` | int | optionaler Überschreibung des Upload-Deadlines dieser Route (seit Task 12); muss positiv sein; fehlt das Feld, gilt `http.upload_timeout_seconds` |
 
 Unbekannte Felder (auf jeder Ebene) werden abgelehnt. Lauffähige Vorlagen:
 `config.example.json` und `keys.example.json` (beide werden bei jedem
@@ -545,7 +560,7 @@ Alle Antworten sind statische JSON-Body-Texte im bestehenden Fehler-
 format, ohne interne Adressen, Credentials oder detaillierte Netzwerk-
 fehler; Request-Bodies und Authorization-Header werden nie geloggt.
 Client-Cancellation beendet die Verarbeitung ohne Antwort. Das
-umfassende strukturierte Request-Logging folgt erst in Task 12.
+strukturierte Request-Logging (Access-Log) wird in Task 12 beschrieben.
 
 **Graceful Shutdown (SIGINT/SIGTERM):** Während des Shutdowns werden
 keine neuen Requests mehr angenommen (HTTP 503), Wartende aus den
@@ -571,6 +586,73 @@ bewerten den Token-Timer neu, insbesondere wenn die letzte Wartende
 entfernt wurde. R26 konsolidiert die Queue-Entfernungslogik in einer
 gemeinsamen Primitive (`detachEntryLocked`) und bereinigt Referenzen im
 Backing Array.
+
+## Privacy-Logging & Observability (Task 12)
+
+Seit Task 12 protokolliert der Gateway optional jede Anfrage als genau
+eine strukturierte JSON-Zeile auf `stderr` (kein Dateilog, keine
+Rotation, keine externe Infrastruktur). Konfiguriert wird über den
+optionalen Abschnitt `logging`:
+
+| Feld | Typ | Bedeutung |
+|---|---|---|
+| `level` | string | `debug`, `info` (Standard), `warn` oder `error`; steuert die Schwelle des `log/slog`-JSON-Handlers |
+| `requests` | bool | Access-Log pro Anfrage aktivieren (Standard `true`); `false` unterdrückt alle Request-Logs |
+| `client_ip` | bool | Client-IP ins Access-Log aufnehmen (Standard `false`); nur bei expliziter Aktivierung |
+
+**Request-ID (R27):** Zu Beginn der Request-Verarbeitung — vor Routing,
+Authentifizierung und Scheduler — wird eine serverseitige Request-ID
+(16 Zufallsbytes, hexadekodiert) erzeugt. Client-seitige IDs werden
+ignoriert. Die ID wird als `X-AI-Buddy-Request-ID` an den Client
+zurückgegeben, an den Upstream weitergeleitet und in jedem Log-Ereignis
+der Anfrage geführt. Auch abgelehnte Anfragen (400/401/403/404/413/429/
+503) tragen die ID.
+
+**Access-Log:** Pro Anfrage entsteht genau ein Eintrag mit `request_id`,
+`method`, `route` (nur das konfigurierte Präfix, nie der volle Pfad),
+`resource_pool`, `principal`, `status`, `outcome`, `duration_ms`,
+`queue_wait_ms`, `upstream_duration_ms` und `response_bytes`. Phasen,
+die nicht gelaufen sind (z. B. `queue_wait_ms` ohne Pool), werden
+weggelassen statt erfunden. Ein Status wird nur geloggt, wenn tatsächlich
+eine Antwort gesendet wurde. Die Outcome-Taxonomie umfasst: `success`,
+`bad_request`, `not_found`, `auth_error`, `authz_error`, `queue_limit`,
+`queue_timeout`, `upload_limit`, `upload_timeout`, `upstream_error`,
+`upstream_timeout`, `client_cancellation` und `shutdown`.
+
+**Upload-Deadline (R28):** `http.upload_timeout_seconds` (Standard 120)
+begrenzt ausschließlich die Phase des Body-Lesens und lässt sich pro
+Route über `upload_timeout_seconds` überschreiben. Die Deadline wird mit
+der ersten Body-Lesung nach der Scheduler-Admission gestartet (die
+Queue-Wartezeit zählt nicht mit) und zurückgesetzt, sobald der Body
+vollständig gelesen ist; Upstream-Verarbeitung und SSE-Antworten werden
+nicht begrenzt. Bei Überschreitung wird der Upstream-Call abgebrochen
+und, solange keine Antwort begonnen hat, HTTP 408 geantwortet; der Slot
+wird über den bestehenden Cancellation-Pfad genau einmal freigegeben.
+
+**Scheduler-Observability:** Auf `debug`-Stufe meldet der Scheduler pro
+Pool die Anzahl laufender und wartender Requests sowie die Anzahl
+wartender Identitäten (`snapshot()` unter der bestehenden Mutex, ohne
+Blockade durch Log-Aufrufe). Es werden keine vollständigen Queue-Dumps
+und keine historischen Statistiken geführt; es gibt keine laufenden
+Hintergrund-Worker.
+
+**Datenschutz:** Geloggt werden niemals API-Keys oder -Digeste,
+Authorization-/Cookie-Header, Request-/Response-Bodies, Prompts oder
+generierte Inhalte, volle URLs oder Query-Parameter noch beliebige
+Client-Header. Die Client-IP erscheint nur bei aktivem
+`logging.client_ip`. Netzwerkfehler werden nicht automatisch im Detail
+protokolliert; auch Key-Store-Reload-Fehler enthalten keine sensiblen
+Werte.
+
+**Bekannte Einschränkung:** Die Upload-Deadline gilt ausschließlich der
+Body-Lese-Phase und wird zurückgesetzt, sobald der Body vollständig
+gelesen ist; Upstream-Verarbeitung und Response-Streaming (SSE) sind
+nicht combinationsfähig mit der Deadline — sie werden nach dem
+vollständigen Upload nicht mehr begrenzt. Läuft die Deadline ab,
+während der Client den Body noch schreibt, bricht der Gateway den
+Upstream-Call ab und antwortet mit 408; der eigene HTTP-Client des
+Rufers gibt die 408-Antwort jedoch frühestens zum Ende des Body-
+Schreibens frei (Standardverhalten von Go's `http.Client`).
 
 ## Key-Store-Hot-Reload (Task 05)
 
@@ -881,6 +963,23 @@ kontrolliertes Entlassen wartender Requests (503), Abschließen laufender
 Requests im Fenster, erzwungenes Ende nach Ablauf, 503 für neue Requests
 und die vollständige Timer- und Warteschlangen-Bereinigung.
 
+Task-12-Tests: `logging_test.go` prüft das Access-Log pro Anfrage (alle
+Felder, `route` nur als Präfix, weggelassene Phasen), die Request-ID-
+Konsistenz zwischen Response-Header, Access-Log und beim Upstream
+eingangem Header, die Request-ID auf abgelehnten Anfragen (401/403/404/
+400/413/503), die Outcome-Taxonomie (`queue_limit`, `queue_timeout`,
+`upstream_error`, `upstream_timeout`, `client_cancellation`), das
+Unterdrücken bei `requests: false`, die Client-IP nur bei
+`client_ip: true`, einen Scan auf sensible Daten im Log (keine Keys,
+`Bearer`, Pfade oder Query-Parameter), das Debug-Level des Scheduler-
+Status sowie die Upload-Deadline: langsamer Body → 408 nahe der Deadline
+(gemessen über das Access-Log, da Go's `http.Client` die Antwort erst zum
+Ende des Body-Schreibens freigibt), kein 408 nach vollständigem Body
+(trotz langsamer Upstream-Antwort), Queue-Wartezeit zählt nicht zur
+Deadline, Routen-Override und die Slot-Freigabe nach Ablauf. `config_test.go`
+deckt den `logging`-Abschnitt (Defaults, explizite Werte, ungültige Level
+und Typen).
+
 ## Verhalten
 
 - Methode, URL-Pfad, Query-Parameter und Request-Body gehen **unverändert**
@@ -921,6 +1020,17 @@ Client-IP-Gruppen (IPv6 auf /64 aggregiert, FIFO pro Gruppe).
   Isolation zugesichert). Es gibt keinen globalen `WriteTimeout`: lange
   SSE-Streams und langsame Uploads werden nicht durch eine Sammelfrist
   abgeschnitten.
+- Die Upload-Deadline (`http.upload_timeout_seconds`, pro Route
+  überschreibbar) begrenzt nur die Body-Lese-Phase (Start nach der
+  Scheduler-Admission, Reset nach vollständigem Body); Überschreitung
+  bricht den Upstream-Call ab und antwortet, solange keine Response
+  begann hat, mit 408. Sie schneidet Upstream-Verarbeitung und SSE nicht
+  ab.
+- Seit Task 12 protokolliert der Gateway optional pro Anfrage genau eine
+  JSON-Zeile (Access-Log) mit serverseitiger Request-ID und
+  Outcome-Taxonomie; keine sensiblen Daten, Client-IP nur bei
+  `logging.client_ip`. Auf `debug` meldet der Scheduler zusätzlich die
+  Pool-Statistik (laufend/wartend/Identitäten).
 - Auf SIGINT/SIGTERM: keine neuen Requests (503), Wartende werden mit
   503 entlassen, laufende Requests erhalten das Shutdown-Fenster, nach
   Ablauf werden Verbindungen erzwungen geschlossen; Scheduler-Timer und
@@ -937,7 +1047,9 @@ Task 09 (Ressourcenpools & Profilgewichte) → Task 10 (Integrierte
 Kapazitätsverwaltung & gewichtete Admission) → Task 10a (Scheduler-
 Vervollständigung: Fair Sharing pro IP, Queue-Konfiguration, Wartezeit-
 Timeout, Review-Korrekturen R18–R22) →
-**Task 11 (HTTP-Härtung & Lifecycle: Server-Timeouts, Upstream-
+Task 11 (HTTP-Härtung & Lifecycle: Server-Timeouts, Upstream-
 Transporte, Upload-Grenzen, kontrollierte Fehlerantworten, Graceful
-Shutdown, Review-Korrekturen R23–R26, dieses Update)** → späterer
-Task 12: umfassendes strukturiertes Request-Logging; danach WireGuard.
+Shutdown, Review-Korrekturen R23–R26) →
+**Task 12 (Privacy-Logging & Observability: Access-Log, Request-ID,
+Upload-Deadline, Scheduler-Status, Review-Korrekturen R27–R29, dieses
+Update)**; danach WireGuard.

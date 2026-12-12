@@ -40,6 +40,9 @@ func startGatewayWithConfig(t *testing.T, dir, cfgText string) (*gateway, *http.
 	if err != nil {
 		t.Fatalf("newGateway: %v", err)
 	}
+	// Keep the test output clean: logging tests install their own
+	// capturing logger; every other test runs without logging.
+	gw.log = nil
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)

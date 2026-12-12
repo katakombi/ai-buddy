@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -57,17 +58,26 @@ func writeLabeledStore(t *testing.T, path string, entries ...labeledKey) {
 	}
 }
 
-// logCollector captures the reload worker's log lines so tests can assert
-// on them without touching the global logger.
+// logCollector captures the reload worker's log records so tests can
+// assert on them without touching the global logger.
 type logCollector struct {
 	mu    sync.Mutex
 	lines []string
 }
 
-func (c *logCollector) logf(format string, args ...any) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.lines = append(c.lines, fmt.Sprintf(format, args...))
+// logger returns a JSON logger whose records are captured as single
+// lines in the collector.
+func (c *logCollector) logger() *slog.Logger {
+	return slog.New(slog.NewJSONHandler(collectorWriter{c}, nil))
+}
+
+type collectorWriter struct{ c *logCollector }
+
+func (w collectorWriter) Write(p []byte) (int, error) {
+	w.c.mu.Lock()
+	defer w.c.mu.Unlock()
+	w.c.lines = append(w.c.lines, string(p))
+	return len(p), nil
 }
 
 func (c *logCollector) count(substr string) int {
@@ -126,7 +136,7 @@ func startReloadHarness(t *testing.T, entries []labeledKey, interval time.Durati
 	}
 	t.Cleanup(h.srv.Close)
 	if interval > 0 {
-		h.stopWork = startKeyStoreReload(keysPath, active, interval, h.logs.logf)
+		h.stopWork = startKeyStoreReload(keysPath, active, interval, h.logs.logger())
 		t.Cleanup(h.stopWork)
 	}
 	return h

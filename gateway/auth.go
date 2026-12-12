@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"regexp"
@@ -61,10 +62,9 @@ type keysFile struct {
 // Weight is a relative weight (1..100, not a percentage and not a fixed
 // rate limit); a missing weight means 1 and an explicit 0 is invalid. The
 // pool scheduler uses it for the weighted admission between waiting
-// identities (task 10). FairSharePerIP is optional and defaults to false;
+// identities. FairSharePerIP is optional and defaults to false;
 // the scheduler enforces it as a second scheduling level, distributing
-// admissions round robin between the waiting client IP groups of a key
-// (task 10a).
+// admissions round robin between the waiting client IP groups of a key.
 type profileDef struct {
 	Privileges     []string `json:"privileges"`
 	Weight         *int     `json:"weight"`
@@ -268,7 +268,7 @@ func reloadKeyStore(path string, active *atomic.Pointer[keyStore]) error {
 // There is no mtime shortcut and no filesystem watcher on purpose: the
 // fixed interval keeps the reload path identical whether or not anything
 // changed.
-func startKeyStoreReload(path string, active *atomic.Pointer[keyStore], interval time.Duration, logf func(string, ...any)) func() {
+func startKeyStoreReload(path string, active *atomic.Pointer[keyStore], interval time.Duration, log *slog.Logger) func() {
 	stop := make(chan struct{})
 	done := make(chan struct{})
 	go func() {
@@ -284,10 +284,10 @@ func startKeyStoreReload(path string, active *atomic.Pointer[keyStore], interval
 				err := reloadKeyStore(path, active)
 				switch {
 				case err != nil && !failed:
-					logf("key store reload failed, keeping last valid store: %v", err)
+					log.Error("key store reload failed, keeping last valid store", "error", err)
 					failed = true
 				case err == nil && failed:
-					logf("key store reload recovered")
+					log.Info("key store reload recovered")
 					failed = false
 				}
 			}

@@ -6,7 +6,13 @@
     "idle_timeout_seconds": 60,
     "max_header_bytes": 32768,
     "max_body_bytes": 33554432,
+    "upload_timeout_seconds": 120,
     "shutdown_timeout_seconds": 30
+  },
+  "logging": {
+    "level": "info",
+    "requests": true,
+    "client_ip": false
   },
   "routes": [
     {
@@ -22,7 +28,8 @@
       "strip_prefix": true,
       "required_privilege": "service.asr",
       "resource_pool": "orchestrator",
-      "max_body_bytes": 20971520
+      "max_body_bytes": 20971520,
+      "upload_timeout_seconds": 300
     }
   ],
   "trusted_proxies": [

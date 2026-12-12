@@ -41,6 +41,10 @@ type RouteConfig struct {
 	// upstream response header timeout for this route. It must be
 	// positive; a missing field means the transport default.
 	ResponseHeaderTimeoutSeconds *int `json:"response_header_timeout_seconds"`
+	// UploadTimeoutSeconds optionally overrides the global
+	// http.upload_timeout_seconds for this route. It must be positive;
+	// a missing field means the global value.
+	UploadTimeoutSeconds *int `json:"upload_timeout_seconds"`
 }
 
 // resolvedMaxBodyBytes returns the effective upload limit of this route
@@ -52,13 +56,21 @@ func (rc RouteConfig) resolvedMaxBodyBytes(cfg *Config) int64 {
 	return cfg.HTTP.resolvedMaxBodyBytes()
 }
 
+// resolvedUploadTimeout returns the effective upload deadline of this
+// route: the route override when present, otherwise the global value.
+func (rc RouteConfig) resolvedUploadTimeout(cfg *Config) time.Duration {
+	if rc.UploadTimeoutSeconds != nil {
+		return secondsToDuration(*rc.UploadTimeoutSeconds)
+	}
+	return cfg.HTTP.resolvedUploadTimeout()
+}
+
 // ResourcePoolConfig is one entry of the resource_pools map: the capacity
 // settings of a resource pool. RequestsPerMinute is the continuous refill
-// rate of the pool's token bucket (0 means unlimited), Burst is the
-// bucket's maximum capacity and must be positive whenever rate limiting
-// is enabled, MaxConcurrent is the future maximum number of parallel
-// requests (0 means unlimited) and is only validated and stored for now.
-// Negative values are configuration errors.
+// rate of the pool's token economy (0 means unlimited), Burst is the
+// token capacity and must be positive whenever rate limiting is enabled,
+// MaxConcurrent is the maximum number of parallel requests (0 means
+// unlimited). Negative values are configuration errors.
 type ResourcePoolConfig struct {
 	RequestsPerMinute int `json:"requests_per_minute"`
 	Burst             int `json:"burst"`
@@ -94,9 +106,13 @@ type Config struct {
 	// capacity state. A missing or empty map means no pools.
 	ResourcePools map[string]ResourcePoolConfig `json:"resource_pools"`
 
-	// HTTP holds the optional server hardening settings of task 11;
-	// a missing section (or individual fields) uses the defaults.
+	// HTTP holds the optional server hardening settings; a missing
+	// section (or individual fields) uses the defaults.
 	HTTP HTTPConfig `json:"http"`
+
+	// Logging holds the optional logging settings; a missing section
+	// (or individual fields) uses the defaults.
+	Logging LoggingConfig `json:"logging"`
 
 	// keysPath is the resolved location of the key store. Relative
 	// keys_file paths resolve against the configuration file's directory;
@@ -151,6 +167,9 @@ func (c *Config) validate() error {
 	if err := c.HTTP.validate(); err != nil {
 		return fmt.Errorf("http: %w", err)
 	}
+	if err := c.Logging.validate(); err != nil {
+		return fmt.Errorf("logging: %w", err)
+	}
 	if c.Listen == "" {
 		return errors.New("listen address is required")
 	}
@@ -188,7 +207,7 @@ func (c *Config) validate() error {
 				return fmt.Errorf("routes[%d] (prefix %q): resource_pool %q is not defined in resource_pools", i, rc.Prefix, rc.ResourcePool)
 			}
 		}
-		// Task 11 per-route overrides: validated last so existing failure
+		// Per-route overrides are validated last so existing failure
 		// rows keep failing for their intended reason.
 		if rc.MaxBodyBytes != nil && *rc.MaxBodyBytes <= 0 {
 			return fmt.Errorf("routes[%d] (prefix %q): max_body_bytes must be positive", i, rc.Prefix)
@@ -199,6 +218,14 @@ func (c *Config) validate() error {
 			}
 			if int64(*rc.ResponseHeaderTimeoutSeconds) > maxSafeTimeoutSeconds {
 				return fmt.Errorf("routes[%d] (prefix %q): response_header_timeout_seconds exceeds the supported range", i, rc.Prefix)
+			}
+		}
+		if rc.UploadTimeoutSeconds != nil {
+			if *rc.UploadTimeoutSeconds <= 0 {
+				return fmt.Errorf("routes[%d] (prefix %q): upload_timeout_seconds must be positive", i, rc.Prefix)
+			}
+			if int64(*rc.UploadTimeoutSeconds) > maxSafeTimeoutSeconds {
+				return fmt.Errorf("routes[%d] (prefix %q): upload_timeout_seconds exceeds the supported range", i, rc.Prefix)
 			}
 		}
 	}
@@ -259,16 +286,17 @@ const (
 	defaultPoolMaxWaitSeconds = 30
 )
 
-// Default HTTP server settings (task 11), applied when the matching
-// field of the optional "http" section is missing. There is deliberately
-// no default WriteTimeout or blanket request timeout: a global deadline
-// would abort long SSE streams and slow uploads.
+// Default HTTP server settings, applied when the matching field of the
+// optional "http" section is missing. There is deliberately no default
+// WriteTimeout or blanket request timeout: a global deadline would abort
+// long SSE streams and slow uploads.
 const (
 	defaultReadHeaderTimeoutSeconds = 10
 	defaultIdleTimeoutSeconds       = 60
 	defaultMaxHeaderBytes           = 32768
 	defaultMaxBodyBytes             = 33554432
 	defaultShutdownTimeoutSeconds   = 30
+	defaultUploadTimeoutSeconds     = 120
 )
 
 // maxSafeTimeoutSeconds is the largest whole-second value that converts
@@ -277,7 +305,7 @@ const (
 const maxSafeTimeoutSeconds = int64(math.MaxInt64) / int64(time.Second)
 
 // HTTPConfig is the optional "http" section of the configuration: the
-// server hardening settings of task 11. Pointer-typed fields distinguish
+// server hardening settings. Pointer-typed fields distinguish
 // "missing" (use the default) from "explicit"; every explicit value must
 // be positive.
 type HTTPConfig struct {
@@ -297,6 +325,11 @@ type HTTPConfig struct {
 	// ShutdownTimeoutSeconds bounds the graceful shutdown window: after
 	// it elapsed, remaining connections are force-closed.
 	ShutdownTimeoutSeconds *int `json:"shutdown_timeout_seconds"`
+	// UploadTimeoutSeconds bounds the request body read phase only
+	// (queue wait and response processing are not counted); routes may
+	// override it. Exceeding it aborts the upstream call and answers
+	// HTTP 408 while no response has begun.
+	UploadTimeoutSeconds *int `json:"upload_timeout_seconds"`
 }
 
 // validate checks every explicit field: positive values only, and timeout
@@ -309,6 +342,7 @@ func (h HTTPConfig) validate() error {
 		{"read_header_timeout_seconds", h.ReadHeaderTimeoutSeconds},
 		{"idle_timeout_seconds", h.IdleTimeoutSeconds},
 		{"shutdown_timeout_seconds", h.ShutdownTimeoutSeconds},
+		{"upload_timeout_seconds", h.UploadTimeoutSeconds},
 	}
 	for _, f := range timeouts {
 		if f.val == nil {
@@ -382,6 +416,69 @@ func (h HTTPConfig) resolvedShutdownTimeout() time.Duration {
 		return secondsToDuration(*h.ShutdownTimeoutSeconds)
 	}
 	return secondsToDuration(defaultShutdownTimeoutSeconds)
+}
+
+// resolvedUploadTimeout returns the configured upload deadline with the
+// default applied.
+func (h HTTPConfig) resolvedUploadTimeout() time.Duration {
+	if h.UploadTimeoutSeconds != nil {
+		return secondsToDuration(*h.UploadTimeoutSeconds)
+	}
+	return secondsToDuration(defaultUploadTimeoutSeconds)
+}
+
+// LoggingConfig is the optional "logging" section: the level of the
+// JSON logger on stderr plus the switches for request logging and
+// client IP logging. Pointer-typed booleans distinguish "missing" (use
+// the default) from "explicit".
+type LoggingConfig struct {
+	// Level is one of debug, info, warn, error; a missing value means
+	// info.
+	Level string `json:"level"`
+	// Requests enables the per-request access log entry; a missing
+	// value means true.
+	Requests *bool `json:"requests"`
+	// ClientIP enables the client IP field in access log entries; a
+	// missing value means false (the IP is then omitted entirely).
+	ClientIP *bool `json:"client_ip"`
+}
+
+// defaultLoggingLevel is applied when logging.level is missing.
+const defaultLoggingLevel = "info"
+
+// resolvedLevel returns the configured log level with the default applied.
+func (l LoggingConfig) resolvedLevel() string {
+	if l.Level == "" {
+		return defaultLoggingLevel
+	}
+	return l.Level
+}
+
+// resolvedRequests reports whether access log entries are written.
+func (l LoggingConfig) resolvedRequests() bool {
+	if l.Requests != nil {
+		return *l.Requests
+	}
+	return true
+}
+
+// resolvedClientIP reports whether access log entries may contain the
+// client IP.
+func (l LoggingConfig) resolvedClientIP() bool {
+	if l.ClientIP != nil {
+		return *l.ClientIP
+	}
+	return false
+}
+
+// validate checks the log level; unknown values abort configuration
+// validation before the listener starts.
+func (l LoggingConfig) validate() error {
+	switch l.resolvedLevel() {
+	case "debug", "info", "warn", "error":
+		return nil
+	}
+	return fmt.Errorf("level %q is not one of debug, info, warn, error", l.resolvedLevel())
 }
 
 // resolvedQueueSize returns the configured max_queue_size with the
