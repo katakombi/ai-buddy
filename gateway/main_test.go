@@ -183,6 +183,20 @@ func getWithKey(t *testing.T, srv *httptest.Server, path, key string) *http.Resp
 	return resp
 }
 
+// getWithKeyAsync performs the same authenticated GET as getWithKey but
+// reports transport errors to the caller instead of failing the test,
+// so it can run in a goroutine whose request may block or be released
+// later.
+func getWithKeyAsync(t *testing.T, srv *httptest.Server, path, key string) (*http.Response, error) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, srv.URL+path, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+key)
+	return testHTTPClient.Do(req)
+}
+
 // assertNoUpstreamCall fails the test if the backend handler was invoked.
 func assertNoUpstreamCall(t *testing.T, hits <-chan string) {
 	t.Helper()

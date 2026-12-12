@@ -41,18 +41,24 @@
 // addresses are unmapped and addresses with a zone identifier are
 // invalid.
 //
-// Task 09 adds resource pools: routes may reference a named pool whose
-// token bucket (continuous refill at requests_per_minute, capacity burst)
-// is checked after authentication, authorization and client IP resolution
-// and immediately before the upstream call; an exhausted pool is answered
-// with HTTP 429 and a Retry-After header, and rejected requests never
-// consume tokens. Key store profiles may carry a relative weight (1..100)
-// and a fair_share_per_ip flag, resolved at load time and swapped
-// atomically with the keys; the weights are used by a later resource
-// distribution task.
+// Task 09 added resource pools: routes may reference a named pool with
+// requests_per_minute, burst and max_concurrent. Key store profiles may
+// carry a relative weight (1..100) and a fair_share_per_ip flag, resolved
+// at load time and swapped atomically with the keys.
 //
-// This stage is intended for local testing only: no weighted resource
-// distribution, no queues and no concurrency limiting. The key store
+// Task 10 turns the pool into a weighted admission scheduler: token state,
+// concurrency slots and the waiting queue of one pool are managed under a
+// single mutex, so token consumption, deficit-round-robin queue selection
+// and slot allocation happen atomically together. Requests to a saturated
+// pool wait in a bounded queue (fairness cap per identity) instead of
+// being rejected immediately; only requests beyond a queue bound are
+// answered with HTTP 429 and a Retry-After header. Profile weights drive
+// the round-robin deficit credit and persist across admission decisions.
+// Slots are cancellation-safe: a slot allocated just before a client
+// disconnect is released exactly once. fair_share_per_ip is loaded but
+// not yet evaluated.
+//
+// This stage is intended for local testing only. The key store
 // (keys and profiles together) is re-read every few seconds and swapped
 // atomically, so key, privilege and weight changes apply without a restart
 // (see startKeyStoreReload).
@@ -85,11 +91,11 @@ type route struct {
 	prefix            string
 	stripPrefix       bool
 	requiredPrivilege string
-	// bucket gates the route when it references a resource pool with
-	// rate limiting enabled; nil means the route is unlimited. Routes
-	// sharing a pool share the same bucket instance.
-	bucket *tokenBucket
-	proxy  *httputil.ReverseProxy
+	// sched gates the route when it references a resource pool that
+	// limits rate or concurrency; nil means the route is unlimited.
+	// Routes sharing a pool share the same scheduler instance.
+	sched *poolScheduler
+	proxy *httputil.ReverseProxy
 }
 
 // Internal authorization-context headers. They are set by the gateway
@@ -225,31 +231,33 @@ func newReverseProxy(target *url.URL) *httputil.ReverseProxy {
 // ReverseProxy instance per entry exactly once at startup. The result is
 // sorted by prefix length so that the longest matching prefix wins.
 func buildRoutes(cfg *Config) ([]route, error) {
-	// One token bucket per pooled route; routes sharing a pool share the
-	// same bucket. Pools with requests_per_minute 0 are unlimited and get
-	// no bucket. Buckets live with the routes, so key store reloads never
-	// reset pool capacity.
-	buckets := make(map[string]*tokenBucket)
+	// One scheduler per limited pool; routes sharing a pool share the
+	// same scheduler. Pools with requests_per_minute 0 and
+	// max_concurrent 0 are unlimited and get no scheduler. Schedulers
+	// live with the routes, so key store reloads never reset capacity.
+	schedulers := make(map[string]*poolScheduler)
 	routes := make([]route, 0, len(cfg.Routes))
 	for i, rc := range cfg.Routes {
 		target, err := parseUpstreamOrigin(rc.Upstream)
 		if err != nil {
 			return nil, fmt.Errorf("routes[%d]: %w", i, err)
 		}
-		var bucket *tokenBucket
-		if rc.ResourcePool != "" && cfg.ResourcePools[rc.ResourcePool].RequestsPerMinute > 0 {
+		var sched *poolScheduler
+		if rc.ResourcePool != "" {
 			pool := cfg.ResourcePools[rc.ResourcePool]
-			bucket, _ = buckets[rc.ResourcePool]
-			if bucket == nil {
-				bucket = newTokenBucket(pool.RequestsPerMinute, pool.Burst, time.Now)
-				buckets[rc.ResourcePool] = bucket
+			if pool.RequestsPerMinute > 0 || pool.MaxConcurrent > 0 {
+				sched, _ = schedulers[rc.ResourcePool]
+				if sched == nil {
+					sched = newPoolScheduler(pool.RequestsPerMinute, pool.Burst, pool.MaxConcurrent, time.Now)
+					schedulers[rc.ResourcePool] = sched
+				}
 			}
 		}
 		routes = append(routes, route{
 			prefix:            rc.Prefix,
 			stripPrefix:       rc.StripPrefix,
 			requiredPrivilege: rc.RequiredPrivilege,
-			bucket:            bucket,
+			sched:             sched,
 			proxy:             newReverseProxy(target),
 		})
 	}
@@ -413,16 +421,25 @@ func newRouterHandler(routes []route, trustedProxies []netip.Prefix, active *ato
 			http.Error(w, "Bad Request: invalid client IP", http.StatusBadRequest)
 			return
 		}
-		// Resource pool capacity (task 09): checked after authentication,
-		// authorization and client IP resolution, immediately before the
-		// upstream call, so invalid or unauthenticated requests never
-		// consume tokens. An exhausted bucket is answered with HTTP 429
-		// and never reaches the upstream.
-		if rt.bucket != nil {
-			if allowed, retryAfter := rt.bucket.allow(); !allowed {
-				writeRateLimitError(w, retryAfter)
+		// Resource pool scheduling (task 10): attempted after
+		// authentication, authorization and client IP resolution, so
+		// invalid or unauthenticated requests never consume capacity or
+		// queue. When the pool is saturated the request waits in the
+		// pool's bounded queue until admitted or cancelled; requests
+		// beyond a queue bound are answered with HTTP 429 and a
+		// Retry-After header and never reach the upstream. The capacity
+		// slot is held until the upstream call finished.
+		if rt.sched != nil {
+			res := rt.sched.acquire(r.Context(), ident.label, ident.weight)
+			if res.cancelled {
+				// The client disconnected while queued; nothing to answer.
 				return
 			}
+			if res.adm == nil {
+				writeRateLimitError(w, res.retryAfter)
+				return
+			}
+			defer res.adm.release()
 		}
 		// Build the request-local authorization context from the same
 		// identity the request authenticated against; the key store is

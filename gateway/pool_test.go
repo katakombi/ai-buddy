@@ -2,22 +2,21 @@ package main
 
 import (
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
 
-// fakeClock is an injectable clock for deterministic token bucket tests:
+// fakeClock is an injectable clock for deterministic scheduler tests:
 // time advances only through explicit Advance calls, never by sleeping.
-// The mutex keeps the clock race-free when concurrent bucket users read
-// it.
+// The mutex keeps the clock race-free when concurrent scheduler users
+// read it.
 type fakeClock struct {
 	mu sync.Mutex
 	t  time.Time
@@ -39,126 +38,6 @@ func (c *fakeClock) Advance(d time.Duration) {
 	c.mu.Unlock()
 }
 
-// TestTokenBucketRefillAndBurst exercises the bucket lifecycle with
-// explicit time values: initially full, one token per admitted request,
-// continuous refill at the configured rate and no accumulation above the
-// burst capacity.
-func TestTokenBucketRefillAndBurst(t *testing.T) {
-	clock := newFakeClock()
-	// 60 requests per minute = one token per second, burst 3.
-	b := newTokenBucket(60, 3, clock.Now)
-
-	for i := 0; i < 3; i++ {
-		if ok, _ := b.allow(); !ok {
-			t.Fatalf("request %d: allowed = false, want true (bucket starts full)", i)
-		}
-	}
-	// Exhausted: the next token needs a full second.
-	ok, retry := b.allow()
-	if ok {
-		t.Fatal("fourth request: allowed = true, want false")
-	}
-	if retry != 1 {
-		t.Errorf("retry after = %d seconds, want 1", retry)
-	}
-
-	// Half a second passes: still not enough for a whole token.
-	clock.Advance(500 * time.Millisecond)
-	ok, retry = b.allow()
-	if ok {
-		t.Fatal("after 500ms: allowed = true, want false")
-	}
-	if retry != 1 {
-		t.Errorf("retry after = %d seconds, want 1 (rounded up from 0.5)", retry)
-	}
-
-	// Another half second: exactly one token has accrued.
-	clock.Advance(500 * time.Millisecond)
-	if ok, _ := b.allow(); !ok {
-		t.Fatal("after 1s: allowed = false, want true")
-	}
-
-	// Idle for two minutes: the bucket refills but never exceeds burst.
-	clock.Advance(2 * time.Minute)
-	for i := 0; i < 3; i++ {
-		if ok, _ := b.allow(); !ok {
-			t.Fatalf("request %d after idle: allowed = false, want true (burst cap 3)", i)
-		}
-	}
-	if ok, _ := b.allow(); ok {
-		t.Fatal("fourth request after idle: allowed = true, want false (no accumulation above burst)")
-	}
-}
-
-// TestTokenBucketRetryAfterRounding checks the rounded-up Retry-After
-// seconds for different refill rates.
-func TestTokenBucketRetryAfterRounding(t *testing.T) {
-	// 20 requests per minute = one token every three seconds.
-	clock := newFakeClock()
-	b := newTokenBucket(20, 1, clock.Now)
-	if ok, _ := b.allow(); !ok {
-		t.Fatal("first request: allowed = false, want true")
-	}
-	if ok, retry := b.allow(); ok || retry != 3 {
-		t.Errorf("exhausted: allowed = %v, retry = %d; want false and 3", ok, retry)
-	}
-
-	// 90 requests per minute = one token every 0.667 seconds, rounded
-	// up to one second.
-	clock2 := newFakeClock()
-	b2 := newTokenBucket(90, 1, clock2.Now)
-	if ok, _ := b2.allow(); !ok {
-		t.Fatal("first request: allowed = false, want true")
-	}
-	if ok, retry := b2.allow(); ok || retry != 1 {
-		t.Errorf("exhausted: allowed = %v, retry = %d; want false and 1 (rounded up from 0.667)", ok, retry)
-	}
-}
-
-// TestTokenBucketIndependentStates verifies that two buckets never share
-// state.
-func TestTokenBucketIndependentStates(t *testing.T) {
-	clock := newFakeClock()
-	a := newTokenBucket(60, 1, clock.Now)
-	b := newTokenBucket(60, 1, clock.Now)
-	if ok, _ := a.allow(); !ok {
-		t.Fatal("a: first request denied, want allow")
-	}
-	if ok, _ := a.allow(); ok {
-		t.Fatal("a: second request allowed, want denial")
-	}
-	if ok, _ := b.allow(); !ok {
-		t.Error("b: first request denied, want allow (independent state)")
-	}
-}
-
-// TestTokenBucketConcurrentAccess hammers one bucket from many goroutines
-// with a frozen clock: exactly the burst capacity may be admitted, and
-// the race detector verifies the locking.
-func TestTokenBucketConcurrentAccess(t *testing.T) {
-	frozen := func() time.Time { return time.Unix(1700000000, 0) }
-	b := newTokenBucket(6000, 100, frozen)
-	const goroutines = 200
-	var mu sync.Mutex
-	allowed := 0
-	var wg sync.WaitGroup
-	for i := 0; i < goroutines; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if ok, _ := b.allow(); ok {
-				mu.Lock()
-				allowed++
-				mu.Unlock()
-			}
-		}()
-	}
-	wg.Wait()
-	if allowed != 100 {
-		t.Errorf("allowed = %d, want exactly the burst capacity 100", allowed)
-	}
-}
-
 // pooledRoute builds a route literal for the given backend URL and pool.
 func pooledRoute(backendURL, prefix, pool string) string {
 	return fmt.Sprintf(`{"prefix":%q,"upstream":%q,"strip_prefix":false,"required_privilege":"service.llm","resource_pool":%q}`, prefix, backendURL, pool)
@@ -169,117 +48,196 @@ func unpooledRoute(backendURL, prefix string) string {
 	return fmt.Sprintf(`{"prefix":%q,"upstream":%q,"strip_prefix":false,"required_privilege":"service.llm"}`, prefix, backendURL)
 }
 
-// poolConfig builds the resource_pools JSON block.
+// poolConfig builds one resource_pools entry.
 func poolConfig(name string, rpm, burst, maxConcurrent int) string {
 	return fmt.Sprintf(`"%s":{"requests_per_minute":%d,"burst":%d,"max_concurrent":%d}`, name, rpm, burst, maxConcurrent)
 }
 
-// TestResourcePoolRateLimitHTTP verifies the HTTP behavior of a pooled
-// route: the burst capacity is admitted, the request after exhaustion is
-// answered 429 with the static JSON body and a Retry-After header, and
-// the rate-limited request never reaches the upstream.
-func TestResourcePoolRateLimitHTTP(t *testing.T) {
+// asyncResult carries the outcome of a request issued from a goroutine.
+type asyncResult struct {
+	resp *http.Response
+	err  error
+}
+
+// blockingState coordinates a backend that keeps requests in flight so
+// tests can occupy a pool slot deterministically.
+type blockingState struct {
+	received chan struct{}
+	release  chan struct{}
+	once     sync.Once
+	hits     atomic.Int64
+}
+
+// releaseAll unblocks every in-flight backend request (idempotent).
+func (st *blockingState) releaseAll() {
+	st.once.Do(func() { close(st.release) })
+}
+
+// hitCount returns how many requests reached the backend so far.
+func (st *blockingState) hitCount() int {
+	return int(st.hits.Load())
+}
+
+// blockingBackend starts a backend that answers 200 but holds every
+// request whose path starts with blockPrefix until releaseAll or until
+// the gateway cancels the upstream request; other paths are answered
+// immediately. That lets one test occupy a pool slot on one route while
+// another route stays servable.
+func blockingBackend(t *testing.T, blockPrefix string) (*httptest.Server, *blockingState) {
+	t.Helper()
+	st := &blockingState{received: make(chan struct{}, 64), release: make(chan struct{})}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		st.hits.Add(1)
+		if !strings.HasPrefix(r.URL.Path, blockPrefix) {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		select {
+		case st.received <- struct{}{}:
+		default:
+		}
+		select {
+		case <-st.release:
+		case <-r.Context().Done():
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+	t.Cleanup(st.releaseAll)
+	return srv, st
+}
+
+// waitBackendHit waits (bounded) until the backend has seen n requests.
+func waitBackendHit(t *testing.T, st *blockingState, n int) {
+	t.Helper()
+	for i := 0; i < 200; i++ {
+		if st.hitCount() >= n {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("backend saw %d requests, want %d", st.hitCount(), n)
+}
+
+// assertStillPending asserts that a result channel has not produced a
+// result yet. It is only safe when the test controls what could complete
+// the request (the slot is held until releaseAll).
+func assertStillPending[T any](t *testing.T, ch chan T) {
+	t.Helper()
+	select {
+	case v := <-ch:
+		t.Fatalf("request completed early (unexpected result %+v)", v)
+	case <-time.After(50 * time.Millisecond):
+		// still pending, as expected
+	}
+}
+
+// TestResourcePoolQueuedRequestsAdmitted verifies the queue semantics of
+// a rate-limited pool: when the burst capacity is exhausted, further
+// requests wait for the next token instead of being rejected, and every
+// request eventually reaches the upstream.
+func TestResourcePoolQueuedRequestsAdmitted(t *testing.T) {
 	backend, log := contextBackend(t)
 	dir := writeAuthzKeys(t)
 	routes := fmt.Sprintf(`[%s]`, pooledRoute(backend.URL, "/api", "dialog"))
-	cfgText := fmt.Sprintf(`{"listen":"127.0.0.1:0","keys_file":"keys.json","routes":%s,"resource_pools":{%s}}`, routes, poolConfig("dialog", 60, 2, 2))
+	// 6000 requests per minute means one token every 10 ms; burst 1.
+	cfgText := fmt.Sprintf(`{"listen":"127.0.0.1:0","keys_file":"keys.json","routes":%s,"resource_pools":{%s}}`, routes, poolConfig("dialog", 6000, 1, 0))
 	srv := serveGatewayWithConfig(t, dir, cfgText)
 
-	for i := 0; i < 2; i++ {
+	for i := 0; i < 3; i++ {
 		resp := getWithKey(t, srv, "/api/x", authzLLMKey)
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("request %d: status = %d, want 200", i, resp.StatusCode)
+			t.Fatalf("request %d: status = %d, want 200 (queued until the next token)", i, resp.StatusCode)
 		}
 	}
-
-	resp := getWithKey(t, srv, "/api/x", authzLLMKey)
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusTooManyRequests {
-		t.Fatalf("third request: status = %d, want 429", resp.StatusCode)
-	}
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		t.Fatalf("read body: %v", err)
-	}
-	if string(body) != rateLimitErrorBody {
-		t.Errorf("body = %q, want %q", body, rateLimitErrorBody)
-	}
-	retry, err := strconv.Atoi(resp.Header.Get("Retry-After"))
-	if err != nil || retry < 1 {
-		t.Errorf("Retry-After = %q, want a positive integer number of seconds", resp.Header.Get("Retry-After"))
-	}
-
-	if got := log.snapshot(); len(got) != 2 {
-		t.Errorf("backend saw %d requests, want 2 (the rate-limited request must not reach the upstream)", len(got))
+	if got := log.snapshot(); len(got) != 3 {
+		t.Errorf("backend saw %d requests, want 3", len(got))
 	}
 }
 
 // TestResourcePoolSharedBetweenRoutes verifies that two routes of the
-// same pool share one bucket: the burst capacity is consumed across both
-// routes.
+// same pool share one scheduler: capacity consumed on one route is not
+// available on the other.
 func TestResourcePoolSharedBetweenRoutes(t *testing.T) {
 	backend, log := contextBackend(t)
 	dir := writeAuthzKeys(t)
 	routes := fmt.Sprintf(`[%s,%s]`,
 		pooledRoute(backend.URL, "/a", "dialog"),
 		pooledRoute(backend.URL, "/b", "dialog"))
-	cfgText := fmt.Sprintf(`{"listen":"127.0.0.1:0","keys_file":"keys.json","routes":%s,"resource_pools":{%s}}`, routes, poolConfig("dialog", 60, 2, 2))
+	cfgText := fmt.Sprintf(`{"listen":"127.0.0.1:0","keys_file":"keys.json","routes":%s,"resource_pools":{%s}}`, routes, poolConfig("dialog", 6000, 2, 0))
 	srv := serveGatewayWithConfig(t, dir, cfgText)
 
-	resp := getWithKey(t, srv, "/a/x", authzLLMKey)
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("/a: status = %d, want 200", resp.StatusCode)
+	for _, path := range []string{"/a/x", "/b/x", "/a/x"} {
+		resp := getWithKey(t, srv, path, authzLLMKey)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: status = %d, want 200 (shared pool admits every request in turn)", path, resp.StatusCode)
+		}
 	}
-	resp = getWithKey(t, srv, "/b/x", authzLLMKey)
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("/b: status = %d, want 200 (shared bucket still has capacity)", resp.StatusCode)
-	}
-	resp = getWithKey(t, srv, "/a/x", authzLLMKey)
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusTooManyRequests {
-		t.Fatalf("/a after the shared burst: status = %d, want 429", resp.StatusCode)
-	}
-	if got := log.snapshot(); len(got) != 2 {
-		t.Errorf("backend saw %d requests, want 2", len(got))
+	if got := log.snapshot(); len(got) != 3 {
+		t.Errorf("backend saw %d requests, want 3", len(got))
 	}
 }
 
 // TestResourcePoolIndependentPools verifies that different pools keep
-// independent capacity states.
+// independent capacity states: a blocked slot in pool p1 does not stop
+// requests routed to pool p2.
 func TestResourcePoolIndependentPools(t *testing.T) {
-	backend, log := contextBackend(t)
+	backend, st := blockingBackend(t, "/a")
 	dir := writeAuthzKeys(t)
 	routes := fmt.Sprintf(`[%s,%s]`,
 		pooledRoute(backend.URL, "/a", "p1"),
 		pooledRoute(backend.URL, "/b", "p2"))
-	cfgText := fmt.Sprintf(`{"listen":"127.0.0.1:0","keys_file":"keys.json","routes":%s,"resource_pools":{%s,%s}}`, routes, poolConfig("p1", 60, 1, 1), poolConfig("p2", 60, 1, 1))
+	cfgText := fmt.Sprintf(`{"listen":"127.0.0.1:0","keys_file":"keys.json","routes":%s,"resource_pools":{%s,%s}}`, routes, poolConfig("p1", 0, 0, 1), poolConfig("p2", 0, 0, 1))
 	srv := serveGatewayWithConfig(t, dir, cfgText)
 
-	resp := getWithKey(t, srv, "/a/x", authzLLMKey)
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("/a: status = %d, want 200", resp.StatusCode)
-	}
-	resp = getWithKey(t, srv, "/a/x", authzLLMKey)
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusTooManyRequests {
-		t.Fatalf("/a second time: status = %d, want 429", resp.StatusCode)
-	}
-	resp = getWithKey(t, srv, "/b/x", authzLLMKey)
+	// First /a request occupies p1's only slot and blocks at the backend.
+	a1 := make(chan asyncResult, 1)
+	go func() {
+		resp, err := getWithKeyAsync(t, srv, "/a/x", authzLLMKey)
+		a1 <- asyncResult{resp, err}
+	}()
+	waitBackendHit(t, st, 1)
+
+	// A second /a request must queue behind the blocked slot.
+	a2 := make(chan asyncResult, 1)
+	go func() {
+		resp, err := getWithKeyAsync(t, srv, "/a/x", authzLLMKey)
+		a2 <- asyncResult{resp, err}
+	}()
+	assertStillPending(t, a2)
+
+	// A /b request uses the independent pool p2 and is served at once.
+	resp := getWithKey(t, srv, "/b/x", authzLLMKey)
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("/b: status = %d, want 200 (independent pool state)", resp.StatusCode)
 	}
-	if got := log.snapshot(); len(got) != 2 {
-		t.Errorf("backend saw %d requests, want 2", len(got))
+
+	// Release the blocked backend: both /a requests complete.
+	st.releaseAll()
+	for _, ch := range []chan asyncResult{a1, a2} {
+		select {
+		case res := <-ch:
+			if res.err != nil {
+				t.Fatalf("request failed: %v", res.err)
+			}
+			res.resp.Body.Close()
+			if res.resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, want 200 after release", res.resp.StatusCode)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for the queued request after release")
+		}
+	}
+	if got := st.hitCount(); got != 3 {
+		t.Errorf("backend saw %d requests, want 3", got)
 	}
 }
 
 // TestResourcePoolUnpooledRoute verifies that a route without a resource
-// pool is unlimited and never rate limited.
+// pool is unlimited and never queued or rate limited.
 func TestResourcePoolUnpooledRoute(t *testing.T) {
 	backend, log := contextBackend(t)
 	dir := writeAuthzKeys(t)
@@ -299,16 +257,27 @@ func TestResourcePoolUnpooledRoute(t *testing.T) {
 }
 
 // TestResourcePoolNoTokenOnRejectedRequests verifies that rejected
-// requests never consume tokens: unauthenticated (401) and unauthorized
-// (403) requests leave the bucket untouched, so the next valid requests
-// still see the full burst capacity.
+// requests never touch the scheduler: unauthenticated (401) and
+// unauthorized (403) requests are answered immediately even while the
+// pool's only slot is occupied, and they leave the queued capacity
+// untouched for the next valid requests.
 func TestResourcePoolNoTokenOnRejectedRequests(t *testing.T) {
-	backend, log := contextBackend(t)
+	backend, st := blockingBackend(t, "/")
 	dir := writeAuthzKeys(t)
 	routes := fmt.Sprintf(`[%s]`, pooledRoute(backend.URL, "/api", "dialog"))
-	cfgText := fmt.Sprintf(`{"listen":"127.0.0.1:0","keys_file":"keys.json","routes":%s,"resource_pools":{%s}}`, routes, poolConfig("dialog", 60, 2, 2))
+	cfgText := fmt.Sprintf(`{"listen":"127.0.0.1:0","keys_file":"keys.json","routes":%s,"resource_pools":{%s}}`, routes, poolConfig("dialog", 0, 0, 1))
 	srv := serveGatewayWithConfig(t, dir, cfgText)
 
+	// Occupy the only slot with a blocked request.
+	inFlight := make(chan asyncResult, 1)
+	go func() {
+		resp, err := getWithKeyAsync(t, srv, "/api/x", authzLLMKey)
+		inFlight <- asyncResult{resp, err}
+	}()
+	waitBackendHit(t, st, 1)
+
+	// Rejected requests are answered at once: they never reach the
+	// scheduler and never queue behind the occupied slot.
 	resp := doGet(t, srv.URL+"/api/x")
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusUnauthorized {
@@ -319,32 +288,51 @@ func TestResourcePoolNoTokenOnRejectedRequests(t *testing.T) {
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("wrong privilege: status = %d, want 403", resp.StatusCode)
 	}
-	for i := 0; i < 2; i++ {
-		resp = getWithKey(t, srv, "/api/x", authzLLMKey)
-		resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("valid request %d: status = %d, want 200 (rejected requests must not consume tokens)", i, resp.StatusCode)
+
+	// The next valid request queues (the slot is still occupied) and is
+	// admitted as soon as the in-flight request finishes.
+	queued := make(chan asyncResult, 1)
+	go func() {
+		resp, err := getWithKeyAsync(t, srv, "/api/x", authzLLMKey)
+		queued <- asyncResult{resp, err}
+	}()
+	assertStillPending(t, queued)
+	st.releaseAll()
+	select {
+	case res := <-inFlight:
+		if res.err != nil {
+			t.Fatalf("in-flight request failed: %v", res.err)
 		}
+		res.resp.Body.Close()
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the in-flight request")
 	}
-	resp = getWithKey(t, srv, "/api/x", authzLLMKey)
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusTooManyRequests {
-		t.Fatalf("third valid request: status = %d, want 429", resp.StatusCode)
+	select {
+	case res := <-queued:
+		if res.err != nil {
+			t.Fatalf("queued request failed: %v", res.err)
+		}
+		res.resp.Body.Close()
+		if res.resp.StatusCode != http.StatusOK {
+			t.Fatalf("queued request: status = %d, want 200", res.resp.StatusCode)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the queued request")
 	}
-	if got := log.snapshot(); len(got) != 2 {
-		t.Errorf("backend saw %d requests, want 2", len(got))
+	if got := st.hitCount(); got != 2 {
+		t.Errorf("backend saw %d requests, want 2 (rejected requests must not reach the upstream)", got)
 	}
 }
 
 // TestResourcePoolNotResetByReload verifies that a key store hot reload
-// never resets pool capacity: the bucket lives with the routes, so an
-// exhausted pool stays exhausted even after the store was swapped, and a
-// brand-new key hits the same exhausted bucket.
+// never resets pool capacity: the scheduler lives with the routes, so a
+// queued request stays queued across the reload and a brand-new key is
+// subject to the same occupied slot.
 func TestResourcePoolNotResetByReload(t *testing.T) {
-	backend, log := contextBackend(t)
+	backend, st := blockingBackend(t, "/")
 	dir := writeAuthzKeys(t)
 	routes := fmt.Sprintf(`[%s]`, pooledRoute(backend.URL, "/api", "dialog"))
-	cfgText := fmt.Sprintf(`{"listen":"127.0.0.1:0","keys_file":"keys.json","routes":%s,"resource_pools":{%s}}`, routes, poolConfig("dialog", 60, 1, 1))
+	cfgText := fmt.Sprintf(`{"listen":"127.0.0.1:0","keys_file":"keys.json","routes":%s,"resource_pools":{%s}}`, routes, poolConfig("dialog", 0, 0, 1))
 	cfgPath := filepath.Join(dir, "gateway.json")
 	if err := os.WriteFile(cfgPath, []byte(cfgText), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
@@ -366,19 +354,16 @@ func TestResourcePoolNotResetByReload(t *testing.T) {
 	srv := httptest.NewServer(newRouterHandler(routesCompiled, cfg.trustedPrefixes, active))
 	t.Cleanup(srv.Close)
 
-	resp := getWithKey(t, srv, "/api/x", authzLLMKey)
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("first request: status = %d, want 200", resp.StatusCode)
-	}
-	resp = getWithKey(t, srv, "/api/x", authzLLMKey)
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusTooManyRequests {
-		t.Fatalf("second request: status = %d, want 429", resp.StatusCode)
-	}
+	// Occupy the only slot with a blocked request.
+	inFlight := make(chan asyncResult, 1)
+	go func() {
+		resp, err := getWithKeyAsync(t, srv, "/api/x", authzLLMKey)
+		inFlight <- asyncResult{resp, err}
+	}()
+	waitBackendHit(t, st, 1)
 
 	// Swap in a different (still valid) store and reload it.
-	newStore := fmt.Sprintf(`{"version":1,"profiles":{"llm":{"privileges":["service.llm"],"weight":3}},"keys":[{"label":"k-llm","sha256":%q,"profile":"llm"},{"label":"k-mixed","sha256":%q,"profile":"llm"}]}`,
+	newStore := fmt.Sprintf(`{"version":1,"profiles":{"llm":{"privileges":["service.llm"],"weight":3}},"keys":[{"label":"k-llm","sha256":%q,"profile":"llm"},{"label":"k-new","sha256":%q,"profile":"llm"}]}`,
 		testDigest(authzLLMKey), testDigest(authzMixedKey))
 	if err := os.WriteFile(cfg.keysPath, []byte(newStore), 0o600); err != nil {
 		t.Fatalf("rewrite keys: %v", err)
@@ -387,19 +372,40 @@ func TestResourcePoolNotResetByReload(t *testing.T) {
 		t.Fatalf("reloadKeyStore: %v", err)
 	}
 
-	// The exhausted bucket stays exhausted — for the old key and for a
-	// key that never existed before.
-	resp = getWithKey(t, srv, "/api/x", authzLLMKey)
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusTooManyRequests {
-		t.Fatalf("after reload: status = %d, want 429 (reload must not reset the bucket)", resp.StatusCode)
+	// Both the old key and the brand-new key queue behind the occupied
+	// slot: the reload must not have reset the capacity state.
+	old := make(chan asyncResult, 1)
+	fresh := make(chan asyncResult, 1)
+	go func() {
+		resp, err := getWithKeyAsync(t, srv, "/api/x", authzLLMKey)
+		old <- asyncResult{resp, err}
+	}()
+	go func() {
+		resp, err := getWithKeyAsync(t, srv, "/api/x", authzMixedKey)
+		fresh <- asyncResult{resp, err}
+	}()
+	assertStillPending(t, old)
+	assertStillPending(t, fresh)
+	if got := st.hitCount(); got != 1 {
+		t.Fatalf("backend saw %d requests, want 1 (queued requests must not reach the upstream)", got)
 	}
-	resp = getWithKey(t, srv, "/api/x", authzMixedKey)
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusTooManyRequests {
-		t.Fatalf("after reload with a new key: status = %d, want 429", resp.StatusCode)
+
+	st.releaseAll()
+	for _, ch := range []chan asyncResult{inFlight, old, fresh} {
+		select {
+		case res := <-ch:
+			if res.err != nil {
+				t.Fatalf("request failed: %v", res.err)
+			}
+			res.resp.Body.Close()
+			if res.resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, want 200 after release", res.resp.StatusCode)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for requests after release")
+		}
 	}
-	if got := log.snapshot(); len(got) != 1 {
-		t.Errorf("backend saw %d requests, want 1", len(got))
+	if got := st.hitCount(); got != 3 {
+		t.Errorf("backend saw %d requests, want 3", got)
 	}
 }

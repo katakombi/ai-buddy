@@ -1,10 +1,10 @@
 <!-- pi-language: de -->
-# Gateway — Minimaler Reverse-Proxy mit Service-Routing, API-Key-Auth, Route-Autorisierung, Authorization-Context, Client-IP und Ressourcenpools (Task 09)
+# Gateway — Minimaler Reverse-Proxy mit Service-Routing, API-Key-Auth, Route-Autorisierung, Authorization-Context, Client-IP und Ressourcen-Pools mit gewichteter Admission (Task 10)
 
 Eigenständiges Go-Modul (`gateway/`) für das künftige AI-Buddy Access
 Gateway auf OpenWrt. **Entwicklungsstadium: ausschließlich für lokale
-Tests** — kein Rate Limiting, kein Config-Hot-Reload, keine zusätzlichen
-Dependencies (nur Go-Standardbibliothek).
+Tests** — keine zusätzlichen Dependencies (nur Go-Standardbibliothek),
+kein Hot-Reload der Gateway-Konfiguration.
 
 Seit Task 03 wird das Upstream-Ziel über eine JSON-Konfiguration mit
 mehreren Routen gesetzt (`--config <datei>`). Seit Task 04 authentifiziert
@@ -30,8 +30,10 @@ interne `X-AI-Buddy-*`-Header (siehe eigener Abschnitt). Seit Task 08
 ermittelt der Gateway zusätzlich die vertrauenswürdige Client-IP
 (unmittelbarer Absender oder, bei vertrauenswürdigen Proxys, `X-Real-IP`)
 und gibt sie als `X-AI-Buddy-Client-IP` an den Upstream weiter. Seit Task 09
-gattern Routen optional benannte Ressourcenpools mit Token-Bucket-Kapazität
-und können Key-Store-Profile relative Gewichte (`weight`) tragen (siehe
+gattern Routen optional benannte Ressourcenpools und können Key-Store-Profile
+relative Gewichte (`weight`) tragen; seit Task 10 verwaltet jeder Pool seine
+Kapazität aus Token, Parallelitäts-Slots und Warteschlange in einem
+integrierten Scheduler, der nach den Profilgewichten auswählen kann (siehe
 eigener Abschnitt).
 
 ## Build
@@ -120,7 +122,7 @@ Neustart nötig.
 | `routes[].required_privilege` | string | Erforderliches Privilege (verpflichtend, seit Task 06b); fehlt es, ist es leer oder ungültig → Konfigurationsfehler vor dem Listener-Start |
 | `trusted_proxies` | array | optionale CIDR-Liste vertrauenswürdiger Proxys (seit Task 08); ungültige CIDRs → Konfigurationsfehler vor dem Listener-Start; fehlende oder leere Liste bedeutet: kein vertrauenswürdiger Proxy |
 | `routes[].resource_pool` | string | optionaler Name eines `resource_pools`-Eintrags (seit Task 09); unbekannter Name → Konfigurationsfehler; ohne Pool bleibt die Route unbegrenzt |
-| `resource_pools` | object | optionale Map Name → Kapazität (seit Task 09); `requests_per_minute` (Auffüllrate, 0 = unbegrenzt), `burst` (max. Kapazität, positiv wenn Rate-Limit aktiv), `max_concurrent` (geplante Parallelität, hier nur validiert/gespeichert, 0 = unbegrenzt); negative Werte → Konfigurationsfehler |
+| `resource_pools` | object | optionale Map Name → Kapazität (seit Task 09); `requests_per_minute` (Auffüllrate, 0 = unbegrenzt), `burst` (max. Kapazität, positiv wenn Rate-Limit aktiv), `max_concurrent` (max. parallel zugelassene Requests, seit Task 10 durchgesetzt, 0 = unbegrenzt); negative Werte → Konfigurationsfehler |
 
 Unbekannte Felder (auf jeder Ebene) werden abgelehnt. Lauffähige Vorlagen:
 `config.example.json` und `keys.example.json` (beide werden bei jedem
@@ -346,36 +348,68 @@ forgten Wert unterscheiden. Nur Proxys in `trusted_proxies` dürfen
 `X-Real-IP` setzten; alle anderen Absender werden aus ihrer
 unmittelbaren IP bestimmt, unabhängig von ihren Headern.
 
-## Ressourcenpools & Profilgewichte (Task 09)
+## Ressourcenpools, Profilgewichte & Scheduler (Task 09/10)
 
-Grundlage für eine spätere dynamische, gewichtete Ressourcenverteilung.
+Grundlage für die dynamische, gewichtete Ressourcenverteilung.
 
 **Ressourcenpools** (Gateway-Konfiguration): Routen referenzieren über das
 optionale Feld `resource_pool` einen benannten Pool; mehrere Routen können
-denselben Pool verwenden und teilen sich dann denselben Token-Bucket. Jeder
-Pool besitzt einen unabhängigen Kapazitätszustand. Routen ohne Pool bleiben
-unbegrenzt. Unbekannte Pool-Referenzen sind Konfigurationsfehler vor dem
-Listener-Start.
+denselben Pool verwenden und teilen sich dann denselben Kapazitäts-Scheduler.
+Jeder Pool besitzt einen unabhängigen Kapazitätszustand. Routen ohne Pool
+bleiben unbegrenzt. Unbekannte Pool-Referenzen sind Konfigurationsfehler
+vor dem Listener-Start.
 
-**Token Bucket** pro Pool (nebenläufig sicher, ohne Hintergrund-Worker):
+**Kapazitäts-Scheduler** pro Pool (nebenläufig sicher, ein gemeinsam
+genutzter Mutex): Token-Zustand, Parallelitäts-Slots (`max_concurrent`)
+und Warteschlange leben in **einer** Sperre — Token-Verbrauch,
+Warteschlangen-Auswahl und Slot-Vergabe geschehen atomar zusammen, ohne
+verschachtelte Locks und ohne redundante Kapazitätsprüfungen.
 
-- Kontinuierliche Auffüllung mit `requests_per_minute` Tokens/Minute,
-  anhand verstrichener Zeit (lazy bei jedem Aufruf), initial vollständig
-  gefüllt bis `burst`.
-- Ein zugelassener Request kostet einen Token; keine Akkumulation oberhalb
-  von `burst`.
-- `requests_per_minute: 0` bedeutet unbegrenzt — solche Pools erhalten gar
-  keinen Bucket. `max_concurrent` wird in Task 09 nur validiert und
-  gespeichert (0 = unbegrenzt); negative Werte sind Konfigurationsfehler.
+- Kontinuierliche Auffüllung mit `requests_per_minute` Tokens/Minute
+  anhand verstrichener Zeit, initial vollständig gefüllt bis `burst`;
+  eine Zulassung kostet einen Token und einen Slot, keine Akkumulation
+  oberhalb von `burst`.
+- Ist Kapazität frei, wird der Request sofort zugelassen; ist sie es
+  nicht, **wartet** er in der Pool-Warteschlange, bis Token und Slot
+  verfügbar werden — Erschöpfung führt seit Task 10 **nicht** mehr
+  sofort zu 429.
+- Die Wartezeit bis zum nächsten Token wird intern exakt als
+  `time.Duration` geführt und speist einen einmaligen Weck-Timer; nur
+  das `Retry-After`-Header rundet auf ganze Sekunden auf.
+- `requests_per_minute: 0` bedeutet unbegrenzte Rate, `max_concurrent: 0`
+  unbegrenzte Parallelität; ein Pool mit beiden Werten 0 erhält gar
+  keinen Scheduler und bleibt unbegrenzt. Negative Werte sind
+  Konfigurationsfehler.
 - Die Prüfung erfolgt nach Authentifizierung, Autorisierung und
-  Client-IP-Ermittlung unmittelbar vor dem Upstream-Aufruf: ungültige oder
-  nicht autorisierte Requests verbrauchen keine Tokens.
-- Bei erschöpftem Bucket: **HTTP 429** mit statischer JSON-Fehlerantwort
+  Client-IP-Ermittlung unmittelbar vor dem Upstream-Aufruf: ungültige,
+  nicht authentifizierte oder nicht autorisierte Requests erreichen den
+  Scheduler gar nicht und verbrauchen daher keine Kapazität.
+- **Gewichtete Auswahl (Defizit-Round-Robin):** Die nächste Zulassung
+  geht an die Identität mit dem höchsten relativen Gewicht unter den
+  Wartenden — jede Identität sammelt pro Runde Defizit-Gutschrift in
+  Höhe ihres Profilgewichts, eine Zulassung kostet eine Gutschrift;
+  die Round-Robin-Position und die Restgutschrift bleiben über
+  einzelne Zulassungsentscheidungen hinweg erhalten (ohne diese
+  Persistenz würde sich der Scheduler bei einzeln frei werdender
+  Kapazität zu ungewichtetem Round Robin würde). Keys desselben
+  Profils bleiben eigenständige Identitäten.
+- **Warteschlangenschutz:** pro Pool höchstens 64 wartende Requests,
+  pro Identität höchstens 32 (`ceil(64/2)`) — eine einzelne Identität
+  kann die Warteschlange nicht dauerhaft blockieren, und mindestens die
+  Hälfte bleibt für andere Keys verfügbar. Requests über eine dieser
+  Grenzen erhalten **HTTP 429** mit statischer JSON-Fehlerantwort
   `{"error":{"message":"rate limit exceeded","type":"rate_limit_error","code":"rate_limit_exceeded"}}`
-  und `Retry-After` als aufgerundete Anzahl Sekunden bis zum nächsten
-  verfügbaren Token; kein Upstream-Aufruf.
-- Der Bucket-Zustand lebt mit den Routen und wird durch Key-Store-Reloads
-  **nie** zurückgesetzt (testabgesichert).
+  und `Retry-After` als aufgerundete Anzahl Sekunden; kein
+  Upstream-Aufruf. Mit den Standard-Grenzen ist die Identitätsgrenze
+  die wirksame Schutzschicht (zwei Identitäten füllen die Warteschlange
+  bereits); beide Grenzen bleiben Defense-in-depth.
+- **Cancellation-Sicherheit:** Bricht der Client ab, bevor der
+  Upstream-Aufruf startet, wird ein bereits vergebener Slot genau einmal
+  zurückgegeben (admitted/released-Flags unter der Mutex) — kein Slot
+  geht verloren, keiner wird doppelt frei gegeben; abgebrochene Wartende
+  werden aus der Warteschlange entfernt.
+- Der Scheduler-Zustand lebt mit den Routen und wird durch Key-Store-
+  Reloads **nie** zurückgesetzt (testabgesichert).
 
 **Profilgewichte** (Key-Store-Profile): optionale Felder `weight` (relatives
 Gewicht, Wertebereich 1–100, **keine** Prozentangabe und **kein** festes
@@ -383,9 +417,10 @@ Rate Limit; fehlendes Gewicht entspricht 1, explizite 0 ist ungültig) und
 `fair_share_per_ip` (optional, Standard `false`). Beide werden analog zu den
 Privileges beim Laden aufgelöst, über den bestehenden atomaren Hot-Reload
 ausgetauscht und sind mit dem geladenen Store unveränderlich; Keys desselben
-Profils bleiben eigenständige Identitäten. Die Gewichte werden erst in
-Task 10 zur Ressourcenverteilung verwendet — in Task 09 werden sie nur
-validiert, aufgelöst und über den Key-Store bereitgestellt.
+Profils bleiben eigenständige Identitäten. Die Gewichte werden seit Task 10
+im Scheduler zur gewichteten Auswahl der wartenden Identitäten verwendet
+(Defizit-Round-Robin); `fair_share_per_ip` wird weiterhin nur aufgelöst und
+bereitgestellt — seine Durchsetzung folgt in einem späteren Task.
 
 ## Key-Store-Hot-Reload (Task 05)
 
@@ -633,16 +668,30 @@ Client-IP-Prüfung (401), CIDR-Parsing der Konfiguration
 (`TestTrustedProxiesConfigParsing`) sowie gültige/ungültige
 `trusted_proxies`-Zeilen in `config_test.go`.
 
-Ressourcenpools-Tests (Task 09, `pool_test.go`): Bucket-Lebenszyklus mit
+Scheduler-Tests (Task 10, `scheduler_test.go`): Token-Lebenszyklus mit
 expliziten Zeitwerten über eine injizierbare Uhr statt Sleeps (initial
-voll, Verbrauch, Auffüllung, Burst-Obergrenze, Retry-After-Aufrundung),
-unabhängige Bucket-Zustände, nebenläufige Zugriffe auf denselben Bucket
-(exakt Burst-Zulassungen unter `-race`); HTTP-Verhalten mit 429 +
-`Retry-After` + statischem JSON-Körper, gemeinsamem Bucket mehrerer Routen
-desselben Pools, unabhängigen Pools, unbegrenzten Routen ohne Pool, 401/403
-ohne Token-Verbrauch und Bucket-Erhalt über einen Key-Store-Reload hinweg.
-Profilgewichte: Auflösungstest (gültig, fehlend, `null`, Randwerte 1/100,
-Key ohne Profil) plus Ungültig-Tabelle (0, 101, negativ, Bruch, Nicht-Zahl,
+voll, Verbrauch, Auffüllung, Burst-Obergrenze); exakte interne
+Token-Wartezeit als `time.Duration` im Gegensatz zum aufgerundeten
+`Retry-After`; unabhängige Scheduler-Zustände; nebenläufige Zulassungen
+(exakt Burst-Zulassungen unter `-race`); Defizit-Round-Robin mit exakter
+50:10-Verteilung für Gewichte 5:1 — auch mit `max_concurrent: 1`, wobei
+eine Zulassung erst nach Freingabe des einzigen Slots erfolgt (explizite
+Abdeckung von Review-Punkt 3); Warteschlangenschutz mit Identitätsgrenze
+und harter Obergrenze (eigenen und Standard-Grenzen); Cancellation
+(vor der Zulassung abgebrochene Wartende, Zulassung-gegen-Abbruch-Rennen über 100
+Iterationen unter `-race` mit genau-einem-Release, Cancellation-Flood
+mit sauberem Endzustand und gestopptem Timer — Review-Punkt 2); 429-
+Schreibpfad (`TestWriteRateLimitError`).
+
+Ressourcenpools-Tests (Task 09/10, `pool_test.go`): HTTP-Verhalten mit
+Queue-Semantik — Zulassungen bis zur Burst-Kapazität, danach wartende
+Requests bis zum nächsten Token (letztendlich alle 200), gemeinsamem
+Scheduler mehrerer Routen desselben Pools, unabhängigen Pools über
+blockierende Backends (ein blockierter Slot hält nur den eigenen Pool),
+unbegrenzten Routen ohne Pool, 401/403 ohne Kapazitätsverbrauch und
+Scheduler-Erhalt über einen Key-Store-Reload hinweg. Profilgewichte:
+Auflösungstest (gültig, fehlend, `null`, Randwerte 1/100, Key ohne
+Profil) plus Ungültig-Tabelle (0, 101, negativ, Bruch, Nicht-Zahl,
 Nicht-Boolean) in `auth_test.go` und Gewichtwechsel per Hot-Reload in
 `reload_test.go`; Pool-/R17-Konfigurationszeilen in `config_test.go`.
 
@@ -668,9 +717,11 @@ Nicht-Boolean) in `auth_test.go` und Gewichtwechsel per Hot-Reload in
   ermittelt (unmittelbarer Absender oder `X-Real-IP` eines
   vertrauenswürdigen Proxys); fehlendes/mehrfaches/ungültiges
   `X-Real-IP` → 400 ohne Upstream-Aufruf.
-- Pools mit Token-Bucket werden nach Auth/Authz/Client-IP unmittelbar vor
-dem Upstream geprüft; erschöpfter Bucket → 429 mit `Retry-After`, abgelehnte
-  Requests verbrauchen keine Tokens und erreichen den Upstream nicht.
+- Pools mit Scheduler werden nach Auth/Authz/Client-IP unmittelbar vor
+dem Upstream geprüft: bei freier Kapazität sofortige Zulassung, sonst
+Warteschlange bis Token und Slot frei werden; nur Überschreitung der
+Queue-Grenzen → 429 mit `Retry-After`. Abgelehnte und nicht
+authentifizierte Requests erreichen den Upstream nicht.
 
 ## Reihenfolge im Gateway-Plan
 
@@ -679,5 +730,7 @@ Task 01 (`docs/gateway/proxy-inventory.md`) → Task 02 (Forwarding-Grundgerüst
 Task 04a (Review & Bugfixing R01–R08) → Task 05 (Key-Store-Hot-Reload) →
 Task 06a (Privilege-Profile) → Task 06b (Route-Autorisierung) →
 Task 07 (Authorization-Context) → Task 08 (Vertrauenswürdige Client-IP) →
-**Task 09 (Ressourcenpools & Kapazitätsverwaltung, dieses Update)** →
-spätere Tasks: gewichtete Ressourcenverteilung, WireGuard.
+Task 09 (Ressourcenpools & Profilgewichte) →
+**Task 10 (Integrierte Kapazitätsverwaltung & gewichtete Admission,
+dieses Update)** → spätere Tasks: `fair_share_per_ip`-Durchsetzung,
+WireGuard.
