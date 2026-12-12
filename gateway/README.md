@@ -1,5 +1,5 @@
 <!-- pi-language: de -->
-# Gateway — Minimaler Reverse-Proxy mit Service-Routing, API-Key-Auth, Route-Autorisierung, Authorization-Context, Client-IP und Ressourcen-Pools mit gewichteter Admission und Fair Sharing (Task 10a)
+# Gateway — Minimaler Reverse-Proxy mit Service-Routing, API-Key-Auth, Route-Autorisierung, Authorization-Context, Client-IP, Ressourcen-Pools mit gewichteter Admission und HTTP-Härtung (Task 11)
 
 Eigenständiges Go-Modul (`gateway/`) für das künftige AI-Buddy Access
 Gateway auf OpenWrt. **Entwicklungsstadium: ausschließlich für lokale
@@ -38,6 +38,11 @@ vollendet den Scheduler: `fair_share_per_ip` wird als zweite Scheduling-Ebene
 durchgesetzt (Round Robin zwischen den wartenden Client-IP-Gruppen eines Keys),
 Queue-Größe und maximale Wartezeit sind pro Pool konfigurierbar, und der
 Scheduler räumt geleerte Zustände sofort ab (siehe eigener Abschnitt).
+Seit Task 11 härtet der Gateway die HTTP-Oberfläche für den Multiuser-
+Betrieb: konfigurierbare Server-Timeouts und Größenlimits, explizit
+konfigurierte Upstream-Transporte mit Verbindungs-Timeouts, Upload-
+Grenzen pro Route, kontrollierte Fehlerantworten (502/504/413) und
+Graceful Shutdown auf SIGINT/SIGTERM (siehe eigener Abschnitt).
 
 ## Build
 
@@ -80,6 +85,13 @@ Neustart nötig.
 {
   "listen": "127.0.0.1:8080",
   "keys_file": "keys.example.json",
+  "http": {
+    "read_header_timeout_seconds": 10,
+    "idle_timeout_seconds": 60,
+    "max_header_bytes": 32768,
+    "max_body_bytes": 33554432,
+    "shutdown_timeout_seconds": 30
+  },
   "routes": [
     {
       "prefix": "/llm",
@@ -93,7 +105,8 @@ Neustart nötig.
       "upstream": "http://127.0.0.1:5092",
       "strip_prefix": true,
       "required_privilege": "service.asr",
-      "resource_pool": "orchestrator"
+      "resource_pool": "orchestrator",
+      "max_body_bytes": 20971520
     }
   ],
   "trusted_proxies": [
@@ -123,6 +136,7 @@ Neustart nötig.
 | `listen` | string | Lausch-Adresse `host:port` (erforderlich, z. B. `127.0.0.1:8080`) |
 | `keys_file` | string | Pfad zum Key-Store (erforderlich); relative Pfade werden relativ zur Konfigurationsdatei aufgelöst |
 | `routes` | array | mindestens eine Route (erforderlich) |
+| `http` | object | optionaler Härtungsabschnitt (seit Task 11): `read_header_timeout_seconds` (Standard 10), `idle_timeout_seconds` (Standard 60), `max_header_bytes` (Standard 32768), `max_body_bytes` (Standard 33554432), `shutdown_timeout_seconds` (Standard 30); explizite Werte müssen positiv sein, Timeouts dürfen den `time.Duration`-Bereich nicht überschreiten; fehlende Felder verwenden die Defaults |
 | `routes[].prefix` | string | Pfadpräfix, muss mit `/` beginnen |
 | `routes[].upstream` | string | HTTP(S)-Origin, z. B. `http://127.0.0.1:8888` |
 | `routes[].strip_prefix` | bool | Präfix aus dem Upstream-Pfad entfernen |
@@ -132,6 +146,8 @@ Neustart nötig.
 | `resource_pools` | object | optionale Map Name → Kapazität (seit Task 09); `requests_per_minute` (Auffüllrate, 0 = unbegrenzt), `burst` (max. Kapazität, positiv wenn Rate-Limit aktiv), `max_concurrent` (max. parallel zugelassene Requests, seit Task 10 durchgesetzt, 0 = unbegrenzt); negative Werte → Konfigurationsfehler |
 | `resource_pools[].max_queue_size` | int | optionale harte Obergrenze wartender Requests pro Pool (seit Task 10a); Standard 32; `0` deaktiviert das Warten (übersättigte Pools antworten sofort 429); negative Werte → Konfigurationsfehler; aus ihr wird die Identitäts-Grenze abgeleitet (die Hälfte der Queue, aufgerundet) |
 | `resource_pools[].max_wait_seconds` | int | optionale maximale Wartezeit in der Queue (seit Task 10a); Standard 30; muss positiv sein (0 oder negativ → Konfigurationsfehler); nach Ablauf entfernt der Scheduler den Wartenden und antwortet 429; die Grenze betrifft ausschließlich die Queue, nicht die Upstream-Verarbeitung |
+| `routes[].max_body_bytes` | int | optionales Upload-Limit dieser Route (seit Task 11), z. B. für Audio-/Bild-Uploads; muss positiv sein; fehlt das Feld, gilt das globale `http.max_body_bytes` |
+| `routes[].response_header_timeout_seconds` | int | optionaler Überschreibung des Upstream-Antwort-Header-Timeouts dieser Route (seit Task 11); muss positiv sein; fehlt das Feld, gilt der Transport-Standard (120 s); für überschreibende Routen wird bei Bedarf eine zusätzliche Transport-Instanz gebaut |
 
 Unbekannte Felder (auf jeder Ebene) werden abgelehnt. Lauffähige Vorlagen:
 `config.example.json` und `keys.example.json` (beide werden bei jedem
@@ -473,6 +489,89 @@ die gewichtete Auswahl der wartenden Identitäten (Defizit-Round-Robin);
 `weight`/`fair_share_per_ip` wirken auf die nächste neu angelegte
 Key-Warteschlange (R22).
 
+## HTTP-Härtung & Lifecycle (Task 11)
+
+**Server** (optionaler `http`-Abschnitt, Validierung vor dem
+Listener-Start): `read_header_timeout_seconds` (Standard 10) begrenzt
+das Warten auf vollständige Request-Header; `idle_timeout_seconds`
+(Standard 60) begrenzt idle Keep-Alive-Verbindungen; `max_header_bytes`
+(Standard 32768) — größere Requests beantwortet der Server selbst mit
+HTTP 431 (zu beachten: Go erlaubt auf diese Grenze eine feste 4096-Byte-
+Puffer hinaus);
+`max_body_bytes` (Standard 33554432) ist das globale Upload-Limit;
+`shutdown_timeout_seconds` (Standard 30) ist das Graceful-Shutdown-
+Fenster. Explizite Werte müssen positiv sein und Timeouts den
+`time.Duration`-Bereich nicht überschreiten. **Bewusst gibt es keinen
+globalen `WriteTimeout` und keinen pauschalen Request-Timeout:** lange
+SSE-Streams und langsame Uploads werden durch keine allgemeine Frist
+abgeschnitten.
+
+**Upstream-Transport:** Alle Upstream-Calls laufen über einen
+gemeinsam genutzten, explizit konfigurierten `http.Transport` mit
+TCP-Connect-Timeout 10 s, TLS-Handshake-Timeout 10 s, Response-Header-
+Timeout 120 s, Idle-Connection-Timeout 90 s und Expect-Continue-Timeout
+1 s. Connection Pooling und Keep-Alive bleiben aktiv; `HTTP_PROXY` und
+`HTTPS_PROXY` werden **nicht** aus der Umgebung übernommen (das Proxy-
+Feld ist bewusst nil). Der Response-Header-Timeout ist pro Route über
+`response_header_timeout_seconds` überschreibbar; dafür wird nur bei
+Bedarf eine zusätzliche Transport-Instanz gebaut. Bereits laufende
+SSE-Streams haben keine pauschale zeitliche Begrenzung; Client-
+Cancellation propagiert weiterhin zum Upstream.
+
+**Upload-Grenzen:** Request-Bodies werden durch `max_body_bytes`
+(bzw. `routes[].max_body_bytes`) begrenzt. Eine zu große **bekannte**
+Content-Length wird mit HTTP 413 abgelehnt, **bevor** der Request in
+die Scheduler-Admission gelangt. Unbekannte Content-Length und
+Chunked-Requests werden beim Streamen über `http.MaxBytesReader`
+begrenzt — ohne vollständige Pufferung im RAM, ohne temporäre Dateien
+und ohne Body-Analyse. **Einschränkung:** Bei unbekannter Content-
+Length können zum Zeitpunkt der Grenzüberschreitung bereits Teile des
+Bodys zum Upstream übertragen worden sein; für diesen Fall wird keine
+vollständige Upstream-Isolation versprochen.
+
+**Fehlerbehandlung:** Ein eigener ReverseProxy-`ErrorHandler` ersetzt
+die Standardantwort. Die Standardbibliothek ruft ihn nur auf, solange
+noch keine Response-Header geschrieben wurden — eine zweite Fehler-
+antwort nach Beginn eines Streams ist damit ausgeschlossen.
+
+| Situation | Status | Fehler-Code |
+|---|---|---|
+| Upstream nicht erreichbar | 502 | `bad_gateway` |
+| Upstream-Timeout vor Response-Beginn (Connect, TLS, Response-Header) | 504 | `gateway_timeout` |
+| Body-Grenze überschritten (solange keine Antwort begann) | 413 | `request_too_large` |
+| Shutdown läuft | 503 | `server_shutting_down` |
+
+Alle Antworten sind statische JSON-Body-Texte im bestehenden Fehler-
+format, ohne interne Adressen, Credentials oder detaillierte Netzwerk-
+fehler; Request-Bodies und Authorization-Header werden nie geloggt.
+Client-Cancellation beendet die Verarbeitung ohne Antwort. Das
+umfassende strukturierte Request-Logging folgt erst in Task 12.
+
+**Graceful Shutdown (SIGINT/SIGTERM):** Während des Shutdowns werden
+keine neuen Requests mehr angenommen (HTTP 503), Wartende aus den
+Scheduler-Queues werden kontrolliert mit 503 entlassen und keine neuen
+Scheduler-Admissionen mehr erteilt. Laufende Requests bekommen das
+konfigurierte Shutdown-Fenster zum Abschließen; nach Ablauf werden
+verbleibende Verbindungen zwangsweise geschlossen, wodurch ihre
+Upstream-Calls abgebrochen und Slots über den bestehenden
+Cancellation-Pfad genau einmal freigegeben werden. Beim Abschluss
+werden alle Scheduler-Timer gestoppt, der Key-Store-Reload-Worker
+beendet kontrolliert und die Idle-Verbindungen der Upstream-Transporte
+geschlossen. Mehrere Routen desselben Ressourcenpools teilen sich eine
+Scheduler-Instanz und werden genau einmal geleert.
+
+**Scheduler-Ergänzungen (R23–R26):** R23 begrenzt bei aktivem
+`fair_share_per_ip` jede IP-Gruppe auf die Hälfte der Queue-Kapazität
+ihres Keys (aufgerundet, mindestens 1) — bei sehr kleinen Queue-Größen
+ist keine vollständige Platzreservierung für weitere Identitäten oder
+IPs möglich. R24 entfernt geleerte IP-Gruppen vollständig aus `ipCount`
+und `ipOrder`. R25 lässt Callbacks alter Token-Timer über eine Timer-
+Generation unter der bestehenden Mutex außer Kraft wirken; Queue-Timeouts
+bewerten den Token-Timer neu, insbesondere wenn die letzte Wartende
+entfernt wurde. R26 konsolidiert die Queue-Entfernungslogik in einer
+gemeinsamen Primitive (`detachEntryLocked`) und bereinigt Referenzen im
+Backing Array.
+
 ## Key-Store-Hot-Reload (Task 05)
 
 Nach dem erfolgreichen Start liest der Gateway die Key-Datei alle
@@ -763,6 +862,25 @@ entfernt) und die gegenseitige Exklusivität von Timeout und Zulassung.
 `config_test.go` die neuen Felder (Gültig-, Ungültig- und Default-Zeilen
 inkl. abgeleiteter Identitäts-Grenze).
 
+Task-11-Tests: `http_test.go` prüft die Header-Größenbegrenzung (431),
+die Ablehnung zu großer bekannter Content-Length **vor** der Scheduler-
+Admission (413, kein Wartenden, kein Upstream-Hit), die streaming-
+Begrenzung unbekannter/Chunked-Bodies (413 + beim Upstream beobachtete
+Trunkierung), das Routen-Override für Upload-Limits, den Upstream-
+Response-Header-Timeout (504), den Upstream-Connect-Timeout gegen eine
+gesperrte Adresse (504), das Überleben langer SSE-Streams bei kurzen
+konfigurierten Server-Timeouts sowie die Fehlerhandler-Zuordnung
+(Cancellation ohne Antwort, 413/504/502 mit statischen Bodies) als
+Unit-Test. `config_test.go` deckt den `http`-Abschnitt (explizite Werte,
+Defaults, Ungültig-Zeilen für nicht positive, überlaufende und unbekannte
+Felder sowie Route-Overrides). `fairshare_test.go` enthält die
+R23–R25-Regressionen (IP-Queue-Kappe, Entfernen historischer IP-Gruppen,
+von Generationen entkoppelte Token-Timer-Callbacks und das Neubewerten
+des Token-Timers beim letzten Queue-Timeout). Die Shutdown-Tests prüften
+kontrolliertes Entlassen wartender Requests (503), Abschließen laufender
+Requests im Fenster, erzwungenes Ende nach Ablauf, 503 für neue Requests
+und die vollständige Timer- und Warteschlangen-Bereinigung.
+
 ## Verhalten
 
 - Methode, URL-Pfad, Query-Parameter und Request-Body gehen **unverändert**
@@ -773,8 +891,11 @@ inkl. abgeleiteter Identitäts-Grenze).
   Events erreichen den Client ohne zusätzliche Pufferung.
 - Client-Cancellation propagiert über den Request-Context an den Upstream
   (Standard-Verhalten von `ReverseProxy`, in Tests verifiziert).
-- Nicht erreichbarer Upstream → HTTP 502 (Standard-`ErrorHandler`);
-  mehrdeutiger Pfad → 400; keine Route → 404; fehlender/ungültiger Key →
+- Nicht erreichbarer Upstream → HTTP 502; Upstream-Timeout vor
+  Response-Beginn → 504; überschrittene Body-Grenze → 413; Shutdown
+  läuft → 503 — jeweils als statische JSON-Fehlerantwort ohne interne
+  Details (eigener `ErrorHandler`, task 11); mehrdeutiger Pfad → 400;
+  keine Route → 404; fehlender/ungültiger Key →
   401; gültiger Key ohne das Route-Privilege → 403 (ohne
   Upstream-Aufruf).
 - Authentifizierte und autorisierte Requests tragen den
@@ -793,6 +914,17 @@ dem Upstream geprüft: sofortige Zulassung nur bei leerer Warteschlange
 erreichen den Upstream nicht. Innerhalb eines Keys mit
 `fair_share_per_ip` rotates die Zulassung zwischen den wartenden
 Client-IP-Gruppen (IPv6 auf /64 aggregiert, FIFO pro Gruppe).
+- Uploads werden durch `max_body_bytes` (global oder pro Route)
+  begrenzt: zu große bekannte Content-Length → 413 vor der Scheduler-
+  Admission; unbekannte/Chunked-Bodies werden beim Streamen begrenzt
+  (Teile können bereits beim Upstream sein — keine vollständige
+  Isolation zugesichert). Es gibt keinen globalen `WriteTimeout`: lange
+  SSE-Streams und langsame Uploads werden nicht durch eine Sammelfrist
+  abgeschnitten.
+- Auf SIGINT/SIGTERM: keine neuen Requests (503), Wartende werden mit
+  503 entlassen, laufende Requests erhalten das Shutdown-Fenster, nach
+  Ablauf werden Verbindungen erzwungen geschlossen; Scheduler-Timer und
+  Reload-Worker stoppen, Idle-Upstream-Verbindungen werden geschlossen.
 
 ## Reihenfolge im Gateway-Plan
 
@@ -802,8 +934,10 @@ Task 04a (Review & Bugfixing R01–R08) → Task 05 (Key-Store-Hot-Reload) →
 Task 06a (Privilege-Profile) → Task 06b (Route-Autorisierung) →
 Task 07 (Authorization-Context) → Task 08 (Vertrauenswürdige Client-IP) →
 Task 09 (Ressourcenpools & Profilgewichte) → Task 10 (Integrierte
-Kapazitätsverwaltung & gewichtete Admission) →
-**Task 10a (Scheduler-Vervollständigung: Fair Sharing pro IP, Queue-
-Konfiguration, Wartezeit-Timeout, Review-Korrekturen R18–R22, dieses
-Update)** → späterer Task 11: HTTP-Shutdown- und Timeout-Integration;
-danach WireGuard.
+Kapazitätsverwaltung & gewichtete Admission) → Task 10a (Scheduler-
+Vervollständigung: Fair Sharing pro IP, Queue-Konfiguration, Wartezeit-
+Timeout, Review-Korrekturen R18–R22) →
+**Task 11 (HTTP-Härtung & Lifecycle: Server-Timeouts, Upstream-
+Transporte, Upload-Grenzen, kontrollierte Fehlerantworten, Graceful
+Shutdown, Review-Korrekturen R23–R26, dieses Update)** → späterer
+Task 12: umfassendes strukturiertes Request-Logging; danach WireGuard.

@@ -124,13 +124,13 @@ func serveGatewayWithConfig(t *testing.T, dir, cfgText string) *httptest.Server 
 	if err != nil {
 		t.Fatalf("loadKeyStore: %v", err)
 	}
-	routes, err := buildRoutes(cfg)
+	routes, _, err := buildRoutes(cfg)
 	if err != nil {
 		t.Fatalf("buildRoutes: %v", err)
 	}
 	active := &atomic.Pointer[keyStore]{}
 	active.Store(store)
-	srv := httptest.NewServer(newRouterHandler(routes, cfg.trustedPrefixes, active))
+	srv := httptest.NewServer((&gateway{routes: routes, store: active, trustedProxies: cfg.trustedPrefixes}).handler())
 	t.Cleanup(srv.Close)
 	return srv
 }

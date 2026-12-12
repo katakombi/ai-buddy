@@ -35,21 +35,37 @@ func poolIdentityQueueCap(queueSize int) int {
 	return (queueSize + 1) / 2
 }
 
-// queueEntry is one waiting request. ch carries the admission signal and
-// expired is closed when the maximum queue wait elapsed; both are
+// poolIPQueueCap derives the per-IP-group queue cap from the identity
+// cap (task 11, R23): when fair sharing is enabled, one IP group may
+// queue at most half of its identity's queue capacity (rounded up,
+// minimum 1), so a single client address cannot occupy all admission
+// slots of its key. With very small queue sizes no full reservation for
+// further identities or IP groups is possible (the cap floors at 1).
+func poolIPQueueCap(identityCap int) int {
+	c := (identityCap + 1) / 2
+	if c < 1 {
+		c = 1
+	}
+	return c
+}
+
+// queueEntry is one waiting request. ch carries the admission signal,
+// expired is closed when the maximum queue wait elapsed and shutdownCh
+// is closed when the graceful shutdown released the waiter; all are
 // buffered/one-shot so the scheduler's signals never block. queued,
 // admitted and released are guarded by the scheduler mutex and make the
-// admission/timeout/cancellation outcomes mutually exclusive, so a slot
-// is never lost and never double-freed.
+// admission/timeout/cancellation/shutdown outcomes mutually exclusive,
+// so a slot is never lost and never double-freed.
 type queueEntry struct {
-	identity string
-	ipGroup  string
-	ch       chan struct{}
-	expired  chan struct{}
-	timer    *time.Timer // one-shot wait timer; nil while not queued
-	queued   bool
-	admitted bool
-	released bool
+	identity   string
+	ipGroup    string
+	ch         chan struct{}
+	expired    chan struct{}
+	shutdownCh chan struct{}
+	timer      *time.Timer // one-shot wait timer; nil while not queued
+	queued     bool
+	admitted   bool
+	released   bool
 }
 
 // admission is a granted capacity slot. It must be released exactly
@@ -80,11 +96,13 @@ func (a *admission) release() {
 
 // acquireResult is the outcome of a scheduler admission attempt: either
 // an admission (adm != nil), a rate-limit rejection (retryAfter > 0:
-// queue bound reached or maximum wait exceeded) or a cancellation
+// queue bound reached or maximum wait exceeded), a shutdown rejection
+// (the graceful shutdown began; answered with 503) or a cancellation
 // because the client disconnected while queued.
 type acquireResult struct {
 	adm        *admission
 	retryAfter int
+	shutdown   bool
 	cancelled  bool
 }
 
@@ -173,15 +191,18 @@ type poolScheduler struct {
 	maxConcurrent int // 0 = unlimited
 	active        int
 	// Queue state (guarded by mu).
-	queueLimit     int // hard upper bound of waiting requests; 0 disables queueing
-	identityCap    int // per-identity queue cap derived from queueLimit
-	maxWaitSeconds int // maximum queue wait; answered 429 on expiry
-	queued         int // total number of waiting entries
+	queueLimit     int  // hard upper bound of waiting requests; 0 disables queueing
+	identityCap    int  // per-identity queue cap derived from queueLimit
+	ipQueueCap     int  // per-IP-group queue cap when fair sharing is on (R23)
+	maxWaitSeconds int  // maximum queue wait; answered 429 on expiry
+	shutdown       bool // graceful shutdown began; new requests are rejected
+	queued         int  // total number of waiting entries
 	keys           map[string]*keyQueue
 	order          []string // identities with a waiting queue, round-robin ring
 	pos            int      // current round-robin position
 	timer          *time.Timer
 	timerFire      time.Time
+	timerGen       uint64 // timer generation; stale callbacks are ignored (R25)
 }
 
 // newPoolScheduler creates a scheduler for one pool. ratePerMinute 0
@@ -201,6 +222,7 @@ func newPoolScheduler(ratePerMinute, burst, maxConcurrent, queueSize, maxWaitSec
 		maxConcurrent:  maxConcurrent,
 		queueLimit:     queueSize,
 		identityCap:    poolIdentityQueueCap(queueSize),
+		ipQueueCap:     poolIPQueueCap(poolIdentityQueueCap(queueSize)),
 		maxWaitSeconds: maxWaitSeconds,
 		keys:           make(map[string]*keyQueue),
 	}
@@ -319,7 +341,9 @@ func (k *keyQueue) popNextLocked() *queueEntry {
 		return nil
 	}
 	if !k.fairShare {
-		return k.popEntryLocked(k.entries[0], "")
+		e := k.entries[0]
+		k.detachEntryLocked(e)
+		return e
 	}
 	n := len(k.ipOrder)
 	for i := 0; i < n; i++ {
@@ -331,39 +355,50 @@ func (k *keyQueue) popNextLocked() *queueEntry {
 		for _, e := range k.entries {
 			if e.ipGroup == ip {
 				k.ipPos = (idx + 1) % n
-				return k.popEntryLocked(e, ip)
+				k.detachEntryLocked(e)
+				return e
 			}
 		}
 	}
 	// Unreachable while entries exist and every entry belongs to a
 	// tracked group; kept as a safety net.
-	return k.popEntryLocked(k.entries[0], k.entries[0].ipGroup)
+	e := k.entries[0]
+	k.detachEntryLocked(e)
+	return e
 }
 
-// popEntryLocked removes e from the entry slice and updates the IP-group
-// bookkeeping; ip is empty when no group tracking applies.
-func (k *keyQueue) popEntryLocked(e *queueEntry, ip string) *queueEntry {
+// detachEntryLocked is the single queue-removal primitive (R26): it
+// takes e out of the entry slice, clears the reference in the backing
+// array so no detached entry stays reachable, and updates the IP-group
+// bookkeeping. The caller owns the scheduler-level bookkeeping (queued
+// counter, wait timer, identity removal).
+func (k *keyQueue) detachEntryLocked(e *queueEntry) {
 	for j, q := range k.entries {
 		if q == e {
+			k.entries[j] = nil
 			k.entries = append(k.entries[:j], k.entries[j+1:]...)
 			break
 		}
 	}
 	e.queued = false
-	if ip != "" && k.fairShare {
-		k.ipCount[ip]--
-		if k.ipCount[ip] == 0 {
-			k.dropIPGroupLocked(ip)
+	if k.fairShare {
+		k.ipCount[e.ipGroup]--
+		if k.ipCount[e.ipGroup] == 0 {
+			k.dropIPGroupLocked(e.ipGroup)
 		}
 	}
-	return e
 }
 
-// dropIPGroupLocked removes a drained IP group from the round-robin
-// ring and keeps the position consistent (R18).
+// dropIPGroupLocked removes a drained IP group completely from the
+// round-robin ring and the counter map and keeps the position
+// consistent (R18/R24): no historical IP entry survives in ipOrder or
+// ipCount.
 func (k *keyQueue) dropIPGroupLocked(ip string) {
+	delete(k.ipCount, ip)
 	for idx, cur := range k.ipOrder {
 		if cur == ip {
+			// Clear the reference in the backing array (R26 pattern).
+			k.ipOrder[idx] = ""
 			k.ipOrder = append(k.ipOrder[:idx], k.ipOrder[idx+1:]...)
 			if k.ipPos > idx {
 				k.ipPos--
@@ -463,7 +498,7 @@ func (s *poolScheduler) removeIdentityLocked(identity string) {
 // removeEntryLocked takes a still-waiting entry out of the queue and
 // stops its wait timer. It is a no-op when the entry already left the
 // queue (for example through the wait timeout), which keeps the
-// timeout/cancellation race harmless.
+// timeout/cancellation/shutdown races harmless.
 func (s *poolScheduler) removeEntryLocked(e *queueEntry) {
 	if !e.queued {
 		return
@@ -478,18 +513,7 @@ func (s *poolScheduler) removeEntryLocked(e *queueEntry) {
 	if k == nil {
 		return
 	}
-	for j, q := range k.entries {
-		if q == e {
-			k.entries = append(k.entries[:j], k.entries[j+1:]...)
-			break
-		}
-	}
-	if k.fairShare {
-		k.ipCount[e.ipGroup]--
-		if k.ipCount[e.ipGroup] == 0 {
-			k.dropIPGroupLocked(e.ipGroup)
-		}
-	}
+	k.detachEntryLocked(e)
 	if len(k.entries) == 0 {
 		s.removeIdentityLocked(e.identity)
 	}
@@ -500,7 +524,8 @@ func (s *poolScheduler) removeEntryLocked(e *queueEntry) {
 // avoided while all processing slots are busy (R21): a freed slot
 // refreshes the token state and re-evaluates the waiters instead.
 // Redundant restarts are suppressed: an existing wake-up that fires no
-// later than the newly computed moment is kept.
+// later than the newly computed moment is kept. Every (re)arm bumps the
+// timer generation, so a callback of a replaced timer is ignored (R25).
 func (s *poolScheduler) armTimerLocked() {
 	need := s.queued > 0 && s.rate > 0 && s.tokens < 1 &&
 		!(s.maxConcurrent > 0 && s.active >= s.maxConcurrent)
@@ -508,7 +533,10 @@ func (s *poolScheduler) armTimerLocked() {
 		if s.timer != nil {
 			s.timer.Stop()
 			s.timer = nil
+			// Invalidate any in-flight callback of the stopped timer.
+			s.timerGen++
 		}
+		s.timerFire = time.Time{}
 		return
 	}
 	wait := s.tokenWaitLocked()
@@ -520,13 +548,21 @@ func (s *poolScheduler) armTimerLocked() {
 		s.timer.Stop()
 	}
 	s.timerFire = fire
-	s.timer = time.AfterFunc(wait, s.onTokenTimer)
+	s.timerGen++
+	gen := s.timerGen
+	s.timer = time.AfterFunc(wait, func() { s.onTokenTimer(gen) })
 }
 
 // onTokenTimer wakes the scheduler when the next token became available.
-func (s *poolScheduler) onTokenTimer() {
+// A callback of a timer that has since been replaced or stopped is
+// ignored via its generation (R25), so an old callback can never
+// overwrite the state of a newer timer.
+func (s *poolScheduler) onTokenTimer(gen uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if gen != s.timerGen {
+		return
+	}
 	// This timer has fired; armTimerLocked inside the admission loop
 	// decides whether a new wake-up is needed.
 	s.timer = nil
@@ -536,7 +572,9 @@ func (s *poolScheduler) onTokenTimer() {
 // onEntryTimeout removes a waiting request whose maximum queue wait
 // elapsed and signals its acquire. When the scheduler admitted the entry
 // at the same moment, the admission wins: the callback is a no-op and
-// the slot is handed back through the admission path exactly once.
+// the slot is handed back through the admission path exactly once. After
+// the removal the token wake-up is re-evaluated (R25): when the last
+// waiter left, the timer is stopped instead of waking up for nobody.
 func (s *poolScheduler) onEntryTimeout(e *queueEntry) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -544,7 +582,37 @@ func (s *poolScheduler) onEntryTimeout(e *queueEntry) {
 		return
 	}
 	s.removeEntryLocked(e)
+	s.armTimerLocked()
 	close(e.expired)
+}
+
+// drainForShutdown releases every waiting request with HTTP 503 and
+// stops all timers (task 11). Admitted requests keep their slots and
+// finish normally; their release path is unchanged, so no slot is lost
+// or double-freed. It is idempotent and safe under concurrent use.
+func (s *poolScheduler) drainForShutdown() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.shutdown = true
+	if s.timer != nil {
+		s.timer.Stop()
+		s.timer = nil
+		s.timerGen++
+	}
+	for _, k := range s.keys {
+		for _, e := range k.entries {
+			if e.timer != nil {
+				e.timer.Stop()
+				e.timer = nil
+			}
+			e.queued = false
+			close(e.shutdownCh)
+		}
+	}
+	s.keys = make(map[string]*keyQueue)
+	s.order = nil
+	s.pos = 0
+	s.queued = 0
 }
 
 // tryEnqueueLocked adds a waiting entry when the queue limit and the
@@ -563,6 +631,12 @@ func (s *poolScheduler) tryEnqueueLocked(e *queueEntry, weight int, fairShare bo
 		queuedFor = len(k.entries)
 	}
 	if queuedFor >= s.identityCap {
+		return false
+	}
+	// R23: with fair sharing enabled, one IP group may occupy at most
+	// half of its identity's queue capacity, so a single client address
+	// cannot take all admission slots of its key.
+	if k != nil && k.fairShare && k.ipCount[e.ipGroup] >= s.ipQueueCap {
 		return false
 	}
 	if k == nil {
@@ -591,6 +665,11 @@ func (s *poolScheduler) tryEnqueueLocked(e *queueEntry, weight int, fairShare bo
 // request context so a client disconnect is observed exactly here.
 func (s *poolScheduler) acquire(ctx context.Context, identity string, weight int, fairShare bool, ip netip.Addr) acquireResult {
 	s.mu.Lock()
+	if s.shutdown {
+		// The graceful shutdown began; no new request is admitted.
+		s.mu.Unlock()
+		return acquireResult{shutdown: true}
+	}
 	s.refillLocked()
 	if s.queued == 0 && s.canAdmitLocked() {
 		adm := s.admitImmediateLocked()
@@ -599,10 +678,11 @@ func (s *poolScheduler) acquire(ctx context.Context, identity string, weight int
 	}
 	// The queue bounds are checked exactly once, inside tryEnqueueLocked.
 	e := &queueEntry{
-		identity: identity,
-		ipGroup:  ipGroupFor(ip),
-		ch:       make(chan struct{}, 1),
-		expired:  make(chan struct{}),
+		identity:   identity,
+		ipGroup:    ipGroupFor(ip),
+		ch:         make(chan struct{}, 1),
+		expired:    make(chan struct{}),
+		shutdownCh: make(chan struct{}),
 	}
 	if !s.tryEnqueueLocked(e, weight, fairShare) {
 		retryAfter := s.retryAfterLocked()
@@ -638,6 +718,10 @@ func (s *poolScheduler) acquire(ctx context.Context, identity string, weight int
 			return acquireResult{adm: &admission{s: s, entry: e}}
 		}
 		return acquireResult{retryAfter: s.maxWaitSeconds}
+	case <-e.shutdownCh:
+		// The graceful shutdown released this waiter; drainForShutdown
+		// already removed it from the queue under the mutex.
+		return acquireResult{shutdown: true}
 	case <-ctx.Done():
 		// The client disconnected. If the scheduler admitted this entry
 		// at the same moment, its slot must be handed back exactly once;

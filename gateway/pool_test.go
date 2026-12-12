@@ -346,13 +346,13 @@ func TestResourcePoolNotResetByReload(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadKeyStore: %v", err)
 	}
-	routesCompiled, err := buildRoutes(cfg)
+	routesCompiled, _, err := buildRoutes(cfg)
 	if err != nil {
 		t.Fatalf("buildRoutes: %v", err)
 	}
 	active := &atomic.Pointer[keyStore]{}
 	active.Store(store)
-	srv := httptest.NewServer(newRouterHandler(routesCompiled, cfg.trustedPrefixes, active))
+	srv := httptest.NewServer((&gateway{routes: routesCompiled, store: active, trustedProxies: cfg.trustedPrefixes}).handler())
 	t.Cleanup(srv.Close)
 
 	// Occupy the only slot with a blocked request.

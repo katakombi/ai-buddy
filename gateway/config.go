@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/netip"
 	"net/url"
@@ -15,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // RouteConfig is one routing entry of the JSON configuration.
@@ -31,6 +33,23 @@ type RouteConfig struct {
 	StripPrefix       bool   `json:"strip_prefix"`
 	RequiredPrivilege string `json:"required_privilege"`
 	ResourcePool      string `json:"resource_pool"`
+	// MaxBodyBytes optionally overrides the global http.max_body_bytes
+	// for this route, e.g. for audio or image uploads. It must be
+	// positive; a missing field means the global value.
+	MaxBodyBytes *int `json:"max_body_bytes"`
+	// ResponseHeaderTimeoutSeconds optionally overrides the default
+	// upstream response header timeout for this route. It must be
+	// positive; a missing field means the transport default.
+	ResponseHeaderTimeoutSeconds *int `json:"response_header_timeout_seconds"`
+}
+
+// resolvedMaxBodyBytes returns the effective upload limit of this route
+// in bytes: the route override when present, otherwise the global value.
+func (rc RouteConfig) resolvedMaxBodyBytes(cfg *Config) int64 {
+	if rc.MaxBodyBytes != nil {
+		return int64(*rc.MaxBodyBytes)
+	}
+	return cfg.HTTP.resolvedMaxBodyBytes()
 }
 
 // ResourcePoolConfig is one entry of the resource_pools map: the capacity
@@ -74,6 +93,10 @@ type Config struct {
 	// routes may share one pool, and each pool keeps an independent
 	// capacity state. A missing or empty map means no pools.
 	ResourcePools map[string]ResourcePoolConfig `json:"resource_pools"`
+
+	// HTTP holds the optional server hardening settings of task 11;
+	// a missing section (or individual fields) uses the defaults.
+	HTTP HTTPConfig `json:"http"`
 
 	// keysPath is the resolved location of the key store. Relative
 	// keys_file paths resolve against the configuration file's directory;
@@ -125,6 +148,9 @@ func loadConfig(path string) (*Config, error) {
 // validate checks the listen address, every route entry and the
 // trusted_proxies CIDRs.
 func (c *Config) validate() error {
+	if err := c.HTTP.validate(); err != nil {
+		return fmt.Errorf("http: %w", err)
+	}
 	if c.Listen == "" {
 		return errors.New("listen address is required")
 	}
@@ -160,6 +186,19 @@ func (c *Config) validate() error {
 		if rc.ResourcePool != "" {
 			if _, ok := c.ResourcePools[rc.ResourcePool]; !ok {
 				return fmt.Errorf("routes[%d] (prefix %q): resource_pool %q is not defined in resource_pools", i, rc.Prefix, rc.ResourcePool)
+			}
+		}
+		// Task 11 per-route overrides: validated last so existing failure
+		// rows keep failing for their intended reason.
+		if rc.MaxBodyBytes != nil && *rc.MaxBodyBytes <= 0 {
+			return fmt.Errorf("routes[%d] (prefix %q): max_body_bytes must be positive", i, rc.Prefix)
+		}
+		if rc.ResponseHeaderTimeoutSeconds != nil {
+			if *rc.ResponseHeaderTimeoutSeconds <= 0 {
+				return fmt.Errorf("routes[%d] (prefix %q): response_header_timeout_seconds must be positive", i, rc.Prefix)
+			}
+			if int64(*rc.ResponseHeaderTimeoutSeconds) > maxSafeTimeoutSeconds {
+				return fmt.Errorf("routes[%d] (prefix %q): response_header_timeout_seconds exceeds the supported range", i, rc.Prefix)
 			}
 		}
 	}
@@ -219,6 +258,131 @@ const (
 	defaultPoolQueueSize      = 32
 	defaultPoolMaxWaitSeconds = 30
 )
+
+// Default HTTP server settings (task 11), applied when the matching
+// field of the optional "http" section is missing. There is deliberately
+// no default WriteTimeout or blanket request timeout: a global deadline
+// would abort long SSE streams and slow uploads.
+const (
+	defaultReadHeaderTimeoutSeconds = 10
+	defaultIdleTimeoutSeconds       = 60
+	defaultMaxHeaderBytes           = 32768
+	defaultMaxBodyBytes             = 33554432
+	defaultShutdownTimeoutSeconds   = 30
+)
+
+// maxSafeTimeoutSeconds is the largest whole-second value that converts
+// to a time.Duration without overflowing int64 nanoseconds; larger
+// configured values are configuration errors.
+const maxSafeTimeoutSeconds = int64(math.MaxInt64) / int64(time.Second)
+
+// HTTPConfig is the optional "http" section of the configuration: the
+// server hardening settings of task 11. Pointer-typed fields distinguish
+// "missing" (use the default) from "explicit"; every explicit value must
+// be positive.
+type HTTPConfig struct {
+	// ReadHeaderTimeoutSeconds bounds the time the server waits for the
+	// complete request headers. There is no ReadTimeout or WriteTimeout:
+	// slow uploads and long SSE streams must not hit a blanket deadline.
+	ReadHeaderTimeoutSeconds *int `json:"read_header_timeout_seconds"`
+	// IdleTimeoutSeconds bounds how long an idle keep-alive connection
+	// stays open between requests.
+	IdleTimeoutSeconds *int `json:"idle_timeout_seconds"`
+	// MaxHeaderBytes bounds the size of the request headers; larger
+	// requests are answered by the server itself with HTTP 431.
+	MaxHeaderBytes *int `json:"max_header_bytes"`
+	// MaxBodyBytes is the default upload limit per request; routes may
+	// override it. Oversized requests are answered with HTTP 413.
+	MaxBodyBytes *int `json:"max_body_bytes"`
+	// ShutdownTimeoutSeconds bounds the graceful shutdown window: after
+	// it elapsed, remaining connections are force-closed.
+	ShutdownTimeoutSeconds *int `json:"shutdown_timeout_seconds"`
+}
+
+// validate checks every explicit field: positive values only, and timeout
+// values within the range that converts to a time.Duration safely.
+func (h HTTPConfig) validate() error {
+	timeouts := []struct {
+		name string
+		val  *int
+	}{
+		{"read_header_timeout_seconds", h.ReadHeaderTimeoutSeconds},
+		{"idle_timeout_seconds", h.IdleTimeoutSeconds},
+		{"shutdown_timeout_seconds", h.ShutdownTimeoutSeconds},
+	}
+	for _, f := range timeouts {
+		if f.val == nil {
+			continue
+		}
+		if *f.val <= 0 {
+			return fmt.Errorf("%s must be positive", f.name)
+		}
+		if int64(*f.val) > maxSafeTimeoutSeconds {
+			return fmt.Errorf("%s exceeds the supported range", f.name)
+		}
+	}
+	for _, f := range []struct {
+		name string
+		val  *int
+	}{
+		{"max_header_bytes", h.MaxHeaderBytes},
+		{"max_body_bytes", h.MaxBodyBytes},
+	} {
+		if f.val != nil && *f.val <= 0 {
+			return fmt.Errorf("%s must be positive", f.name)
+		}
+	}
+	return nil
+}
+
+func secondsToDuration(seconds int) time.Duration {
+	return time.Duration(seconds) * time.Second
+}
+
+// resolvedReadHeaderTimeout returns the configured read header timeout
+// with the default applied.
+func (h HTTPConfig) resolvedReadHeaderTimeout() time.Duration {
+	if h.ReadHeaderTimeoutSeconds != nil {
+		return secondsToDuration(*h.ReadHeaderTimeoutSeconds)
+	}
+	return secondsToDuration(defaultReadHeaderTimeoutSeconds)
+}
+
+// resolvedIdleTimeout returns the configured idle timeout with the
+// default applied.
+func (h HTTPConfig) resolvedIdleTimeout() time.Duration {
+	if h.IdleTimeoutSeconds != nil {
+		return secondsToDuration(*h.IdleTimeoutSeconds)
+	}
+	return secondsToDuration(defaultIdleTimeoutSeconds)
+}
+
+// resolvedMaxHeaderBytes returns the configured header size limit with
+// the default applied.
+func (h HTTPConfig) resolvedMaxHeaderBytes() int {
+	if h.MaxHeaderBytes != nil {
+		return *h.MaxHeaderBytes
+	}
+	return defaultMaxHeaderBytes
+}
+
+// resolvedMaxBodyBytes returns the configured default upload limit with
+// the default applied.
+func (h HTTPConfig) resolvedMaxBodyBytes() int64 {
+	if h.MaxBodyBytes != nil {
+		return int64(*h.MaxBodyBytes)
+	}
+	return defaultMaxBodyBytes
+}
+
+// resolvedShutdownTimeout returns the configured shutdown window with
+// the default applied.
+func (h HTTPConfig) resolvedShutdownTimeout() time.Duration {
+	if h.ShutdownTimeoutSeconds != nil {
+		return secondsToDuration(*h.ShutdownTimeoutSeconds)
+	}
+	return secondsToDuration(defaultShutdownTimeoutSeconds)
+}
 
 // resolvedQueueSize returns the configured max_queue_size with the
 // default applied.

@@ -1,6 +1,13 @@
 {
   "listen": "127.0.0.1:8080",
   "keys_file": "keys.example.json",
+  "http": {
+    "read_header_timeout_seconds": 10,
+    "idle_timeout_seconds": 60,
+    "max_header_bytes": 32768,
+    "max_body_bytes": 33554432,
+    "shutdown_timeout_seconds": 30
+  },
   "routes": [
     {
       "prefix": "/llm",
@@ -14,7 +21,8 @@
       "upstream": "http://127.0.0.1:5092",
       "strip_prefix": true,
       "required_privilege": "service.asr",
-      "resource_pool": "orchestrator"
+      "resource_pool": "orchestrator",
+      "max_body_bytes": 20971520
     }
   ],
   "trusted_proxies": [

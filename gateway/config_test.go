@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestLoadConfigValid(t *testing.T) {
@@ -358,5 +359,82 @@ func TestPoolQueueDefaults(t *testing.T) {
 	}
 	if cap := poolIdentityQueueCap(custom.resolvedQueueSize()); cap != 2 {
 		t.Errorf("derived identity cap = %d, want 2 (half of 4, rounded up)", cap)
+	}
+}
+
+// TestHTTPConfigSection verifies the optional http section: explicit
+// values are kept, missing fields resolve to the task 11 defaults, and
+// the resolved timeout values are the seconds times time.Second.
+func TestHTTPConfigSection(t *testing.T) {
+	const goodRoute = `{"prefix":"/api","upstream":"http://127.0.0.1:8888","strip_prefix":false,"required_privilege":"service.test"}`
+	path := writeConfigFile(t, `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[`+goodRoute+`],"http":{"read_header_timeout_seconds":5,"idle_timeout_seconds":120,"max_header_bytes":16384,"max_body_bytes":1048576,"shutdown_timeout_seconds":10}}`)
+	cfg, err := loadConfig(path)
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	h := cfg.HTTP
+	if h.resolvedReadHeaderTimeout() != 5*time.Second {
+		t.Errorf("read header timeout = %v, want 5s", h.resolvedReadHeaderTimeout())
+	}
+	if h.resolvedIdleTimeout() != 120*time.Second {
+		t.Errorf("idle timeout = %v, want 120s", h.resolvedIdleTimeout())
+	}
+	if h.resolvedMaxHeaderBytes() != 16384 {
+		t.Errorf("max header bytes = %d, want 16384", h.resolvedMaxHeaderBytes())
+	}
+	if h.resolvedMaxBodyBytes() != 1048576 {
+		t.Errorf("max body bytes = %d, want 1048576", h.resolvedMaxBodyBytes())
+	}
+	if h.resolvedShutdownTimeout() != 10*time.Second {
+		t.Errorf("shutdown timeout = %v, want 10s", h.resolvedShutdownTimeout())
+	}
+
+	// A missing http section (or single missing fields) uses the
+	// defaults.
+	path2 := writeConfigFile(t, `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[`+goodRoute+`]}`)
+	cfg2, err := loadConfig(path2)
+	if err != nil {
+		t.Fatalf("loadConfig without http section: %v", err)
+	}
+	d := cfg2.HTTP
+	if d.resolvedReadHeaderTimeout() != time.Duration(defaultReadHeaderTimeoutSeconds)*time.Second ||
+		d.resolvedIdleTimeout() != time.Duration(defaultIdleTimeoutSeconds)*time.Second ||
+		d.resolvedMaxHeaderBytes() != defaultMaxHeaderBytes ||
+		d.resolvedMaxBodyBytes() != defaultMaxBodyBytes ||
+		d.resolvedShutdownTimeout() != time.Duration(defaultShutdownTimeoutSeconds)*time.Second {
+		t.Errorf("defaults not applied: %+v", d)
+	}
+}
+
+// TestHTTPConfigInvalid verifies that non-positive explicit values,
+// duration-overflowing timeouts, unknown fields and invalid per-route
+// overrides abort configuration validation.
+func TestHTTPConfigInvalid(t *testing.T) {
+	const goodRoute = `{"prefix":"/api","upstream":"http://127.0.0.1:8888","strip_prefix":false,"required_privilege":"service.test"}`
+	base := `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[` + goodRoute + `]`
+	cases := []struct {
+		name    string
+		content string
+	}{
+		{"read header timeout zero", base + `,"http":{"read_header_timeout_seconds":0}}`},
+		{"read header timeout negative", base + `,"http":{"read_header_timeout_seconds":-1}}`},
+		{"idle timeout zero", base + `,"http":{"idle_timeout_seconds":0}}`},
+		{"shutdown timeout zero", base + `,"http":{"shutdown_timeout_seconds":0}}`},
+		{"max header bytes zero", base + `,"http":{"max_header_bytes":0}}`},
+		{"max body bytes negative", base + `,"http":{"max_body_bytes":-1}}`},
+		{"timeout exceeds duration range", base + `,"http":{"read_header_timeout_seconds":10000000000}}`},
+		{"unknown field in http", base + `,"http":{"nope":1}}`},
+		{"http not an object", base + `,"http":5}`},
+		{"route max body bytes zero", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[{"prefix":"/api","upstream":"http://127.0.0.1:8888","strip_prefix":false,"required_privilege":"service.test","max_body_bytes":0}]}`},
+		{"route response header timeout negative", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[{"prefix":"/api","upstream":"http://127.0.0.1:8888","strip_prefix":false,"required_privilege":"service.test","response_header_timeout_seconds":-1}]}`},
+		{"route response header timeout fractional", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[{"prefix":"/api","upstream":"http://127.0.0.1:8888","strip_prefix":false,"required_privilege":"service.test","response_header_timeout_seconds":1.5}]}`},
+		{"route response header timeout overflow", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[{"prefix":"/api","upstream":"http://127.0.0.1:8888","strip_prefix":false,"required_privilege":"service.test","response_header_timeout_seconds":10000000000}]}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := loadConfig(writeConfigFile(t, tc.content)); err == nil {
+				t.Fatalf("loadConfig accepted invalid config:\n%s", tc.content)
+			}
+		})
 	}
 }

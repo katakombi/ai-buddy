@@ -95,13 +95,13 @@ func TestClientIPDirectIPv6(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadKeyStore: %v", err)
 	}
-	routes, err := buildRoutes(cfg)
+	routes, _, err := buildRoutes(cfg)
 	if err != nil {
 		t.Fatalf("buildRoutes: %v", err)
 	}
 	active := &atomic.Pointer[keyStore]{}
 	active.Store(store)
-	srv := httptest.NewUnstartedServer(newRouterHandler(routes, cfg.trustedPrefixes, active))
+	srv := httptest.NewUnstartedServer((&gateway{routes: routes, store: active, trustedProxies: cfg.trustedPrefixes}).handler())
 	srv.Listener = ln
 	srv.Start()
 	t.Cleanup(srv.Close)

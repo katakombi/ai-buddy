@@ -40,6 +40,8 @@ func raiseQueueBoundsForTest(t *testing.T, s *poolScheduler, queueLimit, identit
 	s.mu.Lock()
 	s.queueLimit = queueLimit
 	s.identityCap = identityCap
+	// Keep the per-IP cap consistent with the production derivation.
+	s.ipQueueCap = poolIPQueueCap(identityCap)
 	s.mu.Unlock()
 }
 
@@ -49,7 +51,7 @@ func enqueueForTest(t *testing.T, s *poolScheduler, identity string, weight, n i
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := 0; i < n; i++ {
-		e := &queueEntry{identity: identity, ch: make(chan struct{}, 1), expired: make(chan struct{})}
+		e := &queueEntry{identity: identity, ch: make(chan struct{}, 1), expired: make(chan struct{}), shutdownCh: make(chan struct{})}
 		if !s.tryEnqueueLocked(e, weight, false) {
 			t.Fatalf("enqueue %d for %s: rejected, want queued", i, identity)
 		}
@@ -63,7 +65,7 @@ func enqueueIPForTest(t *testing.T, s *poolScheduler, identity, ip string, weigh
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := 0; i < n; i++ {
-		e := &queueEntry{identity: identity, ipGroup: ip, ch: make(chan struct{}, 1), expired: make(chan struct{})}
+		e := &queueEntry{identity: identity, ipGroup: ip, ch: make(chan struct{}, 1), expired: make(chan struct{}), shutdownCh: make(chan struct{})}
 		if !s.tryEnqueueLocked(e, weight, fairShare) {
 			t.Fatalf("enqueue %d for %s/%s: rejected, want queued", i, identity, ip)
 		}
@@ -343,27 +345,27 @@ func TestSchedulerQueueProtection(t *testing.T) {
 
 	// Identity A fills its cap of three queue places.
 	for i := 0; i < 3; i++ {
-		e := &queueEntry{identity: "a", ch: make(chan struct{}, 1), expired: make(chan struct{})}
+		e := &queueEntry{identity: "a", ch: make(chan struct{}, 1), expired: make(chan struct{}), shutdownCh: make(chan struct{})}
 		if !s.tryEnqueueLocked(e, 1, false) {
 			s.mu.Unlock()
 			t.Fatalf("A entry %d: rejected, want queued (under cap 3)", i)
 		}
 	}
 	// A fourth A entry exceeds the identity cap.
-	eA4 := &queueEntry{identity: "a", ch: make(chan struct{}, 1), expired: make(chan struct{})}
+	eA4 := &queueEntry{identity: "a", ch: make(chan struct{}, 1), expired: make(chan struct{}), shutdownCh: make(chan struct{})}
 	if s.tryEnqueueLocked(eA4, 1, false) {
 		s.mu.Unlock()
 		t.Fatal("A entry 4: queued, want rejection (identity cap 3)")
 	}
 	// B gets one place (queue now full at 4 of 4).
-	eB1 := &queueEntry{identity: "b", ch: make(chan struct{}, 1), expired: make(chan struct{})}
+	eB1 := &queueEntry{identity: "b", ch: make(chan struct{}, 1), expired: make(chan struct{}), shutdownCh: make(chan struct{})}
 	if !s.tryEnqueueLocked(eB1, 1, false) {
 		s.mu.Unlock()
 		t.Fatal("B entry 1: rejected, want queued (queue has room)")
 	}
 	// B's second entry hits the hard queue limit even though B is under
 	// its identity cap.
-	eB2 := &queueEntry{identity: "b", ch: make(chan struct{}, 1), expired: make(chan struct{})}
+	eB2 := &queueEntry{identity: "b", ch: make(chan struct{}, 1), expired: make(chan struct{}), shutdownCh: make(chan struct{})}
 	if s.tryEnqueueLocked(eB2, 1, false) {
 		s.mu.Unlock()
 		t.Fatal("B entry 2: queued, want rejection (queue limit 4)")
@@ -394,7 +396,7 @@ func TestSchedulerQueueProtectionDefaultBounds(t *testing.T) {
 
 	// Identity A fills its cap of 16; the 17th is rejected.
 	enqueueForTest(t, s, "a", 1, 16)
-	eA := &queueEntry{identity: "a", ch: make(chan struct{}, 1), expired: make(chan struct{})}
+	eA := &queueEntry{identity: "a", ch: make(chan struct{}, 1), expired: make(chan struct{}), shutdownCh: make(chan struct{})}
 	s.mu.Lock()
 	rejected := s.tryEnqueueLocked(eA, 1, false)
 	s.mu.Unlock()

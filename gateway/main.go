@@ -68,6 +68,24 @@
 // deficit credit; and the scheduling parameters of a waiting identity
 // stay constant until its queue drains.
 //
+// Task 11 hardens the HTTP surface for multiuser operation: an optional
+// "http" section configures the read header timeout, the idle timeout,
+// the header and body size limits and the graceful shutdown window (all
+// positive, defaults applied when missing). Upstream calls go through an
+// explicitly configured shared transport with connection timeouts; there
+// is no global WriteTimeout or blanket request timeout, so long SSE
+// streams survive. Request bodies are bounded by max_body_bytes (routes
+// may override it): a known oversized Content-Length is answered with
+// HTTP 413 before scheduler admission, and unknown-length (chunked)
+// bodies are limited while streaming. A custom ReverseProxy error
+// handler answers unreachable upstreams with 502, upstream timeouts
+// before the response began with 504 and exceeded body limits with 413,
+// as static JSON bodies without internal details. On SIGINT/SIGTERM the
+// gateway stops accepting new requests (503), releases queued scheduler
+// requests, lets running requests finish within the shutdown window,
+// then force-closes the rest, stops the scheduler timers and the key
+// store reload worker, and closes idle upstream connections.
+//
 // This stage is intended for local testing only. The key store
 // (keys and profiles together) is re-read every few seconds and swapped
 // atomically, so key, privilege and weight changes apply without a restart
@@ -81,6 +99,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -88,11 +107,115 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"os/signal"
 	"sort"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
+
+// Static JSON error bodies of the gateway itself (task 11 and the auth
+// errors). Like the auth and rate-limit bodies they are fixed strings,
+// so writing them cannot fail and they never leak internal addresses,
+// credentials or detailed network errors (R16 pattern).
+const (
+	badGatewayErrorBody      = `{"error":{"message":"upstream request failed","type":"api_error","code":"bad_gateway"}}`
+	gatewayTimeoutErrorBody  = `{"error":{"message":"upstream request timed out","type":"api_error","code":"gateway_timeout"}}`
+	requestTooLargeErrorBody = `{"error":{"message":"request body too large","type":"invalid_request_error","code":"request_too_large"}}`
+	shutdownErrorBody        = `{"error":{"message":"server is shutting down","type":"api_error","code":"server_shutting_down"}}`
+)
+
+// writeGatewayError answers an HTTP error with the given static JSON
+// body.
+func writeGatewayError(w http.ResponseWriter, status int, body string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	io.WriteString(w, body)
+}
+
+// isTimeoutError reports whether err represents a timeout: a deadline
+// cancellation or any network error whose Timeout method is true (dial
+// timeouts, TLS handshake timeouts and the transport's response header
+// timeout all qualify).
+func isTimeoutError(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	return false
+}
+
+// handleProxyError is the ReverseProxy ErrorHandler of every route
+// (task 11). The standard library calls it only when the upstream round
+// trip failed before any response header was written, so it can never
+// produce a second error response after a stream began. Client
+// cancellation ends processing without an answer; an exceeded request
+// body limit is answered with 413; upstream timeouts before the response
+// began with 504; everything else (unreachable upstream, refused
+// connection, ...) with 502. All answers are static JSON bodies without
+// internal addresses, credentials or detailed network errors. When the
+// body limit was exceeded while streaming an unknown-length body, parts
+// of it may already have reached the upstream; the gateway does not
+// promise full upstream isolation in that case.
+func handleProxyError(w http.ResponseWriter, r *http.Request, err error) {
+	if r.Context().Err() != nil {
+		// The client is gone; there is nothing to answer.
+		return
+	}
+	var maxBytesErr *http.MaxBytesError
+	if errors.As(err, &maxBytesErr) {
+		writeGatewayError(w, http.StatusRequestEntityTooLarge, requestTooLargeErrorBody)
+		return
+	}
+	if isTimeoutError(err) {
+		writeGatewayError(w, http.StatusGatewayTimeout, gatewayTimeoutErrorBody)
+		return
+	}
+	writeGatewayError(w, http.StatusBadGateway, badGatewayErrorBody)
+}
+
+// upstreamTimeouts holds the transport timeouts of the gateway's upstream
+// connections (task 11).
+type upstreamTimeouts struct {
+	connectTimeout        time.Duration
+	tlsHandshakeTimeout   time.Duration
+	responseHeaderTimeout time.Duration
+	idleConnTimeout       time.Duration
+	expectContinueTimeout time.Duration
+}
+
+// defaultUpstreamTimeouts are the explicit transport defaults; a route
+// may override the response header timeout, which builds one additional
+// transport instance for that route only when needed.
+var defaultUpstreamTimeouts = upstreamTimeouts{
+	connectTimeout:        10 * time.Second,
+	tlsHandshakeTimeout:   10 * time.Second,
+	responseHeaderTimeout: 120 * time.Second,
+	idleConnTimeout:       90 * time.Second,
+	expectContinueTimeout: time.Second,
+}
+
+// newUpstreamTransport builds one shared upstream transport. Connection
+// pooling and keep-alive stay enabled; the Proxy field is deliberately
+// nil so the gateway never picks up HTTP_PROXY or HTTPS_PROXY from the
+// environment. There is no blanket deadline here that could cut a
+// running SSE stream: only the connect, TLS handshake, response header
+// and expect-continue phases are bounded.
+func newUpstreamTransport(t upstreamTimeouts) *http.Transport {
+	return &http.Transport{
+		DialContext:           (&net.Dialer{Timeout: t.connectTimeout, KeepAlive: 30 * time.Second}).DialContext,
+		TLSHandshakeTimeout:   t.tlsHandshakeTimeout,
+		ResponseHeaderTimeout: t.responseHeaderTimeout,
+		IdleConnTimeout:       t.idleConnTimeout,
+		ExpectContinueTimeout: t.expectContinueTimeout,
+		MaxIdleConns:          128,
+		MaxIdleConnsPerHost:   32,
+	}
+}
 
 // route is one compiled routing entry: a validated prefix bound to a
 // pre-created ReverseProxy for its upstream, plus the privilege a request
@@ -101,6 +224,9 @@ type route struct {
 	prefix            string
 	stripPrefix       bool
 	requiredPrivilege string
+	// maxBodyBytes is the effective upload limit of the route (task 11):
+	// the per-route override or the global http.max_body_bytes.
+	maxBodyBytes int64
 	// sched gates the route when it references a resource pool that
 	// limits rate or concurrency; nil means the route is unlimited.
 	// Routes sharing a pool share the same scheduler instance.
@@ -205,23 +331,24 @@ func resolveClientIP(r *http.Request, trustedPrefixes []netip.Prefix) (netip.Add
 	return client, true
 }
 
-// newReverseProxy builds the reverse proxy for the given upstream origin.
-//
-// The Rewrite function routes every request to the target origin with
-// SetURL, which joins the (empty) target base path and rewrites the
-// outbound Host header to the target's host, and attaches the internal
-// authorization-context headers from the request-local context. Setting
-// them inside Rewrite happens after the standard library removed the
-// hop-by-hop headers, so a manipulated Connection header cannot delete
-// them again. FlushInterval -1 flushes after every write so that SSE
-// events reach the client immediately instead of waiting for a full
-// buffer. Client cancellation propagates automatically because
+// newReverseProxy builds the reverse proxy for the given upstream origin
+// and transport. The Rewrite function routes every request to the target
+// origin with SetURL, which joins the (empty) target base path and
+// rewrites the outbound Host header to the target's host, and attaches
+// the internal authorization-context headers from the request-local
+// context. Setting them inside Rewrite happens after the standard library
+// removed the hop-by-hop headers, so a manipulated Connection header
+// cannot delete them again. FlushInterval -1 flushes after every write so
+// that SSE events reach the client immediately instead of waiting for a
+// full buffer. Client cancellation propagates automatically because
 // ReverseProxy derives the upstream request from the inbound request
-// context. The default error handler answers HTTP 502 when the upstream
-// is unreachable.
-func newReverseProxy(target *url.URL) *httputil.ReverseProxy {
+// context. The error handler answers unreachable upstreams with 502,
+// upstream timeouts with 504 and exceeded body limits with 413.
+func newReverseProxy(target *url.URL, transport http.RoundTripper) *httputil.ReverseProxy {
 	return &httputil.ReverseProxy{
+		Transport:     transport,
 		FlushInterval: -1,
+		ErrorHandler:  handleProxyError,
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(target)
 			// A request without an authorization context (which cannot
@@ -238,19 +365,33 @@ func newReverseProxy(target *url.URL) *httputil.ReverseProxy {
 }
 
 // buildRoutes compiles the configuration into routes, creating one
-// ReverseProxy instance per entry exactly once at startup. The result is
-// sorted by prefix length so that the longest matching prefix wins.
-func buildRoutes(cfg *Config) ([]route, error) {
+// ReverseProxy instance per entry exactly once at startup. It also
+// returns every upstream transport that was created: one shared instance
+// plus one extra per route that overrides the response header timeout.
+// The result is sorted by prefix length so that the longest matching
+// prefix wins.
+func buildRoutes(cfg *Config) ([]route, []*http.Transport, error) {
 	// One scheduler per limited pool; routes sharing a pool share the
 	// same scheduler. Pools with requests_per_minute 0 and
 	// max_concurrent 0 are unlimited and get no scheduler. Schedulers
 	// live with the routes, so key store reloads never reset capacity.
 	schedulers := make(map[string]*poolScheduler)
+	sharedTransport := newUpstreamTransport(defaultUpstreamTimeouts)
+	transports := []*http.Transport{sharedTransport}
 	routes := make([]route, 0, len(cfg.Routes))
 	for i, rc := range cfg.Routes {
 		target, err := parseUpstreamOrigin(rc.Upstream)
 		if err != nil {
-			return nil, fmt.Errorf("routes[%d]: %w", i, err)
+			return nil, nil, fmt.Errorf("routes[%d]: %w", i, err)
+		}
+		transport := sharedTransport
+		if rc.ResponseHeaderTimeoutSeconds != nil {
+			// Only routes that need a different response header timeout
+			// get an additional transport instance (task 11).
+			t := defaultUpstreamTimeouts
+			t.responseHeaderTimeout = secondsToDuration(*rc.ResponseHeaderTimeoutSeconds)
+			transport = newUpstreamTransport(t)
+			transports = append(transports, transport)
 		}
 		var sched *poolScheduler
 		if rc.ResourcePool != "" {
@@ -268,14 +409,15 @@ func buildRoutes(cfg *Config) ([]route, error) {
 			prefix:            rc.Prefix,
 			stripPrefix:       rc.StripPrefix,
 			requiredPrivilege: rc.RequiredPrivilege,
+			maxBodyBytes:      rc.resolvedMaxBodyBytes(cfg),
 			sched:             sched,
-			proxy:             newReverseProxy(target),
+			proxy:             newReverseProxy(target, transport),
 		})
 	}
 	sort.Slice(routes, func(i, j int) bool {
 		return len(routes[i].prefix) > len(routes[j].prefix)
 	})
-	return routes, nil
+	return routes, transports, nil
 }
 
 // matchRoute returns the route with the longest matching prefix. Matching
@@ -381,16 +523,110 @@ func hasPrivilege(privileges []string, name string) bool {
 	return false
 }
 
-// newRouterHandler returns the gateway handler. The routes and their
-// ReverseProxy instances are fixed at startup; the key store is read from
-// the atomic pointer once per request, so every request authenticates
-// against exactly one consistent snapshot even while a hot reload swaps
-// the store underneath. trustedProxies holds the validated CIDRs whose
-// senders may supply the client IP via X-Real-IP. With strip_prefix
-// enabled the configured prefix is removed from the upstream path; an
-// empty resulting path becomes '/'.
-func newRouterHandler(routes []route, trustedProxies []netip.Prefix, active *atomic.Pointer[keyStore]) http.Handler {
+// gateway bundles everything the request handler and the server
+// lifecycle need: the compiled routes, the key store snapshot pointer,
+// the trusted proxy CIDRs, the upstream transports and the shutdown flag.
+type gateway struct {
+	cfg            *Config
+	routes         []route
+	store          *atomic.Pointer[keyStore]
+	trustedProxies []netip.Prefix
+	transports     []*http.Transport
+	shuttingDown   atomic.Bool
+}
+
+// newGateway compiles the configuration into routes and upstream
+// transports. The caller owns the key store snapshot pointer; run()
+// starts the reload worker on it.
+func newGateway(cfg *Config, active *atomic.Pointer[keyStore]) (*gateway, error) {
+	routes, transports, err := buildRoutes(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return &gateway{
+		cfg:            cfg,
+		routes:         routes,
+		store:          active,
+		trustedProxies: cfg.trustedPrefixes,
+		transports:     transports,
+	}, nil
+}
+
+// newHTTPServer builds the hardened HTTP server (task 11). There is
+// deliberately no WriteTimeout and no ReadTimeout: a blanket deadline
+// would abort long SSE streams and slow uploads; body growth is bounded
+// by max_body_bytes instead.
+func (gw *gateway) newHTTPServer() *http.Server {
+	return &http.Server{
+		Addr:              gw.cfg.Listen,
+		Handler:           gw.handler(),
+		ReadHeaderTimeout: gw.cfg.HTTP.resolvedReadHeaderTimeout(),
+		IdleTimeout:       gw.cfg.HTTP.resolvedIdleTimeout(),
+		MaxHeaderBytes:    gw.cfg.HTTP.resolvedMaxHeaderBytes(),
+	}
+}
+
+// drainSchedulers releases every queued request of every route scheduler
+// with HTTP 503 and stops all scheduler timers. Admitted requests keep
+// their slots and finish normally. Routes sharing a pool share one
+// scheduler, so each scheduler is drained exactly once.
+func (gw *gateway) drainSchedulers() {
+	seen := make(map[*poolScheduler]bool)
+	for _, rt := range gw.routes {
+		if rt.sched != nil && !seen[rt.sched] {
+			seen[rt.sched] = true
+			rt.sched.drainForShutdown()
+		}
+	}
+}
+
+// gracefulShutdown runs the shutdown sequence of task 11: new requests
+// are answered with 503, queued scheduler requests are released with 503
+// and all scheduler timers stop, then running requests get the configured
+// window to finish. When the window elapses, remaining connections are
+// force-closed, which cancels their request contexts and aborts the
+// upstream calls; admitted slots are handed back exactly once through
+// the existing cancellation path. It returns the context.DeadlineExceeded
+// error of the forced case.
+func (gw *gateway) gracefulShutdown(srv *http.Server, timeout time.Duration) error {
+	gw.shuttingDown.Store(true)
+	gw.drainSchedulers()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	if err := srv.Shutdown(ctx); err != nil {
+		srv.Close()
+		return err
+	}
+	return nil
+}
+
+// closeUpstreamConnections closes the idle connections of every upstream
+// transport after the server stopped.
+func (gw *gateway) closeUpstreamConnections() {
+	for _, tr := range gw.transports {
+		tr.CloseIdleConnections()
+	}
+}
+
+// handler returns the gateway handler. The routes and their ReverseProxy
+// instances are fixed at startup; the key store is read from the atomic
+// pointer once per request, so every request authenticates against
+// exactly one consistent snapshot even while a hot reload swaps the store
+// underneath. trustedProxies holds the validated CIDRs whose senders may
+// supply the client IP via X-Real-IP. With strip_prefix enabled the
+// configured prefix is removed from the upstream path; an empty resulting
+// path becomes '/'.
+func (gw *gateway) handler() http.Handler {
+	routes := gw.routes
+	trustedProxies := gw.trustedProxies
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Graceful shutdown (task 11): once the shutdown began, no new
+		// request is accepted; queued scheduler requests are released
+		// with 503 by drainSchedulers.
+		if gw.shuttingDown.Load() {
+			writeGatewayError(w, http.StatusServiceUnavailable, shutdownErrorBody)
+			return
+		}
 		if ambiguousPath(r.URL) {
 			http.Error(w, "Bad Request: ambiguous path", http.StatusBadRequest)
 			return
@@ -402,7 +638,7 @@ func newRouterHandler(routes []route, trustedProxies []netip.Prefix, active *ato
 		}
 		// One store snapshot per request: a hot reload swap can never
 		// change the store this request authenticates against midway.
-		store := active.Load()
+		store := gw.store.Load()
 		cred, hasCred := extractCredential(r)
 		if !hasCred {
 			writeAuthError(w)
@@ -432,6 +668,18 @@ func newRouterHandler(routes []route, trustedProxies []netip.Prefix, active *ato
 			http.Error(w, "Bad Request: invalid client IP", http.StatusBadRequest)
 			return
 		}
+		// Upload limits (task 11): a known oversized Content-Length is
+		// rejected with 413 before scheduler admission, so oversized
+		// requests never queue. Unknown-length (chunked) bodies are
+		// limited while streaming via MaxBytesReader below; parts of such
+		// a body may already have reached the upstream when the limit is
+		// hit, and the error handler then answers 413 without promising
+		// full upstream isolation.
+		if r.ContentLength > rt.maxBodyBytes {
+			writeGatewayError(w, http.StatusRequestEntityTooLarge, requestTooLargeErrorBody)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, rt.maxBodyBytes)
 		// Resource pool scheduling (task 10/10a): attempted after
 		// authentication, authorization and client IP resolution, so
 		// invalid or unauthenticated requests never consume capacity or
@@ -447,6 +695,11 @@ func newRouterHandler(routes []route, trustedProxies []netip.Prefix, active *ato
 			res := rt.sched.acquire(r.Context(), ident.label, ident.weight, ident.fairSharePerIP, clientIP)
 			if res.cancelled {
 				// The client disconnected while queued; nothing to answer.
+				return
+			}
+			if res.shutdown {
+				// The shutdown began while this request was queued.
+				writeGatewayError(w, http.StatusServiceUnavailable, shutdownErrorBody)
 				return
 			}
 			if res.adm == nil {
@@ -496,7 +749,8 @@ func newRouterHandler(routes []route, trustedProxies []netip.Prefix, active *ato
 // run parses the CLI arguments, loads and validates the configuration and
 // serves until the process is terminated. Configuration errors are
 // returned before the listener starts, so an invalid setup aborts at
-// startup.
+// startup. On SIGINT or SIGTERM the gateway shuts down gracefully within
+// the configured window (task 11).
 func run(args []string) error {
 	fs := flag.NewFlagSet("gateway", flag.ContinueOnError)
 	configPath := fs.String("config", "", "path to the JSON configuration file (required)")
@@ -514,10 +768,6 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
-	routes, err := buildRoutes(cfg)
-	if err != nil {
-		return err
-	}
 
 	// The key store is validated before the listener starts, then kept
 	// current in the background; the worker stops when the server does.
@@ -526,12 +776,35 @@ func run(args []string) error {
 	stopReload := startKeyStoreReload(cfg.keysPath, active, keyStoreReloadInterval, log.Printf)
 	defer stopReload()
 
-	srv := &http.Server{Addr: cfg.Listen, Handler: newRouterHandler(routes, cfg.trustedPrefixes, active)}
-	log.Printf("gateway listening on %s with %d route(s) and %d api key(s)", cfg.Listen, len(routes), len(store.entries))
-	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	gw, err := newGateway(cfg, active)
+	if err != nil {
 		return err
 	}
-	return nil
+	srv := gw.newHTTPServer()
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- srv.ListenAndServe() }()
+	log.Printf("gateway listening on %s with %d route(s) and %d api key(s)", cfg.Listen, len(gw.routes), len(store.entries))
+
+	select {
+	case err := <-serveErr:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+		return nil
+	case sig := <-sigCh:
+		log.Printf("gateway: %s received, shutting down gracefully", sig)
+		shutdownErr := gw.gracefulShutdown(srv, cfg.HTTP.resolvedShutdownTimeout())
+		gw.closeUpstreamConnections()
+		if shutdownErr != nil && !errors.Is(shutdownErr, context.DeadlineExceeded) {
+			return shutdownErr
+		}
+		return nil
+	}
 }
 
 func main() {

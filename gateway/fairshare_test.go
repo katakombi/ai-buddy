@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"net/netip"
 	"testing"
 	"time"
@@ -423,7 +424,7 @@ func TestSchedulingParametersFrozenPerQueue(t *testing.T) {
 	// A later request for the same key carries different parameters;
 	// the existing queue must keep its snapshot.
 	s.mu.Lock()
-	e := &queueEntry{identity: "k", ch: make(chan struct{}, 1), expired: make(chan struct{})}
+	e := &queueEntry{identity: "k", ch: make(chan struct{}, 1), expired: make(chan struct{}), shutdownCh: make(chan struct{})}
 	if !s.tryEnqueueLocked(e, 100, true) {
 		s.mu.Unlock()
 		t.Fatal("second enqueue: rejected, want queued")
@@ -529,7 +530,7 @@ func TestTimeoutAdmissionMutualExclusion(t *testing.T) {
 	s.mu.Unlock()
 
 	// Queue one entry manually (no wait timer attached).
-	e := &queueEntry{identity: "a", ch: make(chan struct{}, 1), expired: make(chan struct{})}
+	e := &queueEntry{identity: "a", ch: make(chan struct{}, 1), expired: make(chan struct{}), shutdownCh: make(chan struct{})}
 	s.mu.Lock()
 	if !s.tryEnqueueLocked(e, 1, false) {
 		s.mu.Unlock()
@@ -568,7 +569,7 @@ func TestTimeoutAdmissionMutualExclusion(t *testing.T) {
 	s2 := newPoolScheduler(0, 0, 1, defaultPoolQueueSize, 1, time.Now)
 	s2.mu.Lock()
 	s2.admitImmediateLocked() // hold the slot
-	e2 := &queueEntry{identity: "a", ch: make(chan struct{}, 1), expired: make(chan struct{})}
+	e2 := &queueEntry{identity: "a", ch: make(chan struct{}, 1), expired: make(chan struct{}), shutdownCh: make(chan struct{})}
 	if !s2.tryEnqueueLocked(e2, 1, false) {
 		s2.mu.Unlock()
 		t.Fatal("enqueue rejected, want queued")
@@ -592,4 +593,231 @@ func TestTimeoutAdmissionMutualExclusion(t *testing.T) {
 		t.Fatal("timed-out entry admitted, want no admission")
 	}
 	s2.mu.Unlock()
+}
+
+// TestIPQueueCap verifies R23: with fair sharing enabled, one IP group
+// may occupy at most half of its identity's queue capacity (rounded up,
+// minimum 1); without fair sharing the IP cap does not apply.
+func TestIPQueueCap(t *testing.T) {
+	clock := newFakeClock()
+	// Default bounds: queue 32, identity cap 16, IP cap 8.
+	s := newTestScheduler(0, 0, 0, clock)
+	if s.ipQueueCap != 8 {
+		t.Fatalf("ipQueueCap = %d, want 8 for the default bounds", s.ipQueueCap)
+	}
+	enqueueIPForTest(t, s, "fair", "10.0.0.1", 1, true, 8)
+	s.mu.Lock()
+	e := &queueEntry{identity: "fair", ipGroup: "10.0.0.1", ch: make(chan struct{}, 1), expired: make(chan struct{}), shutdownCh: make(chan struct{})}
+	ninth := s.tryEnqueueLocked(e, 1, true)
+	s.mu.Unlock()
+	if ninth {
+		t.Fatal("9th entry from one fair-share IP accepted, want rejected (R23)")
+	}
+	// The same identity still has room from a second IP.
+	enqueueIPForTest(t, s, "fair", "10.0.0.2", 1, true, 8)
+
+	// Without fair sharing the IP cap does not apply: one IP may fill
+	// the whole identity cap.
+	s2 := newTestScheduler(0, 0, 0, clock)
+	enqueueIPForTest(t, s2, "plain", "10.0.0.9", 1, false, 16)
+	s2.mu.Lock()
+	e2 := &queueEntry{identity: "plain", ipGroup: "10.0.0.9", ch: make(chan struct{}, 1), expired: make(chan struct{}), shutdownCh: make(chan struct{})}
+	seventeenth := s2.tryEnqueueLocked(e2, 1, false)
+	s2.mu.Unlock()
+	if seventeenth {
+		t.Fatal("17th entry accepted, want the identity cap to reject it")
+	}
+
+	// Small queues: the IP cap floors at 1. queue 4 gives identity cap 2
+	// and IP cap 1, so the second entry from one IP is rejected even
+	// though the identity still has room.
+	s3 := newPoolScheduler(0, 0, 0, 4, defaultPoolMaxWaitSeconds, clock.Now)
+	if s3.ipQueueCap != 1 {
+		t.Fatalf("ipQueueCap = %d, want 1 for queue size 4", s3.ipQueueCap)
+	}
+	enqueueIPForTest(t, s3, "tiny", "10.0.0.1", 1, true, 1)
+	s3.mu.Lock()
+	e3 := &queueEntry{identity: "tiny", ipGroup: "10.0.0.1", ch: make(chan struct{}, 1), expired: make(chan struct{}), shutdownCh: make(chan struct{})}
+	second := s3.tryEnqueueLocked(e3, 1, true)
+	s3.mu.Unlock()
+	if second {
+		t.Fatal("2nd entry from one IP accepted with IP cap 1, want rejected")
+	}
+}
+
+// TestHistoricalIPGroupsRemovedR24 verifies that drained IP groups leave
+// the scheduler immediately: a key queue that stays non-empty while many
+// different client IPs rotate through it must not accumulate historical
+// IP entries.
+func TestHistoricalIPGroupsRemovedR24(t *testing.T) {
+	clock := newFakeClock()
+	s := newTestScheduler(0, 0, 0, clock)
+	// Ten entries, one per IP group, fair sharing on (identity cap 16).
+	for i := 0; i < 10; i++ {
+		enqueueIPForTest(t, s, "k", fmt.Sprintf("10.0.0.%d", i+1), 1, true, 1)
+	}
+	k := s.keys["k"]
+	if k == nil || len(k.ipCount) != 10 || len(k.ipOrder) != 10 {
+		t.Fatalf("initial IP state = %v/%v, want 10/10", len(k.ipCount), len(k.ipOrder))
+	}
+	// Admit the waiters one by one; the key queue stays non-empty until
+	// the last admission, and each drained group must disappear at once.
+	for i := 0; i < 10; i++ {
+		identity, ip, ok := admitOneEntryForTest(t, s)
+		if !ok {
+			t.Fatalf("admission %d denied, want allowed", i)
+		}
+		if identity != "k" {
+			t.Fatalf("admission %d served identity %q, want k", i, identity)
+		}
+		s.mu.Lock()
+		// After the last admission the drained identity leaves the
+		// scheduler entirely (R18), so the queue may already be gone.
+		var count, order int
+		if kq := s.keys["k"]; kq != nil {
+			count = len(kq.ipCount)
+			order = len(kq.ipOrder)
+		}
+		s.mu.Unlock()
+		want := 9 - i
+		if count != want || order != want {
+			t.Fatalf("after admission %d: ipCount/ipOrder = %d/%d, want %d/%d (no historical entries)", i, count, order, want, want)
+		}
+		_ = ip
+	}
+	s.mu.Lock()
+	keysLeft := len(s.keys)
+	s.mu.Unlock()
+	if keysLeft != 0 {
+		t.Fatalf("scheduler still holds %d key queues, want 0 (R18/R24)", keysLeft)
+	}
+}
+
+// TestStaleTokenTimerIgnoredR25 verifies that a callback of a replaced
+// token timer cannot overwrite the state of the newer timer. The test
+// drives the scheduler with manual callbacks, so no real timer race is
+// involved: it arms a timer, retires it through a state change (which
+// bumps the generation), arms a newer one, and then fires the stale
+// generations.
+func TestStaleTokenTimerIgnoredR25(t *testing.T) {
+	clock := newFakeClock()
+	// 60 requests/minute: the token wait is 1 s, so the real wake-up
+	// timers stay far away and the manual callbacks decide everything.
+	s := newPoolScheduler(60, 1, 0, defaultPoolQueueSize, defaultPoolMaxWaitSeconds, clock.Now)
+	s.mu.Lock()
+	s.admitImmediateLocked() // consume the only token (tokens: 1 -> 0)
+	s.mu.Unlock()
+
+	s.mu.Lock()
+	e := &queueEntry{identity: "k", ipGroup: "10.0.0.1", ch: make(chan struct{}, 1), expired: make(chan struct{}), shutdownCh: make(chan struct{})}
+	if !s.tryEnqueueLocked(e, 1, false) {
+		s.mu.Unlock()
+		t.Fatal("enqueue rejected, want queued")
+	}
+	s.armTimerLocked()
+	firstTimer := s.timer
+	gen1 := s.timerGen
+	s.mu.Unlock()
+	if firstTimer == nil {
+		t.Fatal("no token timer armed for the waiter")
+	}
+
+	// One second passes and the token refills: the wake-up is no longer
+	// needed, armTimerLocked stops the timer and bumps the generation.
+	clock.Advance(time.Second)
+	s.mu.Lock()
+	s.refillLocked()
+	s.armTimerLocked()
+	gen2 := s.timerGen
+	stopped := s.timer == nil
+	s.mu.Unlock()
+	if !stopped || gen2 == gen1 {
+		t.Fatalf("timer not retired: stopped=%v gen1=%d gen2=%d", stopped, gen1, gen2)
+	}
+
+	// A new token cycle arms a fresh timer with a new generation.
+	s.mu.Lock()
+	s.admitImmediateLocked() // tokens: 1 -> 0 again
+	s.armTimerLocked()
+	gen3 := s.timerGen
+	secondTimer := s.timer
+	s.mu.Unlock()
+	if secondTimer == nil || gen3 == gen2 {
+		t.Fatal("fresh timer not armed")
+	}
+
+	// Stale callbacks of the retired generations must be ignored (R25).
+	for _, stale := range []uint64{gen1, gen2} {
+		s.onTokenTimer(stale)
+		s.mu.Lock()
+		timerStillArmed := s.timer != nil
+		s.mu.Unlock()
+		if !timerStillArmed {
+			t.Fatalf("stale callback (gen %d) cleared the newer timer", stale)
+		}
+		select {
+		case <-e.ch:
+			t.Fatalf("stale callback (gen %d) admitted the waiter", stale)
+		default:
+		}
+	}
+
+	// The current callback admits the waiter.
+	clock.Advance(time.Second)
+	s.onTokenTimer(gen3)
+	select {
+	case <-e.ch:
+	default:
+		t.Fatal("current timer callback did not admit the waiter")
+	}
+	s.mu.Lock()
+	timerAfter := s.timer
+	queuedAfter := s.queued
+	s.mu.Unlock()
+	if timerAfter != nil {
+		t.Fatal("token timer still armed after the queue drained")
+	}
+	if queuedAfter != 0 {
+		t.Fatalf("queued = %d, want 0 after the admission", queuedAfter)
+	}
+}
+
+// TestTokenTimerStoppedOnLastTimeoutR25 verifies that removing the last
+// waiting request through the queue timeout stops the token wake-up
+// timer instead of waking up for nobody.
+func TestTokenTimerStoppedOnLastTimeoutR25(t *testing.T) {
+	clock := newFakeClock()
+	s := newPoolScheduler(60, 1, 0, defaultPoolQueueSize, defaultPoolMaxWaitSeconds, clock.Now)
+	s.mu.Lock()
+	s.admitImmediateLocked() // consume the only token
+	e := &queueEntry{identity: "k", ipGroup: "10.0.0.1", ch: make(chan struct{}, 1), expired: make(chan struct{}), shutdownCh: make(chan struct{})}
+	if !s.tryEnqueueLocked(e, 1, false) {
+		s.mu.Unlock()
+		t.Fatal("enqueue rejected, want queued")
+	}
+	s.armTimerLocked()
+	armed := s.timer != nil
+	s.mu.Unlock()
+	if !armed {
+		t.Fatal("no token timer armed for the waiter")
+	}
+
+	// The wait timeout removes the last waiter; the token timer must be
+	// re-evaluated and stopped.
+	s.onEntryTimeout(e)
+	select {
+	case <-e.expired:
+	default:
+		t.Fatal("expired signal missing after the queue timeout")
+	}
+	s.mu.Lock()
+	timer := s.timer
+	queued := s.queued
+	s.mu.Unlock()
+	if timer != nil {
+		t.Fatal("token timer still armed after the last waiter timed out")
+	}
+	if queued != 0 {
+		t.Fatalf("queued = %d, want 0", queued)
+	}
 }

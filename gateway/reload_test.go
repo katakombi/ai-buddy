@@ -104,7 +104,7 @@ func startReloadHarness(t *testing.T, entries []labeledKey, interval time.Durati
 	}))
 	t.Cleanup(backend.Close)
 
-	routes, err := buildRoutes(&Config{Routes: []RouteConfig{{
+	routes, _, err := buildRoutes(&Config{Routes: []RouteConfig{{
 		Prefix:            "/api",
 		Upstream:          backend.URL,
 		RequiredPrivilege: testPrivilege,
@@ -120,7 +120,7 @@ func startReloadHarness(t *testing.T, entries []labeledKey, interval time.Durati
 	active.Store(store)
 
 	h := &reloadHarness{
-		srv:      httptest.NewServer(newRouterHandler(routes, nil, active)),
+		srv:      httptest.NewServer((&gateway{routes: routes, store: active}).handler()),
 		keysPath: keysPath,
 		active:   active,
 	}
@@ -308,7 +308,7 @@ func TestKeyStoreReloadDoesNotAbortInFlightRequests(t *testing.T) {
 	t.Cleanup(backend.Close) // runs after release (registered first, LIFO)
 	t.Cleanup(release)
 
-	routes, err := buildRoutes(&Config{Routes: []RouteConfig{{
+	routes, _, err := buildRoutes(&Config{Routes: []RouteConfig{{
 		Prefix:            "/api",
 		Upstream:          backend.URL,
 		RequiredPrivilege: testPrivilege,
@@ -324,7 +324,7 @@ func TestKeyStoreReloadDoesNotAbortInFlightRequests(t *testing.T) {
 		t.Fatalf("loadKeyStore: %v", err)
 	}
 	active.Store(store)
-	srv := httptest.NewServer(newRouterHandler(routes, nil, active))
+	srv := httptest.NewServer((&gateway{routes: routes, store: active}).handler())
 	t.Cleanup(srv.Close)
 
 	results := make(chan int, 1)
@@ -667,7 +667,7 @@ func TestKeyStoreReloadPrivilegeChangeReachesContext(t *testing.T) {
 	}
 	writeStore(fmt.Sprintf("%q", testPrivilege))
 
-	routes, err := buildRoutes(&Config{Routes: []RouteConfig{{
+	routes, _, err := buildRoutes(&Config{Routes: []RouteConfig{{
 		Prefix:            "/api",
 		Upstream:          backend.URL,
 		RequiredPrivilege: testPrivilege,
@@ -681,7 +681,7 @@ func TestKeyStoreReloadPrivilegeChangeReachesContext(t *testing.T) {
 	}
 	active := &atomic.Pointer[keyStore]{}
 	active.Store(store)
-	srv := httptest.NewServer(newRouterHandler(routes, nil, active))
+	srv := httptest.NewServer((&gateway{routes: routes, store: active}).handler())
 	t.Cleanup(srv.Close)
 
 	get := func() {
