@@ -24,12 +24,16 @@
     "dialog": {
       "requests_per_minute": 20,
       "burst": 2,
-      "max_concurrent": 2
+      "max_concurrent": 2,
+      "max_queue_size": 16,
+      "max_wait_seconds": 10
     },
     "orchestrator": {
       "requests_per_minute": 30,
       "burst": 2,
-      "max_concurrent": 2
+      "max_concurrent": 2,
+      "max_queue_size": 8,
+      "max_wait_seconds": 30
     }
   }
 }

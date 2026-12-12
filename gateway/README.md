@@ -1,5 +1,5 @@
 <!-- pi-language: de -->
-# Gateway — Minimaler Reverse-Proxy mit Service-Routing, API-Key-Auth, Route-Autorisierung, Authorization-Context, Client-IP und Ressourcen-Pools mit gewichteter Admission (Task 10)
+# Gateway — Minimaler Reverse-Proxy mit Service-Routing, API-Key-Auth, Route-Autorisierung, Authorization-Context, Client-IP und Ressourcen-Pools mit gewichteter Admission und Fair Sharing (Task 10a)
 
 Eigenständiges Go-Modul (`gateway/`) für das künftige AI-Buddy Access
 Gateway auf OpenWrt. **Entwicklungsstadium: ausschließlich für lokale
@@ -33,8 +33,11 @@ und gibt sie als `X-AI-Buddy-Client-IP` an den Upstream weiter. Seit Task 09
 gattern Routen optional benannte Ressourcenpools und können Key-Store-Profile
 relative Gewichte (`weight`) tragen; seit Task 10 verwaltet jeder Pool seine
 Kapazität aus Token, Parallelitäts-Slots und Warteschlange in einem
-integrierten Scheduler, der nach den Profilgewichten auswählen kann (siehe
-eigener Abschnitt).
+integrierten Scheduler, der nach den Profilgewichten auswählen kann. Task 10a
+vollendet den Scheduler: `fair_share_per_ip` wird als zweite Scheduling-Ebene
+durchgesetzt (Round Robin zwischen den wartenden Client-IP-Gruppen eines Keys),
+Queue-Größe und maximale Wartezeit sind pro Pool konfigurierbar, und der
+Scheduler räumt geleerte Zustände sofort ab (siehe eigener Abschnitt).
 
 ## Build
 
@@ -100,12 +103,16 @@ Neustart nötig.
     "dialog": {
       "requests_per_minute": 20,
       "burst": 2,
-      "max_concurrent": 2
+      "max_concurrent": 2,
+      "max_queue_size": 16,
+      "max_wait_seconds": 10
     },
     "orchestrator": {
       "requests_per_minute": 30,
       "burst": 2,
-      "max_concurrent": 2
+      "max_concurrent": 2,
+      "max_queue_size": 8,
+      "max_wait_seconds": 30
     }
   }
 }
@@ -123,6 +130,8 @@ Neustart nötig.
 | `trusted_proxies` | array | optionale CIDR-Liste vertrauenswürdiger Proxys (seit Task 08); ungültige CIDRs → Konfigurationsfehler vor dem Listener-Start; fehlende oder leere Liste bedeutet: kein vertrauenswürdiger Proxy |
 | `routes[].resource_pool` | string | optionaler Name eines `resource_pools`-Eintrags (seit Task 09); unbekannter Name → Konfigurationsfehler; ohne Pool bleibt die Route unbegrenzt |
 | `resource_pools` | object | optionale Map Name → Kapazität (seit Task 09); `requests_per_minute` (Auffüllrate, 0 = unbegrenzt), `burst` (max. Kapazität, positiv wenn Rate-Limit aktiv), `max_concurrent` (max. parallel zugelassene Requests, seit Task 10 durchgesetzt, 0 = unbegrenzt); negative Werte → Konfigurationsfehler |
+| `resource_pools[].max_queue_size` | int | optionale harte Obergrenze wartender Requests pro Pool (seit Task 10a); Standard 32; `0` deaktiviert das Warten (übersättigte Pools antworten sofort 429); negative Werte → Konfigurationsfehler; aus ihr wird die Identitäts-Grenze abgeleitet (die Hälfte der Queue, aufgerundet) |
+| `resource_pools[].max_wait_seconds` | int | optionale maximale Wartezeit in der Queue (seit Task 10a); Standard 30; muss positiv sein (0 oder negativ → Konfigurationsfehler); nach Ablauf entfernt der Scheduler den Wartenden und antwortet 429; die Grenze betrifft ausschließlich die Queue, nicht die Upstream-Verarbeitung |
 
 Unbekannte Felder (auf jeder Ebene) werden abgelehnt. Lauffähige Vorlagen:
 `config.example.json` und `keys.example.json` (beide werden bei jedem
@@ -337,9 +346,10 @@ Weitere Regeln:
 - Die ermittelte Adresse reist im Authorization-Context als
   `X-AI-Buddy-Client-IP` zum Upstream; clientseitige Kopien werden
   weiterhin entfernt (Task 04a).
-- Die tatsächliche IPv6-Adresse bleibt unverändert erhalten — eine
-  Aggregation auf /64 erfolgt erst beim späteren Rate Limiting, nicht
-  hier.
+- Die tatsächliche IPv6-Adresse bleibt für die Weiterleitung unverändert
+  erhalten — die /64-Aggregation (Task 10a) dient ausschließlich den
+  internen Fair-Sharing-Gruppen und wird nicht auf
+  `X-AI-Buddy-Client-IP` angewandt.
 
 **Vertrauensmodell — ausdrücklich:** Der vertrauenswürdige Proxy muss
 `X-Real-IP` **selbst setzen und clientseitige Kopien überschreiben**,
@@ -348,7 +358,7 @@ forgten Wert unterscheiden. Nur Proxys in `trusted_proxies` dürfen
 `X-Real-IP` setzten; alle anderen Absender werden aus ihrer
 unmittelbaren IP bestimmt, unabhängig von ihren Headern.
 
-## Ressourcenpools, Profilgewichte & Scheduler (Task 09/10)
+## Ressourcenpools, Profilgewichte & Scheduler (Task 09–10a)
 
 Grundlage für die dynamische, gewichtete Ressourcenverteilung.
 
@@ -390,19 +400,58 @@ verschachtelte Locks und ohne redundante Kapazitätsprüfungen.
   Höhe ihres Profilgewichts, eine Zulassung kostet eine Gutschrift;
   die Round-Robin-Position und die Restgutschrift bleiben über
   einzelne Zulassungsentscheidungen hinweg erhalten (ohne diese
-  Persistenz würde sich der Scheduler bei einzeln frei werdender
-  Kapazität zu ungewichtetem Round Robin würde). Keys desselben
-  Profils bleiben eigenständige Identitäten.
-- **Warteschlangenschutz:** pro Pool höchstens 64 wartende Requests,
-  pro Identität höchstens 32 (`ceil(64/2)`) — eine einzelne Identität
-  kann die Warteschlange nicht dauerhaft blockieren, und mindestens die
-  Hälfte bleibt für andere Keys verfügbar. Requests über eine dieser
-  Grenzen erhalten **HTTP 429** mit statischer JSON-Fehlerantwort
+  Persistenz würde der Scheduler bei einzeln frei werdender Kapazität
+  zu ungewichtetem Round Robin verfallen). Keys desselben Profils
+  bleiben eigenständige Identitäten.
+- **Fair Sharing pro Client-IP (Task 10a, zweite Ebene):** Ist das Profil
+  eines Keys `fair_share_per_ip: true`, verteilt der Scheduler die
+  Zulassungen innerhalb des Keys per Round Robin auf die wartenden
+  Client-IP-Gruppen — FIFO innerhalb einer Gruppe. IPv4-Adressen stehen
+  für sich, IPv6-Adressen werden auf ihr /64-Präfix aggregiert. Verwendet
+  wird ausschließlich die vertrauenswürdig ermittelte Client-IP (Task 08);
+  zusätzliche IPs erhöhen das Gesamtgewicht eines Keys **nicht**. So kann
+  eine einzelne IP nicht dauerhaft alle Zulassungsmöglichkeiten ihres
+  Keys belegen.
+- **Queue-Konfiguration (Task 10a):** `max_queue_size` (Standard 32) ist
+  die harte Obergrenze wartender Requests pro Pool; `0` deaktiviert das
+  Warten — übersättigte Pools antworten dann sofort 429. `max_wait_seconds`
+  (Standard 30, muss positiv sein) begrenzt die Wartezeit einzelner
+  Requests: nach Ablauf werden sie entfernt und mit **HTTP 429** nebst
+  `Retry-After` beantwortet, ohne Upstream-Aufruf. Die Grenze betrifft
+  ausschließlich die Queue, nicht die anschließende Upstream-Verarbeitung
+  oder SSE-Streams. Tritt der Timeout gleichzeitig mit einer Zulassung
+  ein, gewinnt die Zulassung; der Slot wird genau einmal zurückgegeben.
+- **Kein Queue-Bypass (R20):** Sofortige Zulassung erfolgt ausschließlich
+  bei leerer Warteschlange. Sind bereits Requests eingereiht, läuft jede
+  weitere Zulassung über den Scheduler — neue Requests können sich nicht
+  vordrängeln.
+- **Timer-Regeln (R21):** Ein Token-Timer wird gemieden, wenn sämtliche
+  Verarbeitungsslots belegt sind; bei Slot-Freigabe wird der Token-Zustand
+  aktualisiert und die Wartenden neu bewertet. Redundante Timer-Neustarts
+  werden unterdrückt (ein früherer oder gleicher Weckzeitpunkt wird
+  behalten).
+- **Aufräumen historischer Zustände (R18/R19):** Identitäten und IP-Gruppen
+  verlassen den Scheduler, sobald ihre Warteschlange leer ist — Maps und
+  Round-Robin-Ringe wachsen nicht mit historischen Zuständen, und die
+  Defizit-Gutschrift einer geleerten Key-Warteschlange wird verworfen:
+  ein erneut aktiver Key beginnt ohne historisches Guthaben.
+- **Feste Scheduling-Parameter pro Warteschlange (R22):** `weight` und
+  `fair_share_per_ip` werden bei der Erstellung einer Key-Warteschlange
+  gesnapshottet und bleiben bis zu ihrer Leerung konstant — auch wenn der
+  Key-Store sie in der Zwischenzeit ändert. Die nächste neu angelegte
+  Warteschlange verwendet die dann aktuellen Parameter. Bereits wartende
+  Requests behalten außerdem ihren Authorization-Context (sie wurden vor
+  dem Einreihen gegen den jeweiligen Store-Snapshot authentifiziert).
+- **Warteschlangenschutz:** pro Pool höchstens `max_queue_size` wartende
+  Requests (Standard 32), pro Identität höchstens die Hälfte davon
+  (`ceil(size/2)`) — eine einzelne Identität kann die Warteschlange nicht
+  dauerhaft blockieren, und mindestens die Hälfte bleibt für andere Keys
+  verfügbar. Requests über eine dieser Grenzen erhalten **HTTP 429** mit
+  statischer JSON-Fehlerantwort
   `{"error":{"message":"rate limit exceeded","type":"rate_limit_error","code":"rate_limit_exceeded"}}`
-  und `Retry-After` als aufgerundete Anzahl Sekunden; kein
-  Upstream-Aufruf. Mit den Standard-Grenzen ist die Identitätsgrenze
-  die wirksame Schutzschicht (zwei Identitäten füllen die Warteschlange
-  bereits); beide Grenzen bleiben Defense-in-depth.
+  und `Retry-After` als aufgerundete Anzahl Sekunden; kein Upstream-Aufruf.
+  Mit den Standard-Grenzen ist die Identitätsgrenze die wirksame
+  Schutzschicht; beide Grenzen bleiben Defense-in-depth.
 - **Cancellation-Sicherheit:** Bricht der Client ab, bevor der
   Upstream-Aufruf startet, wird ein bereits vergebener Slot genau einmal
   zurückgegeben (admitted/released-Flags unter der Mutex) — kein Slot
@@ -417,10 +466,12 @@ Rate Limit; fehlendes Gewicht entspricht 1, explizite 0 ist ungültig) und
 `fair_share_per_ip` (optional, Standard `false`). Beide werden analog zu den
 Privileges beim Laden aufgelöst, über den bestehenden atomaren Hot-Reload
 ausgetauscht und sind mit dem geladenen Store unveränderlich; Keys desselben
-Profils bleiben eigenständige Identitäten. Die Gewichte werden seit Task 10
-im Scheduler zur gewichteten Auswahl der wartenden Identitäten verwendet
-(Defizit-Round-Robin); `fair_share_per_ip` wird weiterhin nur aufgelöst und
-bereitgestellt — seine Durchsetzung folgt in einem späteren Task.
+Profils bleiben eigenständige Identitäten. Die Gewichte steuern seit Task 10
+die gewichtete Auswahl der wartenden Identitäten (Defizit-Round-Robin);
+`fair_share_per_ip` wird seit Task 10a als zweite Scheduling-Ebene durchgesetzt
+(Round Robin zwischen den IP-Gruppen eines Keys, siehe oben). Änderungen von
+`weight`/`fair_share_per_ip` wirken auf die nächste neu angelegte
+Key-Warteschlange (R22).
 
 ## Key-Store-Hot-Reload (Task 05)
 
@@ -695,6 +746,23 @@ Profil) plus Ungültig-Tabelle (0, 101, negativ, Bruch, Nicht-Zahl,
 Nicht-Boolean) in `auth_test.go` und Gewichtwechsel per Hot-Reload in
 `reload_test.go`; Pool-/R17-Konfigurationszeilen in `config_test.go`.
 
+Task-10a-Tests: `fairshare_test.go` deckt die IP-Gruppen-Normalisierung
+(IPv4 einzeln, IPv6 auf /64 aggregiert), die hierarchische Fairness
+(Gewichte 2:1 zwischen Keys, exakte 8:4-Verteilung; Round Robin zwischen
+den IP-Gruppen mit exakten Zählern), die Verhinderung von
+Queue-Monopolisierung durch eine einzelne IP, zusätzliche IPs ohne
+Gewichts-Boost, das Entfernen geleerter IP-Gruppen und Identitäten (R18),
+die Zurücksetzung der Defizit-Gutschrift (R19), die Queue-Bypass-
+Verhinderung (R20: der Wartende wird vor dem Neuankömmling zugelassen),
+die Token-Auffüllung bei belegten Slots ohne Timer (R21), die fixierten
+Scheduling-Parameter pro Warteschlange (R22), das globale Queue-Limit
+mit drei Keys, den Wartezeit-Timeout (429 + `Retry-After`, Entry
+entfernt) und die gegenseitige Exklusivität von Timeout und Zulassung.
+`pool_test.go` prüft das Wartezeit-Timeout, die deaktivierte Warteschlange
+(`max_queue_size: 0`) und die konfigurierbare Queue-Grenze über HTTP;
+`config_test.go` die neuen Felder (Gültig-, Ungültig- und Default-Zeilen
+inkl. abgeleiteter Identitäts-Grenze).
+
 ## Verhalten
 
 - Methode, URL-Pfad, Query-Parameter und Request-Body gehen **unverändert**
@@ -718,10 +786,13 @@ Nicht-Boolean) in `auth_test.go` und Gewichtwechsel per Hot-Reload in
   vertrauenswürdigen Proxys); fehlendes/mehrfaches/ungültiges
   `X-Real-IP` → 400 ohne Upstream-Aufruf.
 - Pools mit Scheduler werden nach Auth/Authz/Client-IP unmittelbar vor
-dem Upstream geprüft: bei freier Kapazität sofortige Zulassung, sonst
-Warteschlange bis Token und Slot frei werden; nur Überschreitung der
-Queue-Grenzen → 429 mit `Retry-After`. Abgelehnte und nicht
-authentifizierte Requests erreichen den Upstream nicht.
+dem Upstream geprüft: sofortige Zulassung nur bei leerer Warteschlange
+(kein Queue-Bypass), sonst Warteschlange bis Token und Slot frei werden;
+Überschreitung der Queue-Grenzen oder abgelaufene maximale Wartezeit →
+429 mit `Retry-After`. Abgelehnte und nicht authentifizierte Requests
+erreichen den Upstream nicht. Innerhalb eines Keys mit
+`fair_share_per_ip` rotates die Zulassung zwischen den wartenden
+Client-IP-Gruppen (IPv6 auf /64 aggregiert, FIFO pro Gruppe).
 
 ## Reihenfolge im Gateway-Plan
 
@@ -730,7 +801,9 @@ Task 01 (`docs/gateway/proxy-inventory.md`) → Task 02 (Forwarding-Grundgerüst
 Task 04a (Review & Bugfixing R01–R08) → Task 05 (Key-Store-Hot-Reload) →
 Task 06a (Privilege-Profile) → Task 06b (Route-Autorisierung) →
 Task 07 (Authorization-Context) → Task 08 (Vertrauenswürdige Client-IP) →
-Task 09 (Ressourcenpools & Profilgewichte) →
-**Task 10 (Integrierte Kapazitätsverwaltung & gewichtete Admission,
-dieses Update)** → spätere Tasks: `fair_share_per_ip`-Durchsetzung,
-WireGuard.
+Task 09 (Ressourcenpools & Profilgewichte) → Task 10 (Integrierte
+Kapazitätsverwaltung & gewichtete Admission) →
+**Task 10a (Scheduler-Vervollständigung: Fair Sharing pro IP, Queue-
+Konfiguration, Wartezeit-Timeout, Review-Korrekturen R18–R22, dieses
+Update)** → späterer Task 11: HTTP-Shutdown- und Timeout-Integration;
+danach WireGuard.

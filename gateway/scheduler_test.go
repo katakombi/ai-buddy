@@ -6,15 +6,17 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"runtime"
 	"sync"
 	"testing"
 	"time"
 )
 
-// newTestScheduler builds a pool scheduler around the shared fake clock.
+// newTestScheduler builds a pool scheduler around the shared fake clock
+// with the default queue settings.
 func newTestScheduler(rpm, burst, maxConcurrent int, clock *fakeClock) *poolScheduler {
-	return newPoolScheduler(rpm, burst, maxConcurrent, clock.Now)
+	return newPoolScheduler(rpm, burst, maxConcurrent, defaultPoolQueueSize, defaultPoolMaxWaitSeconds, clock.Now)
 }
 
 // tryAdmitImmediateForTest attempts an unqueued admission and reports
@@ -47,9 +49,23 @@ func enqueueForTest(t *testing.T, s *poolScheduler, identity string, weight, n i
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := 0; i < n; i++ {
-		e := &queueEntry{identity: identity, weight: weight, ch: make(chan struct{}, 1)}
-		if !s.tryEnqueueLocked(e) {
+		e := &queueEntry{identity: identity, ch: make(chan struct{}, 1), expired: make(chan struct{})}
+		if !s.tryEnqueueLocked(e, weight, false) {
 			t.Fatalf("enqueue %d for %s: rejected, want queued", i, identity)
+		}
+	}
+}
+
+// enqueueIPForTest queues n waiting entries for one IP group of an
+// identity; the identity's fair sharing flag is set at its first entry.
+func enqueueIPForTest(t *testing.T, s *poolScheduler, identity, ip string, weight int, fairShare bool, n int) {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := 0; i < n; i++ {
+		e := &queueEntry{identity: identity, ipGroup: ip, ch: make(chan struct{}, 1), expired: make(chan struct{})}
+		if !s.tryEnqueueLocked(e, weight, fairShare) {
+			t.Fatalf("enqueue %d for %s/%s: rejected, want queued", i, identity, ip)
 		}
 	}
 }
@@ -61,7 +77,25 @@ func admitOneForTest(t *testing.T, s *poolScheduler) (string, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.refillLocked()
-	return s.admitOneLocked()
+	e, ok := s.admitOneLocked()
+	if !ok {
+		return "", false
+	}
+	return e.identity, true
+}
+
+// admitOneEntryForTest applies one admission decision and returns the
+// served identity and IP group.
+func admitOneEntryForTest(t *testing.T, s *poolScheduler) (string, string, bool) {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.refillLocked()
+	e, ok := s.admitOneLocked()
+	if !ok {
+		return "", "", false
+	}
+	return e.identity, e.ipGroup, true
 }
 
 // queueLenForTest reads the queue length for bounded spin waits.
@@ -69,7 +103,7 @@ func queueLenForTest(t *testing.T, s *poolScheduler) int {
 	t.Helper()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return len(s.queue)
+	return s.queued
 }
 
 // spinUntilQueued waits (bounded, no sleeping) until at least one entry
@@ -270,11 +304,12 @@ func TestSchedulerDRRMaxConcurrent1(t *testing.T) {
 	for i := 0; i < 60; i++ {
 		s.mu.Lock()
 		s.refillLocked()
-		identity, ok := s.admitOneLocked()
+		e, ok := s.admitOneLocked()
 		if !ok {
 			s.mu.Unlock()
 			t.Fatalf("admission %d denied, want allowed", i)
 		}
+		identity := e.identity
 		// The single slot is busy now: a second admission must be
 		// blocked until it is released.
 		if _, blocked := s.admitOneLocked(); blocked {
@@ -292,8 +327,7 @@ func TestSchedulerDRRMaxConcurrent1(t *testing.T) {
 
 // TestSchedulerQueueProtection verifies review point 4 with custom
 // bounds: one identity may occupy at most its share of the queue
-// (identity cap), and the queue itself has a hard limit. With the
-// production bounds (64/32) the identity cap is the effective protection.
+// (identity cap), and the queue itself has a hard limit.
 func TestSchedulerQueueProtection(t *testing.T) {
 	clock := newFakeClock()
 	s := newTestScheduler(0, 0, 1, clock)
@@ -309,48 +343,48 @@ func TestSchedulerQueueProtection(t *testing.T) {
 
 	// Identity A fills its cap of three queue places.
 	for i := 0; i < 3; i++ {
-		e := &queueEntry{identity: "a", weight: 1, ch: make(chan struct{}, 1)}
-		if !s.tryEnqueueLocked(e) {
+		e := &queueEntry{identity: "a", ch: make(chan struct{}, 1), expired: make(chan struct{})}
+		if !s.tryEnqueueLocked(e, 1, false) {
 			s.mu.Unlock()
 			t.Fatalf("A entry %d: rejected, want queued (under cap 3)", i)
 		}
 	}
 	// A fourth A entry exceeds the identity cap.
-	eA4 := &queueEntry{identity: "a", weight: 1, ch: make(chan struct{}, 1)}
-	if s.tryEnqueueLocked(eA4) {
+	eA4 := &queueEntry{identity: "a", ch: make(chan struct{}, 1), expired: make(chan struct{})}
+	if s.tryEnqueueLocked(eA4, 1, false) {
 		s.mu.Unlock()
 		t.Fatal("A entry 4: queued, want rejection (identity cap 3)")
 	}
 	// B gets one place (queue now full at 4 of 4).
-	eB1 := &queueEntry{identity: "b", weight: 1, ch: make(chan struct{}, 1)}
-	if !s.tryEnqueueLocked(eB1) {
+	eB1 := &queueEntry{identity: "b", ch: make(chan struct{}, 1), expired: make(chan struct{})}
+	if !s.tryEnqueueLocked(eB1, 1, false) {
 		s.mu.Unlock()
 		t.Fatal("B entry 1: rejected, want queued (queue has room)")
 	}
 	// B's second entry hits the hard queue limit even though B is under
 	// its identity cap.
-	eB2 := &queueEntry{identity: "b", weight: 1, ch: make(chan struct{}, 1)}
-	if s.tryEnqueueLocked(eB2) {
+	eB2 := &queueEntry{identity: "b", ch: make(chan struct{}, 1), expired: make(chan struct{})}
+	if s.tryEnqueueLocked(eB2, 1, false) {
 		s.mu.Unlock()
 		t.Fatal("B entry 2: queued, want rejection (queue limit 4)")
 	}
-	if len(s.queue) != 4 || s.count["a"] != 3 || s.count["b"] != 1 {
+	if s.queued != 4 || len(s.keys["a"].entries) != 3 || len(s.keys["b"].entries) != 1 {
 		s.mu.Unlock()
-		t.Errorf("queue state = len:%d a:%d b:%d, want 4/3/1", len(s.queue), s.count["a"], s.count["b"])
+		t.Errorf("queue state = queued:%d a:%d b:%d, want 4/3/1", s.queued, len(s.keys["a"].entries), len(s.keys["b"].entries))
 	}
 	s.mu.Unlock()
 }
 
-// TestSchedulerQueueProtectionDefaultBounds verifies the production
-// bounds: with a queue limit of 64 a single identity may occupy at most
-// 32 places, so at least half of the queue always stays available for
-// other identities.
+// TestSchedulerQueueProtectionDefaultBounds verifies the default queue
+// bounds derived from the configuration: with the default queue size 32
+// a single identity may occupy at most 16 places, so at least half of
+// the queue always stays available for other identities.
 func TestSchedulerQueueProtectionDefaultBounds(t *testing.T) {
-	if poolQueueLimit != 64 {
-		t.Fatalf("poolQueueLimit = %d, want 64", poolQueueLimit)
+	if defaultPoolQueueSize != 32 {
+		t.Fatalf("defaultPoolQueueSize = %d, want 32", defaultPoolQueueSize)
 	}
-	if cap := poolIdentityQueueCap(poolQueueLimit); cap != 32 {
-		t.Fatalf("identity cap = %d, want 32", cap)
+	if cap := poolIdentityQueueCap(defaultPoolQueueSize); cap != 16 {
+		t.Fatalf("identity cap = %d, want 16", cap)
 	}
 	clock := newFakeClock()
 	s := newTestScheduler(0, 0, 1, clock)
@@ -358,22 +392,22 @@ func TestSchedulerQueueProtectionDefaultBounds(t *testing.T) {
 	s.admitImmediateLocked() // saturate the slot so requests queue
 	s.mu.Unlock()
 
-	// Identity A fills its cap of 32; the 33rd is rejected.
-	enqueueForTest(t, s, "a", 1, 32)
-	eA := &queueEntry{identity: "a", weight: 1, ch: make(chan struct{}, 1)}
+	// Identity A fills its cap of 16; the 17th is rejected.
+	enqueueForTest(t, s, "a", 1, 16)
+	eA := &queueEntry{identity: "a", ch: make(chan struct{}, 1), expired: make(chan struct{})}
 	s.mu.Lock()
-	rejected := s.tryEnqueueLocked(eA)
+	rejected := s.tryEnqueueLocked(eA, 1, false)
 	s.mu.Unlock()
 	if rejected {
-		t.Fatal("A entry 33: queued, want rejection (identity cap 32)")
+		t.Fatal("A entry 17: queued, want rejection (identity cap 16)")
 	}
 	// Another identity still gets queue places while A occupies its cap.
-	enqueueForTest(t, s, "b", 1, 32)
+	enqueueForTest(t, s, "b", 1, 16)
 	s.mu.Lock()
-	queued := len(s.queue)
+	queued := s.queued
 	s.mu.Unlock()
-	if queued != 64 {
-		t.Errorf("queue length = %d, want 64 (32 from A plus 32 from B)", queued)
+	if queued != 32 {
+		t.Errorf("queue length = %d, want 32 (16 from A plus 16 from B)", queued)
 	}
 }
 
@@ -395,11 +429,11 @@ func TestSchedulerAcquireQueueBoundRejection(t *testing.T) {
 	defer cancelA()
 	done := make(chan acquireResult, 1)
 	go func() {
-		done <- s.acquire(ctxA, "a", 1)
+		done <- s.acquire(ctxA, "a", 1, false, netip.Addr{})
 	}()
 	spinUntilQueued(t, s, 1)
 
-	res := s.acquire(context.Background(), "a", 1)
+	res := s.acquire(context.Background(), "a", 1, false, netip.Addr{})
 	if res.adm != nil {
 		t.Fatal("second acquire returned an admission, want rejection (identity cap)")
 	}
@@ -429,14 +463,14 @@ func TestSchedulerCancellationWhileQueued(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // disconnected before the request even queues
-	res := s.acquire(ctx, "a", 1)
+	res := s.acquire(ctx, "a", 1, false, netip.Addr{})
 	if !res.cancelled {
 		t.Fatalf("acquire result = %+v, want cancelled", res)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(s.queue) != 0 || s.count["a"] != 0 {
-		t.Errorf("queue state = len:%d a:%d, want empty (cancelled entry removed)", len(s.queue), s.count["a"])
+	if s.queued != 0 || len(s.keys) != 0 {
+		t.Errorf("queue state = queued:%d identities:%d, want empty (cancelled entry removed)", s.queued, len(s.keys))
 	}
 	if s.active != 1 {
 		t.Errorf("active = %d, want 1 (the cancelled request must not touch the slot)", s.active)
@@ -449,7 +483,7 @@ func TestSchedulerCancellationWhileQueued(t *testing.T) {
 // exactly once — no slot is lost and none is double-freed.
 func TestSchedulerCancellationAdmissionRace(t *testing.T) {
 	for iter := 0; iter < 100; iter++ {
-		s := newPoolScheduler(0, 0, 1, time.Now)
+		s := newPoolScheduler(0, 0, 1, defaultPoolQueueSize, defaultPoolMaxWaitSeconds, time.Now)
 		ctx, cancel := context.WithCancel(context.Background())
 
 		// Hold the only slot so the request must queue.
@@ -459,7 +493,7 @@ func TestSchedulerCancellationAdmissionRace(t *testing.T) {
 
 		resultCh := make(chan acquireResult, 1)
 		go func() {
-			resultCh <- s.acquire(ctx, "a", 1)
+			resultCh <- s.acquire(ctx, "a", 1, false, netip.Addr{})
 		}()
 		spinUntilQueued(t, s, 1)
 
@@ -483,7 +517,7 @@ func TestSchedulerCancellationAdmissionRace(t *testing.T) {
 			hold.release()
 		}
 		s.mu.Lock()
-		active, queued := s.active, len(s.queue)
+		active, queued := s.active, s.queued
 		s.mu.Unlock()
 		if active != 0 {
 			t.Fatalf("iteration %d: active = %d, want 0 (lost slot or double free)", iter, active)
@@ -499,7 +533,7 @@ func TestSchedulerCancellationAdmissionRace(t *testing.T) {
 // acquisitions with cancellations always settles into a clean state: no
 // leaked slots, no stuck queue entries, and the wake-up timer stopped.
 func TestSchedulerCancellationHammer(t *testing.T) {
-	s := newPoolScheduler(6000, 10, 2, time.Now)
+	s := newPoolScheduler(6000, 10, 2, defaultPoolQueueSize, defaultPoolMaxWaitSeconds, time.Now)
 	const requests = 50
 	results := make(chan acquireResult, requests)
 	var cancels []context.CancelFunc
@@ -510,7 +544,7 @@ func TestSchedulerCancellationHammer(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			results <- s.acquire(ctx, fmt.Sprintf("k%d", i%5), 1+i%10)
+			results <- s.acquire(ctx, fmt.Sprintf("k%d", i%5), 1+i%10, false, netip.Addr{})
 		}()
 	}
 	// Cancel everything while acquisitions are in flight; this mixes
@@ -532,13 +566,11 @@ func TestSchedulerCancellationHammer(t *testing.T) {
 	if s.active != 0 {
 		t.Errorf("active = %d after full cancellation, want 0 (leaked slot)", s.active)
 	}
-	if len(s.queue) != 0 {
-		t.Errorf("queue length = %d after full cancellation, want 0 (stuck entry)", len(s.queue))
+	if s.queued != 0 {
+		t.Errorf("queue length = %d after full cancellation, want 0 (stuck entry)", s.queued)
 	}
-	for id, n := range s.count {
-		if n != 0 {
-			t.Errorf("identity %s queue count = %d, want 0", id, n)
-		}
+	if len(s.keys) != 0 {
+		t.Errorf("identities still tracked = %d, want 0 (historical state)", len(s.keys))
 	}
 	if s.timer != nil {
 		t.Error("wake-up timer still armed after the queue drained, want stopped")

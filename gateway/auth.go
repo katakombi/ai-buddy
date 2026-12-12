@@ -59,9 +59,12 @@ type keysFile struct {
 // settings. There are no wildcards and no inheritance between profiles. An
 // empty or missing privilege list is a valid profile that grants nothing.
 // Weight is a relative weight (1..100, not a percentage and not a fixed
-// rate limit); a missing weight means 1 and an explicit 0 is invalid. It
-// is used by the later resource distribution task. FairSharePerIP is
-// optional and defaults to false.
+// rate limit); a missing weight means 1 and an explicit 0 is invalid. The
+// pool scheduler uses it for the weighted admission between waiting
+// identities (task 10). FairSharePerIP is optional and defaults to false;
+// the scheduler enforces it as a second scheduling level, distributing
+// admissions round robin between the waiting client IP groups of a key
+// (task 10a).
 type profileDef struct {
 	Privileges     []string `json:"privileges"`
 	Weight         *int     `json:"weight"`

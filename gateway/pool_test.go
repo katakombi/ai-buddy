@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -407,5 +408,155 @@ func TestResourcePoolNotResetByReload(t *testing.T) {
 	}
 	if got := st.hitCount(); got != 3 {
 		t.Errorf("backend saw %d requests, want 3", got)
+	}
+}
+
+// TestWaitTimeoutHTTP verifies over HTTP that a request whose maximum
+// queue wait elapsed is answered with 429 (Retry-After and the static
+// JSON body) and never reaches the upstream.
+func TestWaitTimeoutHTTP(t *testing.T) {
+	backend, st := blockingBackend(t, "/")
+	dir := writeAuthzKeys(t)
+	routes := fmt.Sprintf(`[%s]`, pooledRoute(backend.URL, "/api", "dialog"))
+	cfgText := fmt.Sprintf(`{"listen":"127.0.0.1:0","keys_file":"keys.json","routes":%s,"resource_pools":{"dialog":{"requests_per_minute":0,"burst":0,"max_concurrent":1,"max_queue_size":8,"max_wait_seconds":1}}}`, routes)
+	srv := serveGatewayWithConfig(t, dir, cfgText)
+
+	// Occupy the only slot with a blocked request.
+	inFlight := make(chan asyncResult, 1)
+	go func() {
+		resp, err := getWithKeyAsync(t, srv, "/api/x", authzLLMKey)
+		inFlight <- asyncResult{resp, err}
+	}()
+	waitBackendHit(t, st, 1)
+
+	// The next request queues and must expire after the configured
+	// maximum wait.
+	queued := make(chan asyncResult, 1)
+	go func() {
+		resp, err := getWithKeyAsync(t, srv, "/api/x", authzLLMKey)
+		queued <- asyncResult{resp, err}
+	}()
+	select {
+	case res := <-queued:
+		if res.err != nil {
+			t.Fatalf("queued request failed: %v", res.err)
+		}
+		defer res.resp.Body.Close()
+		if res.resp.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("status = %d, want 429 (maximum queue wait elapsed)", res.resp.StatusCode)
+		}
+		if ra := res.resp.Header.Get("Retry-After"); ra != "1" {
+			t.Errorf("Retry-After = %q, want 1", ra)
+		}
+		body, _ := io.ReadAll(res.resp.Body)
+		if string(body) != rateLimitErrorBody {
+			t.Errorf("body = %q, want %q", body, rateLimitErrorBody)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for the queue wait expiry")
+	}
+	if got := st.hitCount(); got != 1 {
+		t.Errorf("backend saw %d requests, want 1 (the expired request must not reach the upstream)", got)
+	}
+	st.releaseAll()
+	select {
+	case res := <-inFlight:
+		if res.err != nil {
+			t.Fatalf("in-flight request failed: %v", res.err)
+		}
+		res.resp.Body.Close()
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the in-flight request")
+	}
+}
+
+// TestQueueDisabledHTTP verifies that max_queue_size 0 disables
+// queueing: a request arriving at a saturated pool is answered 429
+// immediately instead of waiting.
+func TestQueueDisabledHTTP(t *testing.T) {
+	backend, st := blockingBackend(t, "/")
+	dir := writeAuthzKeys(t)
+	routes := fmt.Sprintf(`[%s]`, pooledRoute(backend.URL, "/api", "dialog"))
+	cfgText := fmt.Sprintf(`{"listen":"127.0.0.1:0","keys_file":"keys.json","routes":%s,"resource_pools":{"dialog":{"requests_per_minute":0,"burst":0,"max_concurrent":1,"max_queue_size":0}}}`, routes)
+	srv := serveGatewayWithConfig(t, dir, cfgText)
+
+	// Occupy the only slot with a blocked request.
+	inFlight := make(chan asyncResult, 1)
+	go func() {
+		resp, err := getWithKeyAsync(t, srv, "/api/x", authzLLMKey)
+		inFlight <- asyncResult{resp, err}
+	}()
+	waitBackendHit(t, st, 1)
+
+	// The next request must be rejected immediately (queueing disabled).
+	resp := getWithKey(t, srv, "/api/x", authzLLMKey)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, want 429 (queueing disabled)", resp.StatusCode)
+	}
+	if got := st.hitCount(); got != 1 {
+		t.Errorf("backend saw %d requests, want 1", got)
+	}
+	st.releaseAll()
+	select {
+	case res := <-inFlight:
+		if res.err != nil {
+			t.Fatalf("in-flight request failed: %v", res.err)
+		}
+		res.resp.Body.Close()
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the in-flight request")
+	}
+}
+
+// TestConfiguredQueueLimitHTTP verifies over HTTP that the configured
+// queue size bounds the waiting requests: with max_queue_size 2 the
+// identity cap is 1, so the first request queues and the second one from
+// the same identity is rejected while the slot is busy.
+func TestConfiguredQueueLimitHTTP(t *testing.T) {
+	backend, st := blockingBackend(t, "/")
+	dir := writeAuthzKeys(t)
+	routes := fmt.Sprintf(`[%s]`, pooledRoute(backend.URL, "/api", "dialog"))
+	cfgText := fmt.Sprintf(`{"listen":"127.0.0.1:0","keys_file":"keys.json","routes":%s,"resource_pools":{"dialog":{"requests_per_minute":0,"burst":0,"max_concurrent":1,"max_queue_size":2}}}`, routes)
+	srv := serveGatewayWithConfig(t, dir, cfgText)
+
+	// Occupy the only slot with a blocked request.
+	inFlight := make(chan asyncResult, 1)
+	go func() {
+		resp, err := getWithKeyAsync(t, srv, "/api/x", authzLLMKey)
+		inFlight <- asyncResult{resp, err}
+	}()
+	waitBackendHit(t, st, 1)
+
+	// One request queues (identity cap 1)...
+	queued := make(chan asyncResult, 1)
+	go func() {
+		resp, err := getWithKeyAsync(t, srv, "/api/x", authzLLMKey)
+		queued <- asyncResult{resp, err}
+	}()
+	assertStillPending(t, queued)
+	// ...and the next request from the same identity is rejected at once.
+	resp := getWithKey(t, srv, "/api/x", authzLLMKey)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, want 429 (identity queue cap reached)", resp.StatusCode)
+	}
+	st.releaseAll()
+	for _, ch := range []chan asyncResult{inFlight, queued} {
+		select {
+		case res := <-ch:
+			if res.err != nil {
+				t.Fatalf("request failed: %v", res.err)
+			}
+			res.resp.Body.Close()
+			if res.resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, want 200 after release", res.resp.StatusCode)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for requests after release")
+		}
+	}
+	if got := st.hitCount(); got != 2 {
+		t.Errorf("backend saw %d requests, want 2", got)
 	}
 }

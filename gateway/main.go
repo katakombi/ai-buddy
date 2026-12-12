@@ -55,8 +55,18 @@
 // answered with HTTP 429 and a Retry-After header. Profile weights drive
 // the round-robin deficit credit and persist across admission decisions.
 // Slots are cancellation-safe: a slot allocated just before a client
-// disconnect is released exactly once. fair_share_per_ip is loaded but
-// not yet evaluated.
+// disconnect is released exactly once.
+//
+// Task 10a completes the scheduler: fair_share_per_ip is now evaluated
+// as a second scheduling level (round robin between the waiting client
+// IP groups of an identity, IPv6 aggregated to /64, FIFO inside each
+// group); pool queues are configurable via max_queue_size (default 32,
+// 0 disables queueing) and max_wait_seconds (default 30, expiry answers
+// 429); immediate admission only happens while the queue is empty; the
+// token timer is avoided while all slots are busy; drained identities
+// and IP groups leave the scheduler immediately, discarding their
+// deficit credit; and the scheduling parameters of a waiting identity
+// stay constant until its queue drains.
 //
 // This stage is intended for local testing only. The key store
 // (keys and profiles together) is re-read every few seconds and swapped
@@ -248,7 +258,8 @@ func buildRoutes(cfg *Config) ([]route, error) {
 			if pool.RequestsPerMinute > 0 || pool.MaxConcurrent > 0 {
 				sched, _ = schedulers[rc.ResourcePool]
 				if sched == nil {
-					sched = newPoolScheduler(pool.RequestsPerMinute, pool.Burst, pool.MaxConcurrent, time.Now)
+					sched = newPoolScheduler(pool.RequestsPerMinute, pool.Burst, pool.MaxConcurrent,
+						pool.resolvedQueueSize(), pool.resolvedMaxWaitSeconds(), time.Now)
 					schedulers[rc.ResourcePool] = sched
 				}
 			}
@@ -421,16 +432,19 @@ func newRouterHandler(routes []route, trustedProxies []netip.Prefix, active *ato
 			http.Error(w, "Bad Request: invalid client IP", http.StatusBadRequest)
 			return
 		}
-		// Resource pool scheduling (task 10): attempted after
+		// Resource pool scheduling (task 10/10a): attempted after
 		// authentication, authorization and client IP resolution, so
 		// invalid or unauthenticated requests never consume capacity or
 		// queue. When the pool is saturated the request waits in the
-		// pool's bounded queue until admitted or cancelled; requests
-		// beyond a queue bound are answered with HTTP 429 and a
-		// Retry-After header and never reach the upstream. The capacity
-		// slot is held until the upstream call finished.
+		// pool's bounded queue until admitted, its maximum wait elapses
+		// or it is cancelled; requests beyond a queue bound and expired
+		// waiters are answered with HTTP 429 and a Retry-After header
+		// and never reach the upstream. The capacity slot is held until
+		// the upstream call finished. The trusted client IP feeds the
+		// identity's fair sharing groups; weight and fair sharing are
+		// snapshotted per waiting queue (R22).
 		if rt.sched != nil {
-			res := rt.sched.acquire(r.Context(), ident.label, ident.weight)
+			res := rt.sched.acquire(r.Context(), ident.label, ident.weight, ident.fairSharePerIP, clientIP)
 			if res.cancelled {
 				// The client disconnected while queued; nothing to answer.
 				return

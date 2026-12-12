@@ -16,7 +16,7 @@ func TestLoadConfigValid(t *testing.T) {
 			{"prefix": "/asr", "upstream": "http://127.0.0.1:5092", "strip_prefix": true, "required_privilege": "service.asr"}
 		],
 		"resource_pools": {
-			"dialog": {"requests_per_minute": 20, "burst": 2, "max_concurrent": 2},
+			"dialog": {"requests_per_minute": 20, "burst": 2, "max_concurrent": 2, "max_queue_size": 8, "max_wait_seconds": 5},
 			"batch": {"requests_per_minute": 0, "burst": 0, "max_concurrent": 0}
 		}
 	}`)
@@ -48,8 +48,18 @@ func TestLoadConfigValid(t *testing.T) {
 	if len(cfg.ResourcePools) != 2 {
 		t.Fatalf("resource_pools = %d, want 2", len(cfg.ResourcePools))
 	}
-	if dialog := cfg.ResourcePools["dialog"]; dialog.RequestsPerMinute != 20 || dialog.Burst != 2 || dialog.MaxConcurrent != 2 {
+	dialog := cfg.ResourcePools["dialog"]
+	if dialog.RequestsPerMinute != 20 || dialog.Burst != 2 || dialog.MaxConcurrent != 2 {
 		t.Errorf("resource_pools.dialog = %+v, want 20/2/2", dialog)
+	}
+	if dialog.MaxQueueSize == nil || *dialog.MaxQueueSize != 8 {
+		t.Errorf("resource_pools.dialog.max_queue_size = %v, want 8", dialog.MaxQueueSize)
+	}
+	if dialog.MaxWaitSeconds == nil || *dialog.MaxWaitSeconds != 5 {
+		t.Errorf("resource_pools.dialog.max_wait_seconds = %v, want 5", dialog.MaxWaitSeconds)
+	}
+	if dialog.resolvedQueueSize() != 8 || dialog.resolvedMaxWaitSeconds() != 5 {
+		t.Errorf("dialog resolved queue settings = %d/%d, want 8/5", dialog.resolvedQueueSize(), dialog.resolvedMaxWaitSeconds())
 	}
 	if batch := cfg.ResourcePools["batch"]; batch.RequestsPerMinute != 0 || batch.Burst != 0 || batch.MaxConcurrent != 0 {
 		t.Errorf("resource_pools.batch = %+v, want the unlimited 0/0/0", batch)
@@ -118,6 +128,12 @@ func TestLoadConfigInvalid(t *testing.T) {
 		{"fractional requests_per_minute", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[` + goodRoute + `],"resource_pools":{"dialog":{"requests_per_minute":1.5,"burst":2,"max_concurrent":2}}}`},
 		{"pool entry not an object", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[` + goodRoute + `],"resource_pools":{"dialog":5}}`},
 		{"unknown field in pool", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[` + goodRoute + `],"resource_pools":{"dialog":{"requests_per_minute":60,"burst":2,"max_concurrent":2,"extra":1}}}`},
+		{"negative max_queue_size", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[` + goodRoute + `],"resource_pools":{"dialog":{"requests_per_minute":60,"burst":2,"max_concurrent":2,"max_queue_size":-1}}}`},
+		{"max_wait_seconds zero", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[` + goodRoute + `],"resource_pools":{"dialog":{"requests_per_minute":60,"burst":2,"max_concurrent":2,"max_wait_seconds":0}}}`},
+		{"max_wait_seconds negative", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[` + goodRoute + `],"resource_pools":{"dialog":{"requests_per_minute":60,"burst":2,"max_concurrent":2,"max_wait_seconds":-5}}}`},
+		{"fractional max_queue_size", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[` + goodRoute + `],"resource_pools":{"dialog":{"requests_per_minute":60,"burst":2,"max_concurrent":2,"max_queue_size":1.5}}}`},
+		{"max_wait_seconds not a number", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[` + goodRoute + `],"resource_pools":{"dialog":{"requests_per_minute":60,"burst":2,"max_concurrent":2,"max_wait_seconds":"30"}}}`},
+		{"max_queue_size not a number", `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[` + goodRoute + `],"resource_pools":{"dialog":{"requests_per_minute":60,"burst":2,"max_concurrent":2,"max_queue_size":true}}}`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -314,5 +330,33 @@ func TestExampleConfigIsValid(t *testing.T) {
 	}
 	if _, err := loadKeyStore(cfg.keysPath); err != nil {
 		t.Errorf("the referenced example key store must be valid: %v", err)
+	}
+}
+
+// TestPoolQueueDefaults verifies the queue setting defaults: missing
+// max_queue_size and max_wait_seconds resolve to 32 and 30, while
+// explicit values (including max_queue_size 0, which disables queueing)
+// are kept as configured.
+func TestPoolQueueDefaults(t *testing.T) {
+	const goodRoute = `{"prefix":"/api","upstream":"http://127.0.0.1:8888","strip_prefix":false,"required_privilege":"service.test"}`
+	path := writeConfigFile(t, `{"listen":"127.0.0.1:8080","keys_file":"keys.json","routes":[`+goodRoute+`],"resource_pools":{"plain":{"requests_per_minute":60,"burst":2,"max_concurrent":2},"disabled":{"requests_per_minute":0,"burst":0,"max_concurrent":1,"max_queue_size":0},"custom":{"requests_per_minute":0,"burst":0,"max_concurrent":1,"max_queue_size":4,"max_wait_seconds":7}}}`)
+	cfg, err := loadConfig(path)
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	plain := cfg.ResourcePools["plain"]
+	if plain.resolvedQueueSize() != defaultPoolQueueSize || plain.resolvedMaxWaitSeconds() != defaultPoolMaxWaitSeconds {
+		t.Errorf("plain pool resolved = %d/%d, want defaults %d/%d", plain.resolvedQueueSize(), plain.resolvedMaxWaitSeconds(), defaultPoolQueueSize, defaultPoolMaxWaitSeconds)
+	}
+	disabled := cfg.ResourcePools["disabled"]
+	if disabled.resolvedQueueSize() != 0 {
+		t.Errorf("disabled pool queue size = %d, want 0 (queueing disabled)", disabled.resolvedQueueSize())
+	}
+	custom := cfg.ResourcePools["custom"]
+	if custom.resolvedQueueSize() != 4 || custom.resolvedMaxWaitSeconds() != 7 {
+		t.Errorf("custom pool resolved = %d/%d, want 4/7", custom.resolvedQueueSize(), custom.resolvedMaxWaitSeconds())
+	}
+	if cap := poolIdentityQueueCap(custom.resolvedQueueSize()); cap != 2 {
+		t.Errorf("derived identity cap = %d, want 2 (half of 4, rounded up)", cap)
 	}
 }

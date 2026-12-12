@@ -44,6 +44,16 @@ type ResourcePoolConfig struct {
 	RequestsPerMinute int `json:"requests_per_minute"`
 	Burst             int `json:"burst"`
 	MaxConcurrent     int `json:"max_concurrent"`
+	// MaxQueueSize is the hard upper bound of waiting requests per
+	// pool; 0 disables queueing (saturated pools answer 429 immediately)
+	// and a missing field means the default. The per-identity queue cap
+	// is derived from it (half of the queue size, rounded up).
+	MaxQueueSize *int `json:"max_queue_size"`
+	// MaxWaitSeconds bounds how long a request may wait in the queue
+	// before it is removed and answered with 429; it must be positive
+	// and a missing field means the default. The bound covers the queue
+	// only, never the upstream processing that follows.
+	MaxWaitSeconds *int `json:"max_wait_seconds"`
 }
 
 // Config is the layout of the JSON configuration file.
@@ -192,8 +202,40 @@ func (c *Config) validate() error {
 		if pool.MaxConcurrent < 0 {
 			return fmt.Errorf("resource_pools.%s: max_concurrent must not be negative", name)
 		}
+		if pool.MaxQueueSize != nil && *pool.MaxQueueSize < 0 {
+			return fmt.Errorf("resource_pools.%s: max_queue_size must not be negative", name)
+		}
+		if pool.MaxWaitSeconds != nil && *pool.MaxWaitSeconds <= 0 {
+			return fmt.Errorf("resource_pools.%s: max_wait_seconds must be positive", name)
+		}
 	}
 	return nil
+}
+
+// Default pool queue settings applied when the matching config field is
+// missing. defaultPoolQueueSize 0 would disable queueing, so the
+// pointer-typed config fields distinguish "missing" from "explicit".
+const (
+	defaultPoolQueueSize      = 32
+	defaultPoolMaxWaitSeconds = 30
+)
+
+// resolvedQueueSize returns the configured max_queue_size with the
+// default applied.
+func (p ResourcePoolConfig) resolvedQueueSize() int {
+	if p.MaxQueueSize != nil {
+		return *p.MaxQueueSize
+	}
+	return defaultPoolQueueSize
+}
+
+// resolvedMaxWaitSeconds returns the configured max_wait_seconds with
+// the default applied.
+func (p ResourcePoolConfig) resolvedMaxWaitSeconds() int {
+	if p.MaxWaitSeconds != nil {
+		return *p.MaxWaitSeconds
+	}
+	return defaultPoolMaxWaitSeconds
 }
 
 // validatePrefix checks that a route prefix is a clean absolute path. It

@@ -5,15 +5,16 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"sync"
 	"time"
 )
 
 // rateLimitErrorBody is the static JSON error body answered when a
-// resource pool cannot admit a request (queue full or the identity's
-// queue cap reached). Like the auth bodies it is a fixed string, so
-// writing it cannot fail (R16 pattern).
+// resource pool cannot admit a request (queue full, the identity's queue
+// cap reached, or the maximum queue wait exceeded). Like the auth
+// bodies it is a fixed string, so writing it cannot fail (R16 pattern).
 const rateLimitErrorBody = `{"error":{"message":"rate limit exceeded","type":"rate_limit_error","code":"rate_limit_exceeded"}}`
 
 // writeRateLimitError answers HTTP 429 with the static JSON error body
@@ -26,28 +27,27 @@ func writeRateLimitError(w http.ResponseWriter, retryAfter int) {
 	io.WriteString(w, rateLimitErrorBody)
 }
 
-// Queue bounds for every pool scheduler. The queue limit is the hard
-// upper bound of waiting requests per pool; the identity cap keeps a
-// single key from occupying the whole queue: one identity may queue at
-// most ceil(queueLimit/2) requests, so at least half of the queue always
-// stays available for other identities. Requests beyond either bound are
-// rejected immediately with HTTP 429. The bounds are fixed constants to
-// keep the protection simple and bounded (no quota engine).
-const (
-	poolQueueLimit = 64
-)
-
-func poolIdentityQueueCap(limit int) int {
-	return (limit + 1) / 2
+// poolIdentityQueueCap derives the per-identity queue cap from the
+// configured pool queue size: one identity may queue at most half of
+// the queue (rounded up), so at least half of the queue always stays
+// available for other identities (queue protection, task 10).
+func poolIdentityQueueCap(queueSize int) int {
+	return (queueSize + 1) / 2
 }
 
-// queueEntry is one waiting request. admitted and released are guarded
-// by the scheduler mutex; ch is buffered with capacity one so the
-// scheduler's admission signal never blocks.
+// queueEntry is one waiting request. ch carries the admission signal and
+// expired is closed when the maximum queue wait elapsed; both are
+// buffered/one-shot so the scheduler's signals never block. queued,
+// admitted and released are guarded by the scheduler mutex and make the
+// admission/timeout/cancellation outcomes mutually exclusive, so a slot
+// is never lost and never double-freed.
 type queueEntry struct {
 	identity string
-	weight   int // profile weight of the identity at enqueue time
+	ipGroup  string
 	ch       chan struct{}
+	expired  chan struct{}
+	timer    *time.Timer // one-shot wait timer; nil while not queued
+	queued   bool
 	admitted bool
 	released bool
 }
@@ -79,12 +79,45 @@ func (a *admission) release() {
 }
 
 // acquireResult is the outcome of a scheduler admission attempt: either
-// an admission (adm != nil), a rate-limit rejection (retryAfter > 0) or
-// a cancellation because the client disconnected while queued.
+// an admission (adm != nil), a rate-limit rejection (retryAfter > 0:
+// queue bound reached or maximum wait exceeded) or a cancellation
+// because the client disconnected while queued.
 type acquireResult struct {
 	adm        *admission
 	retryAfter int
 	cancelled  bool
+}
+
+// keyQueue holds every waiting request of one identity plus the
+// scheduling parameters snapshotted when the queue was created (task
+// 10a, R22: weight and fair sharing stay constant until the queue
+// drains; the next freshly created queue uses the then-current
+// parameters). The deficit credit is discarded together with the queue
+// once it drains (R19), so a reactivated identity starts without
+// historical credit.
+type keyQueue struct {
+	weight    int
+	fairShare bool
+	deficit   int
+	entries   []*queueEntry // FIFO order across the whole identity
+	ipOrder   []string      // IP groups in first-seen order (fair sharing)
+	ipPos     int           // round-robin position within ipOrder
+	ipCount   map[string]int
+}
+
+// ipGroupFor normalizes a trusted client address into its fair sharing
+// group: an IPv4 address stands for itself, an IPv6 address is
+// aggregated to its /64 prefix. An invalid address forms the empty
+// group (unit tests only; the gateway always resolves a valid address
+// before scheduling).
+func ipGroupFor(addr netip.Addr) string {
+	if !addr.IsValid() {
+		return ""
+	}
+	if addr.Is4() {
+		return addr.String()
+	}
+	return netip.PrefixFrom(addr, 64).Masked().Addr().String()
 }
 
 // poolScheduler is the per-pool capacity engine. It owns — under a
@@ -94,27 +127,40 @@ type acquireResult struct {
 // selection and slot allocation happen atomically together; there are
 // no nested locks and no capacity check outside this type.
 //
-// Admission uses deficit round robin over the waiting identities: every
-// identity accumulates deficit credit equal to its profile weight per
-// round, an admission costs one credit, and the round-robin position and
-// the remaining deficit persist across individual admission decisions.
-// Without that persistence the scheduler would degenerate into unweighted
-// round robin when tokens or slots only become available one at a time.
+// Admission is hierarchical and weighted:
+//
+//   - Level 1 (identity/key): deficit round robin over the waiting
+//     identities using the profile weight snapshotted at queue creation.
+//     The deficit credit and the round-robin position persist across
+//     individual admission decisions; without that persistence the
+//     scheduler would degenerate into unweighted round robin when
+//     tokens or slots only become available one at a time.
+//   - Level 2 (client IP, only for identities whose profile enables
+//     fair_share_per_ip): round robin between the waiting IP groups
+//     (IPv4 individually, IPv6 aggregated to /64) with FIFO inside each
+//     group. Additional IPs never raise the identity's total weight.
 //
 // The exact time until the next token becomes available is kept as a
-// time.Duration and used to arm the wake-up timer; rounding up to whole
-// seconds happens only for the Retry-After header. When waiters exist
-// and tokens are the bottleneck, a one-shot timer wakes the scheduler at
-// that exact moment; slot-driven capacity needs no timer because every
-// release admits the next waiter.
+// time.Duration and used to arm the wake-up timer; rounding to whole
+// seconds happens only for the Retry-After header. The token timer is
+// avoided while all processing slots are busy (a freed slot refreshes
+// the token state and re-evaluates the waiters), and redundant timer
+// restarts are suppressed.
 //
-// Cancellation is race-free: an entry that is admitted at the same moment
-// its client disconnects is released exactly once (admitted/released
-// flags under the mutex), so no slot is lost and none is double-freed.
+// Every waiting request carries a one-shot wait timer bounded by the
+// pool's max_wait_seconds; on expiry the entry is removed and answered
+// with 429. If an admission races the expiry, the admission wins and
+// the slot is handed back exactly once through the admission path
+// (admitted/queued flags under the mutex), so no slot is lost and none
+// is double-freed. The wait bound covers the queue only, never the
+// upstream processing that follows.
 //
-// Scheduler state lives with the routes, so key store reloads never reset
-// token, slot or queue state. The clock is injectable for deterministic
-// tests.
+// Identities and IP groups leave the scheduler as soon as their queue
+// drains (R18): maps and rings never grow with historical identities.
+//
+// Scheduler state lives with the routes, so key store reloads never
+// reset token, slot or queue state. The clock is injectable for
+// deterministic tests.
 type poolScheduler struct {
 	mu    sync.Mutex
 	now   func() time.Time
@@ -127,36 +173,36 @@ type poolScheduler struct {
 	maxConcurrent int // 0 = unlimited
 	active        int
 	// Queue state (guarded by mu).
-	queueLimit  int
-	identityCap int
-	queue       []*queueEntry
-	count       map[string]int // queued requests per identity
-	order       []string       // identities ever queued, round-robin ring
-	pos         int            // current round-robin position
-	deficits    map[string]int // DRR deficit credit per identity
-	weights     map[string]int // latest profile weight per identity
-	timer       *time.Timer    // wake-up when the next token arrives
+	queueLimit     int // hard upper bound of waiting requests; 0 disables queueing
+	identityCap    int // per-identity queue cap derived from queueLimit
+	maxWaitSeconds int // maximum queue wait; answered 429 on expiry
+	queued         int // total number of waiting entries
+	keys           map[string]*keyQueue
+	order          []string // identities with a waiting queue, round-robin ring
+	pos            int      // current round-robin position
+	timer          *time.Timer
+	timerFire      time.Time
 }
 
 // newPoolScheduler creates a scheduler for one pool. ratePerMinute 0
 // means an unlimited rate, maxConcurrent 0 unlimited concurrency; burst
-// is the token capacity and the initial fill. Callers only create
-// schedulers for pools that actually limit something (a pool with
-// requests_per_minute 0 and max_concurrent 0 is unlimited and gets no
-// scheduler).
-func newPoolScheduler(ratePerMinute, burst, maxConcurrent int, now func() time.Time) *poolScheduler {
+// is the token capacity and the initial fill; queueSize 0 disables
+// queueing entirely (saturated pools answer 429 immediately). Callers
+// only create schedulers for pools that actually limit something (a
+// pool with requests_per_minute 0 and max_concurrent 0 is unlimited and
+// gets no scheduler).
+func newPoolScheduler(ratePerMinute, burst, maxConcurrent, queueSize, maxWaitSeconds int, now func() time.Time) *poolScheduler {
 	return &poolScheduler{
-		now:           now,
-		rate:          float64(ratePerMinute) / 60.0,
-		burst:         burst,
-		tokens:        float64(burst),
-		lastTime:      now(),
-		maxConcurrent: maxConcurrent,
-		queueLimit:    poolQueueLimit,
-		identityCap:   poolIdentityQueueCap(poolQueueLimit),
-		count:         make(map[string]int),
-		deficits:      make(map[string]int),
-		weights:       make(map[string]int),
+		now:            now,
+		rate:           float64(ratePerMinute) / 60.0,
+		burst:          burst,
+		tokens:         float64(burst),
+		lastTime:       now(),
+		maxConcurrent:  maxConcurrent,
+		queueLimit:     queueSize,
+		identityCap:    poolIdentityQueueCap(queueSize),
+		maxWaitSeconds: maxWaitSeconds,
+		keys:           make(map[string]*keyQueue),
 	}
 }
 
@@ -188,7 +234,8 @@ func (s *poolScheduler) canAdmitLocked() bool {
 }
 
 // admitImmediateLocked grants capacity without queueing: one token is
-// consumed and, when concurrency limited, one slot activated.
+// consumed and, when concurrency limited, one slot activated. The
+// caller must guarantee an empty queue (R20).
 func (s *poolScheduler) admitImmediateLocked() *admission {
 	if s.rate > 0 {
 		s.tokens--
@@ -228,88 +275,154 @@ func (s *poolScheduler) retryAfterLocked() int {
 }
 
 // selectIdentityLocked picks the identity to admit next via deficit
-// round robin. When no queued identity can pay, one round of credit
-// (each identity's profile weight) is added first. The deficit counters
-// and the round-robin position persist across calls and decisions.
+// round robin over the identities with a waiting queue. When no queued
+// identity can pay, one round of credit (each identity's snapshotted
+// weight) is added first. The deficit counters and the round-robin
+// position persist across calls and decisions.
 func (s *poolScheduler) selectIdentityLocked() (string, bool) {
-	queued := 0
+	if len(s.order) == 0 {
+		return "", false
+	}
 	eligible := false
 	for _, id := range s.order {
-		if s.count[id] > 0 {
-			queued++
-			if s.deficits[id] >= 1 {
-				eligible = true
-			}
+		if k := s.keys[id]; k != nil && len(k.entries) > 0 && k.deficit >= 1 {
+			eligible = true
+			break
 		}
-	}
-	if queued == 0 {
-		return "", false
 	}
 	if !eligible {
 		for _, id := range s.order {
-			if s.count[id] > 0 {
-				s.deficits[id] += s.weights[id]
+			if k := s.keys[id]; k != nil && len(k.entries) > 0 {
+				k.deficit += k.weight
 			}
 		}
 	}
 	n := len(s.order)
 	for i := 0; i < n; i++ {
 		idx := (s.pos + i) % n
-		id := s.order[idx]
-		if s.count[id] > 0 && s.deficits[id] >= 1 {
-			s.deficits[id]--
+		k := s.keys[s.order[idx]]
+		if k != nil && len(k.entries) > 0 && k.deficit >= 1 {
+			k.deficit--
 			s.pos = (idx + 1) % n
-			return id, true
+			return s.order[idx], true
 		}
 	}
 	return "", false // unreachable while at least one identity is queued and eligible
 }
 
-// popOldestLocked removes and returns the oldest entry of an identity.
-func (s *poolScheduler) popOldestLocked(identity string) *queueEntry {
-	for i, e := range s.queue {
-		if e.identity == identity {
-			s.queue = append(s.queue[:i], s.queue[i+1:]...)
-			s.count[identity]--
-			return e
+// popNextLocked removes and returns the next entry to serve for this
+// identity: FIFO across the whole key when fair sharing is off,
+// otherwise round robin between the waiting IP groups with FIFO inside
+// each group.
+func (k *keyQueue) popNextLocked() *queueEntry {
+	if len(k.entries) == 0 {
+		return nil
+	}
+	if !k.fairShare {
+		return k.popEntryLocked(k.entries[0], "")
+	}
+	n := len(k.ipOrder)
+	for i := 0; i < n; i++ {
+		idx := (k.ipPos + i) % n
+		ip := k.ipOrder[idx]
+		if k.ipCount[ip] == 0 {
+			continue
+		}
+		for _, e := range k.entries {
+			if e.ipGroup == ip {
+				k.ipPos = (idx + 1) % n
+				return k.popEntryLocked(e, ip)
+			}
 		}
 	}
-	return nil
+	// Unreachable while entries exist and every entry belongs to a
+	// tracked group; kept as a safety net.
+	return k.popEntryLocked(k.entries[0], k.entries[0].ipGroup)
+}
+
+// popEntryLocked removes e from the entry slice and updates the IP-group
+// bookkeeping; ip is empty when no group tracking applies.
+func (k *keyQueue) popEntryLocked(e *queueEntry, ip string) *queueEntry {
+	for j, q := range k.entries {
+		if q == e {
+			k.entries = append(k.entries[:j], k.entries[j+1:]...)
+			break
+		}
+	}
+	e.queued = false
+	if ip != "" && k.fairShare {
+		k.ipCount[ip]--
+		if k.ipCount[ip] == 0 {
+			k.dropIPGroupLocked(ip)
+		}
+	}
+	return e
+}
+
+// dropIPGroupLocked removes a drained IP group from the round-robin
+// ring and keeps the position consistent (R18).
+func (k *keyQueue) dropIPGroupLocked(ip string) {
+	for idx, cur := range k.ipOrder {
+		if cur == ip {
+			k.ipOrder = append(k.ipOrder[:idx], k.ipOrder[idx+1:]...)
+			if k.ipPos > idx {
+				k.ipPos--
+			}
+			if k.ipPos >= len(k.ipOrder) {
+				k.ipPos = 0
+			}
+			return
+		}
+	}
 }
 
 // admitOneLocked admits exactly one waiting request when capacity allows
-// it, and returns the identity that was served. It is the single
-// admission primitive; admitLoopLocked applies it until no more
-// requests fit.
-func (s *poolScheduler) admitOneLocked() (string, bool) {
-	if len(s.queue) == 0 {
-		return "", false
+// it, and returns the entry that was served. It is the single admission
+// primitive; admitLoopLocked applies it until no more requests fit.
+func (s *poolScheduler) admitOneLocked() (*queueEntry, bool) {
+	if s.queued == 0 {
+		return nil, false
 	}
 	if !s.canAdmitLocked() {
-		return "", false
+		return nil, false
 	}
 	identity, ok := s.selectIdentityLocked()
 	if !ok {
-		return "", false
+		return nil, false
 	}
-	e := s.popOldestLocked(identity)
+	k := s.keys[identity]
+	e := k.popNextLocked()
 	if e == nil {
-		return "", false
+		return nil, false
 	}
+	s.queued--
 	if s.rate > 0 {
 		s.tokens--
 	}
 	if s.maxConcurrent > 0 {
 		s.active++
 	}
+	if e.timer != nil {
+		e.timer.Stop()
+		e.timer = nil
+	}
 	e.admitted = true
 	e.ch <- struct{}{}
-	return identity, true
+	// R18/R19: an emptied identity leaves no state behind, so its
+	// deficit credit is discarded and a reactivated identity starts a
+	// fresh queue.
+	if len(k.entries) == 0 {
+		s.removeIdentityLocked(identity)
+	}
+	return e, true
 }
 
 // admitLoopLocked admits waiting requests until no more fit, then
 // refreshes the token wake-up timer.
 func (s *poolScheduler) admitLoopLocked() {
+	// R21: refresh the token state before re-evaluating waiters, so a
+	// freed slot admits as soon as an accrued token allows it.
+	s.refillLocked()
 	for {
 		if _, ok := s.admitOneLocked(); !ok {
 			break
@@ -329,96 +442,202 @@ func (s *poolScheduler) releaseEntryLocked(e *queueEntry) {
 	}
 }
 
-// removeEntryLocked takes a still-waiting entry out of the queue.
-func (s *poolScheduler) removeEntryLocked(e *queueEntry) {
-	for i, q := range s.queue {
-		if q == e {
-			s.queue = append(s.queue[:i], s.queue[i+1:]...)
-			s.count[e.identity]--
+// removeIdentityLocked drops an identity whose queue just drained and
+// keeps the round-robin position consistent (R18).
+func (s *poolScheduler) removeIdentityLocked(identity string) {
+	delete(s.keys, identity)
+	for i, id := range s.order {
+		if id == identity {
+			s.order = append(s.order[:i], s.order[i+1:]...)
+			if s.pos > i {
+				s.pos--
+			}
+			if s.pos >= len(s.order) {
+				s.pos = 0
+			}
 			return
 		}
 	}
 }
 
-// armTimerLocked (re)arms the one-shot wake-up for the next token when
-// waiters exist and the token state is the bottleneck. Slot-driven
-// bottlenecks need no timer: every release admits the next waiter.
-func (s *poolScheduler) armTimerLocked() {
-	if s.timer != nil {
-		s.timer.Stop()
-		s.timer = nil
+// removeEntryLocked takes a still-waiting entry out of the queue and
+// stops its wait timer. It is a no-op when the entry already left the
+// queue (for example through the wait timeout), which keeps the
+// timeout/cancellation race harmless.
+func (s *poolScheduler) removeEntryLocked(e *queueEntry) {
+	if !e.queued {
+		return
 	}
-	if len(s.queue) == 0 || s.rate <= 0 || s.tokens >= 1 {
+	e.queued = false
+	s.queued--
+	if e.timer != nil {
+		e.timer.Stop()
+		e.timer = nil
+	}
+	k := s.keys[e.identity]
+	if k == nil {
+		return
+	}
+	for j, q := range k.entries {
+		if q == e {
+			k.entries = append(k.entries[:j], k.entries[j+1:]...)
+			break
+		}
+	}
+	if k.fairShare {
+		k.ipCount[e.ipGroup]--
+		if k.ipCount[e.ipGroup] == 0 {
+			k.dropIPGroupLocked(e.ipGroup)
+		}
+	}
+	if len(k.entries) == 0 {
+		s.removeIdentityLocked(e.identity)
+	}
+}
+
+// armTimerLocked (re)arms the one-shot wake-up for the next token when
+// waiters exist and the token state is the bottleneck. The timer is
+// avoided while all processing slots are busy (R21): a freed slot
+// refreshes the token state and re-evaluates the waiters instead.
+// Redundant restarts are suppressed: an existing wake-up that fires no
+// later than the newly computed moment is kept.
+func (s *poolScheduler) armTimerLocked() {
+	need := s.queued > 0 && s.rate > 0 && s.tokens < 1 &&
+		!(s.maxConcurrent > 0 && s.active >= s.maxConcurrent)
+	if !need {
+		if s.timer != nil {
+			s.timer.Stop()
+			s.timer = nil
+		}
 		return
 	}
 	wait := s.tokenWaitLocked()
+	fire := s.now().Add(wait)
+	if s.timer != nil && !s.timerFire.After(fire) {
+		return
+	}
+	if s.timer != nil {
+		s.timer.Stop()
+	}
+	s.timerFire = fire
 	s.timer = time.AfterFunc(wait, s.onTokenTimer)
 }
 
 // onTokenTimer wakes the scheduler when the next token became available.
 func (s *poolScheduler) onTokenTimer() {
 	s.mu.Lock()
-	s.refillLocked()
+	defer s.mu.Unlock()
+	// This timer has fired; armTimerLocked inside the admission loop
+	// decides whether a new wake-up is needed.
+	s.timer = nil
 	s.admitLoopLocked()
-	s.mu.Unlock()
 }
 
-// tryEnqueueLocked adds a waiting entry when both queue bounds allow it;
-// the caller must hold the mutex. It reports whether the entry was
+// onEntryTimeout removes a waiting request whose maximum queue wait
+// elapsed and signals its acquire. When the scheduler admitted the entry
+// at the same moment, the admission wins: the callback is a no-op and
+// the slot is handed back through the admission path exactly once.
+func (s *poolScheduler) onEntryTimeout(e *queueEntry) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e.admitted || !e.queued {
+		return
+	}
+	s.removeEntryLocked(e)
+	close(e.expired)
+}
+
+// tryEnqueueLocked adds a waiting entry when the queue limit and the
+// identity cap allow it; the caller must hold the mutex. weight and
+// fairShare are the request's current scheduling parameters: they are
+// snapshotted when the identity's queue is created and stay constant
+// until that queue drains (R22). It reports whether the entry was
 // queued.
-func (s *poolScheduler) tryEnqueueLocked(e *queueEntry) bool {
-	if s.count[e.identity] >= s.identityCap {
+func (s *poolScheduler) tryEnqueueLocked(e *queueEntry, weight int, fairShare bool) bool {
+	if s.queued >= s.queueLimit {
 		return false
 	}
-	if len(s.queue) >= s.queueLimit {
+	k := s.keys[e.identity]
+	queuedFor := 0
+	if k != nil {
+		queuedFor = len(k.entries)
+	}
+	if queuedFor >= s.identityCap {
 		return false
 	}
-	s.queue = append(s.queue, e)
-	s.count[e.identity]++
-	s.weights[e.identity] = e.weight
-	if !s.inOrder(e.identity) {
+	if k == nil {
+		k = &keyQueue{weight: weight, fairShare: fairShare, ipCount: make(map[string]int)}
+		s.keys[e.identity] = k
 		s.order = append(s.order, e.identity)
 	}
+	if k.fairShare {
+		if k.ipCount[e.ipGroup] == 0 {
+			k.ipOrder = append(k.ipOrder, e.ipGroup)
+		}
+		k.ipCount[e.ipGroup]++
+	}
+	k.entries = append(k.entries, e)
+	s.queued++
+	e.queued = true
 	return true
 }
 
-// inOrder reports whether an identity is already in the round-robin ring.
-func (s *poolScheduler) inOrder(identity string) bool {
-	for _, id := range s.order {
-		if id == identity {
-			return true
-		}
-	}
-	return false
-}
-
-// acquire tries to admit the request. When capacity is available the
-// request is admitted immediately; otherwise it waits in the pool's
-// queue until admitted, its context is cancelled, or a queue bound is
-// reached. The request context must be the inbound request context so a
-// client disconnect is observed exactly here.
-func (s *poolScheduler) acquire(ctx context.Context, identity string, weight int) acquireResult {
+// acquire tries to admit the request. Immediate admission happens only
+// while the queue is empty (R20: once requests are waiting, every
+// admission goes through the scheduler, so a new request can never jump
+// the queue); otherwise the request waits in the pool's bounded queue
+// until admitted, its context is cancelled, the maximum wait elapsed or
+// a queue bound is reached. The request context must be the inbound
+// request context so a client disconnect is observed exactly here.
+func (s *poolScheduler) acquire(ctx context.Context, identity string, weight int, fairShare bool, ip netip.Addr) acquireResult {
 	s.mu.Lock()
 	s.refillLocked()
-	if s.canAdmitLocked() {
+	if s.queued == 0 && s.canAdmitLocked() {
 		adm := s.admitImmediateLocked()
 		s.mu.Unlock()
 		return acquireResult{adm: adm}
 	}
 	// The queue bounds are checked exactly once, inside tryEnqueueLocked.
-	e := &queueEntry{identity: identity, ch: make(chan struct{}, 1), weight: weight}
-	if !s.tryEnqueueLocked(e) {
+	e := &queueEntry{
+		identity: identity,
+		ipGroup:  ipGroupFor(ip),
+		ch:       make(chan struct{}, 1),
+		expired:  make(chan struct{}),
+	}
+	if !s.tryEnqueueLocked(e, weight, fairShare) {
 		retryAfter := s.retryAfterLocked()
 		s.mu.Unlock()
 		return acquireResult{retryAfter: retryAfter}
 	}
-	s.armTimerLocked()
+	// One-shot wait timer per entry; there is no periodic cleanup
+	// worker. The bound covers the queue only, never the upstream
+	// processing that follows.
+	if s.maxWaitSeconds > 0 {
+		e.timer = time.AfterFunc(time.Duration(s.maxWaitSeconds)*time.Second, func() {
+			s.onEntryTimeout(e)
+		})
+	}
+	// Capacity may have become available since the last decision (for
+	// example through a lazy token refill); re-run the scheduler so
+	// waiters are admitted in queue order instead of stalling.
+	s.admitLoopLocked()
 	s.mu.Unlock()
 
 	select {
 	case <-e.ch:
 		// Admitted: capacity (token and slot) is already allocated.
 		return acquireResult{adm: &admission{s: s, entry: e}}
+	case <-e.expired:
+		// The maximum wait elapsed. The timer callback removed the
+		// entry only when it was not admitted; if an admission won the
+		// race the slot must still be used or released exactly once.
+		s.mu.Lock()
+		admitted := e.admitted
+		s.mu.Unlock()
+		if admitted {
+			return acquireResult{adm: &admission{s: s, entry: e}}
+		}
+		return acquireResult{retryAfter: s.maxWaitSeconds}
 	case <-ctx.Done():
 		// The client disconnected. If the scheduler admitted this entry
 		// at the same moment, its slot must be handed back exactly once;
