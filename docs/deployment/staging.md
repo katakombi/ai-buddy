@@ -1,8 +1,9 @@
 <!-- pi-language: de -->
 # Staging-Umgebung — Ressourcenplan und Stand
 
-Stand: 2026-12-12 (Task 14.0, aktualisiert in Task 14a). Begleitdokumente:
-`production-baseline.md` (Produktionszustand), `backup-restore.md` (Sicherung).
+Stand: 2026-12-12 (Task 14.0, aktualisiert in Task 14a/14b). Begleitdokumente:
+`production-baseline.md` (Produktionszustand), `backup-restore.md` (Sicherung),
+`staging-gateway-adapter.md` (Gateway-Adapter-Integration, Task 14b).
 
 Leitsatz: **Produktion bleibt unangetastet.** Alle Staging-Komponenten laufen in
 eigenen Verzeichnissen, eigenen Ports, eigenen Key-Stores und eigenen
