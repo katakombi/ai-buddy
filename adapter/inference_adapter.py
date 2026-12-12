@@ -1,0 +1,659 @@
+#!/usr/bin/env python3
+"""Minimal inference adapter for the AI-Buddy production path (task 14a).
+
+A lean, stdlib-only sibling of the existing hyoai-serve.py proxy. It speaks
+the OpenAI-compatible LLM surface that HyoAI needs and forwards it to a
+gewell/llama.cpp-style upstream, adding only the compatibility logic that
+production V1 actually requires:
+
+  - GET  /props                 llama.cpp-style capability answer (model info)
+  - GET  /v1/models             model list (forwarded to the upstream)
+  - POST /v1/chat/completions   chat with max_tokens normalisation, optional
+                                server-side system-prompt injection, KV-budget
+                                retry with a smaller cap, and SSE streaming
+  - POST /v1/completions        same treatment as chat completions
+  - GET  /healthz               simple health probe (public, non-sensitive)
+
+What this adapter deliberately does NOT do (those jobs belong to the gateway
+or stay out of production V1): no API-key store or validation, no rate
+limiting, no resource pool / fair sharing, no user management, no WebUI
+serving, no ASR/TTS/image generation, no tool orchestration. The HyoAI clock
+("current_time") tool runs entirely in the browser; this adapter only passes
+the OpenAI tool-calling fields through untouched.
+
+Trust boundary (task 14a):
+  The gateway may attach internal authorization headers (X-AI-Buddy-Principal,
+  X-AI-Buddy-Privileges, X-AI-Buddy-Request-ID, X-AI-Buddy-Client-IP). This
+  adapter trusts them ONLY when the request originates from the explicitly
+  configured --trusted-gateway address. On protected endpoints a missing,
+  ambiguous or invalid principal is rejected. The internal headers and the
+  client's own credentials are NEVER forwarded to the upstream.
+
+Resource discipline:
+  single-threaded-per-request ThreadingHTTPServer with daemon threads, bounded
+  upstream and request timeouts, a request body size cap, and the upstream
+  connection is closed after every request so nothing leaks.
+"""
+
+import argparse
+import http.client
+import http.server
+import json
+import os
+import re
+import signal
+import socket
+import sys
+import time
+import urllib.parse
+
+# ---------------------------------------------------------------------------
+# constants
+# ---------------------------------------------------------------------------
+
+# Headers that must not cross a proxy boundary (RFC 7230).
+HOP_BY_HOP = {
+    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+    "te", "trailers", "transfer-encoding", "upgrade",
+}
+
+# Internal gateway authorization headers: trusted only from the gateway, never
+# forwarded upstream.
+INTERNAL_PREFIX = "x-ai-buddy-"
+
+# Client credentials are consumed at the edge; they are never passed to the
+# (unauthenticated, loopback) upstream either.
+STRIP_UPSTREAM_HEADERS = {"authorization", "x-api-key", "cookie"}
+
+# gewell KV-capacity derivation (gemma4-31b-g32 with fp8 KV, verified against
+# the gewell startup event): kv 2048 MiB -> 64,512 tokens, 4096 MiB -> 146,432
+# tokens per request. The per-request sliding-window ring is reserved out of
+# the same pool, so the usable horizon is (pool - ring) / bytes_per_token,
+# floored to whole 256-token global pages.
+LOCAL_RING_BYTES = 50 * 16 * 1024 * 2 * 272   # 425 MiB per execution (fp8)
+GLOBAL_BYTES_PER_TOKEN = 26_240               # 10 full layers, 4 heads, fp8 rows
+GLOBAL_PAGE_TOKENS = 256
+CAPACITY_METRIC = "gewell:kv_cache_capacity_bytes"
+
+ERROR_JSON = "application/json; charset=utf-8"
+
+
+def log(message):
+    sys.stderr.write("%s %s\n" % (time.strftime("%H:%M:%S"), message))
+    sys.stderr.flush()
+
+
+def error_body(message, code="invalid_request_error", err_type=None):
+    return json.dumps({"error": {"message": message, "type": err_type or "invalid_request_error",
+                                 "code": code}}).encode()
+
+
+# ---------------------------------------------------------------------------
+# token-limit logic (carried over from the production proxy)
+# ---------------------------------------------------------------------------
+
+def normalize_max_tokens(body, default):
+    """Fill in the output cap a request leaves out.
+
+    HyoAI only sends max_tokens when the user filled the field, and its
+    "unlimited" entry is -1, which gewell rejects (1..context). gewell itself
+    defaults to 256 tokens, which cuts answers off silently. Returns
+    (body, cap) where cap is 0 when nothing was changed.
+    """
+    if not body:
+        return body, 0
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        return body, 0
+    if not isinstance(payload, dict):
+        return body, 0
+    current = payload.get("max_tokens")
+    if isinstance(current, int) and current > 0:
+        return body, 0
+    payload["max_tokens"] = default
+    return json.dumps(payload).encode(), default
+
+
+def budget_error(resp_body):
+    """True when gewell refused because prompt plus output exceed the KV budget."""
+    return b"exceed the configured GPU KV capacity" in resp_body or b"budget" in resp_body
+
+
+# ---------------------------------------------------------------------------
+# upstream connection
+# ---------------------------------------------------------------------------
+
+class Upstream:
+    """A gewell/llama.cpp-style upstream with bounded timeouts."""
+
+    def __init__(self, host, port, timeout):
+        self.host = host
+        self.port = port
+        self.timeout = timeout
+
+    def exchange(self, method, rest, headers, body):
+        """Open one upstream request; returns (conn, response).
+
+        The caller must close conn. A bounded socket timeout applies to the
+        connect, the response headers and every body read, so a stuck upstream
+        cannot pin a worker thread forever; normal SSE token streams emit far
+        more often than the timeout and are never cut off.
+        """
+        conn = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
+        conn.putrequest(method, rest, skip_host=False)
+        for name, value in headers.items():
+            if name.lower() in HOP_BY_HOP or name.lower() == "host":
+                continue
+            conn.putheader(name, value)
+        conn.putheader("connection", "close")
+        conn.endheaders(body)
+        return conn, conn.getresponse()
+
+
+def fetch_capacity(upstream, timeout=None):
+    """Read the GPU KV pool size from gewell's own /metrics output."""
+    eff = timeout if timeout is not None else upstream.timeout
+    conn, resp = upstream.exchange("GET", "/metrics", {"accept": "text/plain"}, None)
+    try:
+        conn.timeout = eff
+        body = resp.read().decode("utf-8", "replace")
+    finally:
+        conn.close()
+    pattern = re.compile(r'^%s\{[^}]*tier="gpu"[^}]*\}\s+([0-9.]+)' % re.escape(CAPACITY_METRIC),
+                         re.MULTILINE)
+    match = pattern.search(body)
+    return int(float(match.group(1))) if match else None
+
+
+def derive_context_tokens(upstream):
+    """Context horizon of one request, taken from the live KV pool size."""
+    try:
+        capacity = fetch_capacity(upstream)
+    except (OSError, ValueError):
+        return None
+    if not capacity:
+        return None
+    usable = capacity - LOCAL_RING_BYTES
+    if usable <= 0:
+        return 0
+    return (usable // GLOBAL_BYTES_PER_TOKEN) // GLOBAL_PAGE_TOKENS * GLOBAL_PAGE_TOKENS
+
+
+# ---------------------------------------------------------------------------
+# model information (llama.cpp-style /props)
+# ---------------------------------------------------------------------------
+
+class Props:
+    """Answers GET /props so HyoAI reads real capabilities (context size,
+    modalities, tool support) from the server that is actually running instead
+    of trusting a static config entry. Cached for props_ttl seconds."""
+
+    def __init__(self, upstream, options):
+        self.upstream = upstream
+        self.options = options
+        self.cached = None
+        self.fetched_at = 0.0
+
+    def model_alias(self):
+        conn, resp = self.upstream.exchange("GET", "/v1/models", {"accept": "application/json"}, None)
+        try:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+        finally:
+            conn.close()
+        rows = data.get("data") or []
+        return rows[0]["id"] if rows and isinstance(rows[0], dict) else self.options.model
+
+    def snapshot(self):
+        if self.cached and time.time() - self.fetched_at < self.options.props_ttl:
+            return self.cached
+        n_ctx = self.options.ctx or derive_context_tokens(self.upstream) or self.options.ctx_fallback
+        try:
+            alias = self.model_alias()
+        except (OSError, ValueError):
+            alias = self.options.model
+        body = {
+            "model_path": self.options.model_path,
+            "model_alias": alias,
+            "total_slots": self.options.slots,
+            "build_info": self.options.build_info,
+            "default_generation_settings": {"n_ctx": int(n_ctx)},
+            "chat_template_caps": {"supports_tool_calls": bool(self.options.tools)},
+            "modalities": {"vision": bool(self.options.vision), "audio": bool(self.options.audio)},
+        }
+        self.cached = body
+        self.fetched_at = time.time()
+        return body
+
+
+# ---------------------------------------------------------------------------
+# system-prompt injection (carried over from the production proxy)
+# ---------------------------------------------------------------------------
+
+def load_system_prompt(text):
+    """Resolve --system-prompt: inline text, @file reference, or empty."""
+    if not text:
+        return ""
+    if text.startswith("@"):
+        try:
+            with open(text[1:], "r", encoding="utf-8") as handle:
+                return handle.read().strip()
+        except OSError as exc:
+            sys.exit("cannot read --system-prompt file: %s" % exc)
+    return text.strip()
+
+
+def inject_system_prompt(body, prompt, only_if_absent=False):
+    """Prepend prompt as a system message to a chat request body.
+
+    Returns (body_bytes, action) with action one of "injected", "kept", "none".
+    The prompt is placed first and kept byte-identical so it stays inside the
+    upstream's prefix-cache hit region; a conversation's own system prompt is
+    kept right after it. A history that already carries the prompt is left alone.
+    """
+    if not body or not prompt:
+        return body, "none"
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return body, "none"
+    messages = payload.get("messages")
+    if not isinstance(messages, list):
+        return body, "none"
+    first = messages[0] if messages else None
+    if isinstance(first, dict) and first.get("role") == "system":
+        if first.get("content") == prompt:
+            return body, "kept"
+        if only_if_absent:
+            return body, "kept"
+    payload["messages"] = [{"role": "system", "content": prompt}] + messages
+    return json.dumps(payload).encode(), "injected"
+
+
+# ---------------------------------------------------------------------------
+# trust boundary
+# ---------------------------------------------------------------------------
+
+class TrustDecision:
+    __slots__ = ("trusted", "principal", "reason")
+
+    def __init__(self, trusted, principal, reason):
+        self.trusted = trusted
+        self.principal = principal
+        self.reason = reason
+
+
+def evaluate_trust(headers, client_ip, trusted_gateway, required_privilege):
+    """Decide whether a request carries valid internal authorization.
+
+    The internal X-AI-Buddy-* headers are trusted only when the request source
+    is the configured gateway address. A missing, ambiguous (duplicated) or
+    empty principal is invalid; when a privilege is required it must be present
+    in X-AI-Buddy-Privileges.
+    """
+    if not trusted_gateway:
+        return TrustDecision(False, None, "no trusted gateway configured")
+    if client_ip != trusted_gateway:
+        return TrustDecision(False, None, "source not the trusted gateway")
+
+    principals = [v for k, v in headers.items() if k.lower() == "x-ai-buddy-principal"]
+    if len(principals) == 0:
+        return TrustDecision(False, None, "missing principal")
+    if len(principals) > 1:
+        return TrustDecision(False, None, "ambiguous principal")
+    principal = principals[0].strip()
+    if not principal:
+        return TrustDecision(False, None, "empty principal")
+
+    if required_privilege:
+        priv_values = [v for k, v in headers.items() if k.lower() == "x-ai-buddy-privileges"]
+        if not priv_values:
+            return TrustDecision(False, principal, "missing privileges")
+        granted = set()
+        for value in priv_values:
+            for part in re.split(r"[,\s]+", value):
+                part = part.strip()
+                if part:
+                    granted.add(part)
+        if required_privilege not in granted:
+            return TrustDecision(False, principal, "missing privilege %s" % required_privilege)
+
+    return TrustDecision(True, principal, "ok")
+
+
+# ---------------------------------------------------------------------------
+# request handler
+# ---------------------------------------------------------------------------
+
+def make_handler(options, upstream, props, system_prompt_text):
+    prefix = options.prefix.rstrip("/")
+    max_body = options.max_body_bytes
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):
+            # request lines only; never headers, bodies or credentials
+            sys.stderr.write("%s %s\n" % (time.strftime("%H:%M:%S"), fmt % args))
+
+        # ---------- helpers ----------
+
+        def _client_ip(self):
+            return self.client_address[0]
+
+        def _respond(self, status, body, ctype=ERROR_JSON, extra=None):
+            self.send_response(status)
+            self.send_header("content-type", ctype)
+            self.send_header("content-length", str(len(body)))
+            self.send_header("cache-control", "no-store")
+            for name, value in (extra or {}).items():
+                self.send_header(name, value)
+            self.end_headers()
+            if self.command != "HEAD" and body:
+                try:
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+        def _read_body(self):
+            """Read the request body, enforcing the size cap. Returns None and
+            sends 413 when the body is too large."""
+            length = self.headers.get("content-length")
+            try:
+                length_int = int(length) if length else 0
+            except ValueError:
+                length_int = 0
+            if length_int > max_body:
+                self._respond(413, error_body("request body too large", "request_too_large"))
+                return None
+            return self.rfile.read(length_int) if length_int else None
+
+        def _strip_internal_headers(self, headers):
+            """Drop hop-by-hop, internal authorization and client-credential
+            headers so nothing sensitive crosses to the upstream."""
+            out = {}
+            for name, value in headers.items():
+                low = name.lower()
+                if low in HOP_BY_HOP or low in STRIP_UPSTREAM_HEADERS or low.startswith(INTERNAL_PREFIX):
+                    continue
+                out[name] = value
+            return out
+
+        # ---------- routing ----------
+
+        def _route(self):
+            # bound the whole request so a stuck client cannot pin a thread
+            try:
+                self.connection.settimeout(options.request_timeout)
+            except OSError:
+                pass
+            path = self.path.split("?", 1)[0]
+            if prefix and path.startswith(prefix + "/"):
+                rest = path[len(prefix):] or "/"
+            elif prefix and path == prefix:
+                rest = "/"
+            else:
+                rest = path
+
+            if rest == "/healthz" or rest == "/":
+                self._respond(200, json.dumps({"status": "ok", "service": "inference-adapter"}).encode(),
+                              ERROR_JSON)
+                return
+            if rest.rstrip("/") not in ("/props", "/v1/models", "/v1/chat/completions", "/v1/completions"):
+                self._respond(404, error_body("not found", "invalid_request_error"))
+                return
+
+            # protected endpoint: require valid internal authorization
+            decision = evaluate_trust(self.headers, self._client_ip(),
+                                      options.trusted_gateway, options.required_privilege)
+            if not decision.trusted:
+                # a valid principal without the required privilege is forbidden
+                # (403); anything else lacks valid authorization (401)
+                status = 403 if decision.reason.startswith("missing privilege") else 401
+                self._respond(status, error_body("unauthorized: %s" % decision.reason, "invalid_api_key"),
+                              extra={"www-authenticate": 'Bearer realm="ai-buddy-adapter"'})
+                log("rejected %s %s from %s: %s" % (self.command, rest, self._client_ip(), decision.reason))
+                return
+
+            self._inference(rest, decision)
+
+        # ---------- inference ----------
+
+        def _inference(self, rest, decision):
+            started = time.monotonic()
+            # only completion requests carry a body; GET endpoints must not block
+            # on a (possibly malformed or absent) content-length
+            if self.command == "POST":
+                body = self._read_body()
+                if body is None and self.headers.get("content-length"):
+                    return  # 413 already sent
+            else:
+                body = None
+
+            # /props is answered locally (model info); /v1/models and the
+            # completion endpoints are forwarded to the upstream
+            if self.command in ("GET", "HEAD") and rest.rstrip("/") == "/props":
+                payload = json.dumps(props.snapshot()).encode()
+                self._respond(200, payload, ERROR_JSON)
+                return
+
+            is_models = rest.rstrip("/") == "/v1/models"
+            is_completions = "/completions" in rest
+            if is_models:
+                if self.command not in ("GET", "HEAD"):
+                    self._respond(405, error_body("method not allowed", "invalid_request_error"),
+                                  extra={"allow": "GET, HEAD"})
+                    return
+            elif is_completions:
+                if self.command != "POST":
+                    self._respond(405, error_body("method not allowed", "invalid_request_error"),
+                                  extra={"allow": "POST"})
+                    return
+            else:
+                self._respond(404, error_body("not found", "invalid_request_error"))
+                return
+
+            injected_cap = 0
+            if is_completions and options.max_tokens:
+                body, injected_cap = normalize_max_tokens(body, options.max_tokens)
+
+            system_action = "none"
+            if "/chat/completions" in rest and system_prompt_text:
+                body, system_action = inject_system_prompt(body, system_prompt_text,
+                                                           options.system_prompt_if_absent)
+
+            try:
+                conn, resp = self._upstream_try(rest, body, injected_cap)
+            except socket.timeout:
+                self._respond(504, error_body("upstream timeout", "gateway_timeout"),
+                              extra={})
+                log("upstream timeout for %s %s" % (self.command, rest))
+                return
+            except OSError as exc:
+                self._respond(502, ("upstream unavailable: %s" % exc).encode(), "text/plain; charset=utf-8")
+                return
+
+            self.send_response(resp.status)
+            for name, value in resp.getheaders():
+                if name.lower() in HOP_BY_HOP or name.lower() in ("server", "content-length"):
+                    continue
+                self.send_header(name, value)
+            if getattr(self, "_injected_cap", 0):
+                self.send_header("x-adapter-max-tokens", "%d (injected)" % self._injected_cap)
+            if system_action != "none":
+                self.send_header("x-adapter-system-prompt", "%s (%d chars)" % (system_action, len(system_prompt_text)))
+            if decision.principal:
+                self.send_header("x-adapter-principal", decision.principal)
+            declared = resp.headers.get("content-length")
+            try:
+                if declared is not None and declared.isdigit():
+                    self.send_header("content-length", declared)
+                    self.end_headers()
+                    remaining = int(declared)
+                    while remaining > 0:
+                        chunk = resp.read(min(65536, remaining))
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        remaining -= len(chunk)
+                else:
+                    # server-sent events: forward line by line as they arrive,
+                    # chunked, with no extra pacing or buffering (task 14a)
+                    self.send_header("transfer-encoding", "chunked")
+                    self.end_headers()
+                    while True:
+                        line = resp.readline()
+                        if not line:
+                            break
+                        self.wfile.write(b"%x\r\n" % len(line) + line + b"\r\n")
+                        self.wfile.flush()
+                    self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                # client went away: stop reading the upstream and let it see the
+                # closed connection (cancellation propagation)
+                log("client cancelled %s %s" % (self.command, rest))
+            finally:
+                if conn is not None:
+                    conn.close()
+            log("%s %s principal=%s status=%d %dms"
+                % (self.command, rest, decision.principal, resp.status,
+                   int((time.monotonic() - started) * 1000)))
+
+        def _upstream_try(self, rest, body, injected_cap):
+            """Ask upstream; when only the injected cap caused a KV-budget refusal,
+            retry the same request with a smaller cap (the prefix cache makes the
+            second prefill cheap). A 400 the client asked for is passed through."""
+            current = body
+            caps = [injected_cap] + ([max(injected_cap // 4, 256), 256] if injected_cap else [])
+            conn = resp = None
+            for index, cap in enumerate(caps):
+                if index:
+                    payload = json.loads(current)
+                    payload["max_tokens"] = cap
+                    current = json.dumps(payload).encode()
+                # set exactly one Content-Length: drop every client-supplied one
+                # (header case varies) and use the length of the body actually
+                # sent, which differs from the client's when a cap was injected
+                headers = {k: v for k, v in self._strip_internal_headers(dict(self.headers)).items()
+                           if k.lower() != "content-length"}
+                headers["content-length"] = str(len(current)) if current is not None else "0"
+                conn, resp = upstream.exchange(self.command, rest, headers, current)
+                if resp.status != 400 or not injected_cap or cap == caps[-1]:
+                    self._injected_cap = cap
+                    return conn, resp
+                refused = resp.read()
+                conn.close()
+                if not budget_error(refused):
+                    self._injected_cap = cap
+
+                    class Refusal:
+                        status, reason = 400, "Bad Request"
+
+                        @staticmethod
+                        def getheaders():
+                            return [("content-type", "application/json")]
+
+                        @staticmethod
+                        def read():
+                            return refused
+                    return None, Refusal()
+            return conn, resp
+
+        def do_GET(self):
+            self._route()
+
+        def do_HEAD(self):
+            self._route()
+
+        def do_POST(self):
+            self._route()
+
+        def do_PUT(self):
+            self._route()
+
+        def do_DELETE(self):
+            self._route()
+
+        def do_OPTIONS(self):
+            self._route()
+
+    return Handler
+
+
+# ---------------------------------------------------------------------------
+# entry point
+# ---------------------------------------------------------------------------
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description="AI-Buddy minimal inference adapter (task 14a)")
+    parser.add_argument("--listen-host", default="127.0.0.1",
+                        help="bind address; keep on loopback unless a trusted gateway is configured")
+    parser.add_argument("--listen-port", type=int, default=8886)
+    parser.add_argument("--upstream-host", default="127.0.0.1")
+    parser.add_argument("--upstream-port", type=int, default=8889)
+    parser.add_argument("--prefix", default="/llm",
+                        help="gateway route prefix to strip; both prefixed and bare paths are accepted")
+    parser.add_argument("--trusted-gateway", default="",
+                        help="source IP whose X-AI-Buddy-* headers are trusted; empty = protected endpoints reject all")
+    parser.add_argument("--required-privilege", default="",
+                        help="privilege that must be present in X-AI-Buddy-Privileges (empty = not required)")
+    parser.add_argument("--max-tokens", type=int, default=2048,
+                        help="output cap injected when the request has none (0: never inject)")
+    parser.add_argument("--ctx", type=int, default=0,
+                        help="context tokens to report in /props (0: derive from the upstream /metrics)")
+    parser.add_argument("--ctx-fallback", type=int, default=65536,
+                        help="context tokens to report when the upstream cannot be asked")
+    parser.add_argument("--slots", type=int, default=1, help="max-batch reported as total_slots")
+    parser.add_argument("--model", default="gemma-4-31b-g32", help="model id reported as alias")
+    parser.add_argument("--model-path", default="/home/holu/models/gewell/gemma4-31b-g32",
+                        help="model path reported in /props")
+    parser.add_argument("--build-info", default="gewell (see build/gewell --version)")
+    parser.add_argument("--vision", action="store_true", default=True)
+    parser.add_argument("--no-vision", dest="vision", action="store_false")
+    parser.add_argument("--audio", action="store_true", default=False)
+    parser.add_argument("--tools", action="store_true", default=True)
+    parser.add_argument("--no-tools", dest="tools", action="store_false")
+    parser.add_argument("--system-prompt", default="",
+                        help="inject this prompt server-side, inline or @file")
+    parser.add_argument("--system-prompt-if-absent", action="store_true",
+                        help="leave a conversation's own system prompt alone")
+    parser.add_argument("--props-ttl", type=float, default=15.0)
+    parser.add_argument("--upstream-timeout", type=float, default=120.0,
+                        help="bounded socket timeout for upstream connect/response/body reads")
+    parser.add_argument("--request-timeout", type=float, default=300.0,
+                        help="bounded per-request timeout on the listen side")
+    parser.add_argument("--max-body-bytes", type=int, default=32 * 1024 * 1024)
+    return parser.parse_args(argv)
+
+
+class AdapterServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def main(argv=None):
+    options = parse_args(argv)
+    upstream = Upstream(options.upstream_host, options.upstream_port, options.upstream_timeout)
+    props = Props(upstream, options)
+    system_prompt_text = load_system_prompt(options.system_prompt)
+    handler = make_handler(options, upstream, props, system_prompt_text)
+    server = AdapterServer((options.listen_host, options.listen_port), handler)
+
+    def shutdown(_signum, _frame):
+        log("signal received, shutting down")
+        # shutdown() must not run inside the signal handler's thread
+        import threading
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, shutdown)
+    signal.signal(signal.SIGINT, shutdown)
+    log("inference adapter listening on %s:%d (upstream %s:%d, trusted-gateway=%r)"
+        % (options.listen_host, options.listen_port, options.upstream_host, options.upstream_port,
+           options.trusted_gateway))
+    server.serve_forever()
+    server.server_close()
+
+
+if __name__ == "__main__":
+    main()

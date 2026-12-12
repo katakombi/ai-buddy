@@ -1,14 +1,16 @@
 <!-- pi-language: de -->
 # Staging-Umgebung — Ressourcenplan und Stand
 
-Stand: 2026-12-12 (Task 14.0). Begleitdokumente: `production-baseline.md`
-(Produktionszustand), `backup-restore.md` (Sicherung).
+Stand: 2026-12-12 (Task 14.0, aktualisiert in Task 14a). Begleitdokumente:
+`production-baseline.md` (Produktionszustand), `backup-restore.md` (Sicherung).
 
 Leitsatz: **Produktion bleibt unangetastet.** Alle Staging-Komponenten laufen in
 eigenen Verzeichnissen, eigenen Ports, eigenen Key-Stores und eigenen
 Service-Namen. Noch sind auf Staging **nur** die Staging-Subdomain und ihr
 minimales Backend aktiv — Gateway und Inferenz-Adapter sind geplant, aber
-bewusst **nicht installiert**.
+bewusst **nicht installiert**. Der Minimal-Inferenzadapter wurde in Task 14a
+auf gpu25 (loopback, temporär) validiert; der Prozess wurde danach beendet, es
+besteht kein dauerhafter Dienst und kein Autostart.
 
 ---
 
@@ -56,7 +58,7 @@ Produktion `ai.kombrink.page` weiterhin 200.
 |---|---|---|---|
 | Uberspace HTTP-Backend | bestehend (`ai.kombrink.page → 8888`) | **8887** (`ai-dev.kombrink.page`) | 8887 aktiv seit 2026-12-12 |
 | Flint 2 Gateway | nicht vorhanden | **9100** | geplant, Port frei, kein Dienst installiert |
-| KI-VM Inferenz-Adapter | bestehender Proxy (`gpu25:8888`) | **8886** | geplant, Port frei, kein Dienst installiert |
+| KI-VM Inferenz-Adapter | bestehender Proxy (`gpu25:8888`) | **8886** | Task 14a validiert (2026-12-12); Port wieder frei, kein dauerhafter Dienst |
 | Gewell | 8889 (loopback) | später gemeinsam genutzt | unverändert |
 | Transport | autossh (gpu25 → diphda) | später WireGuard | WG Flint 2 ↔ diphda existiert bereits (siehe baseline §4.3) |
 
@@ -74,7 +76,16 @@ Produktion `ai.kombrink.page` weiterhin 200.
 | Service-Name | `ai-buddy-staging` (Cron-Watchdog) |
 | Build-Artefakte | keine (reines Python, kein Build-Schritt) |
 
-### gpu25 — geplant (noch nichts installiert)
+### gpu25 — Task 14a validiert, kein dauerhafter Dienst
+
+**Status (Task 14a, 2026-12-12):** Der Minimal-Inferenzadapter (`adapter/inference_adapter.py`,
+Repo-Develop-Branch) wurde auf gpu25 als Benutzers `holu` unter `~/ai-buddy-staging/`
+(loopback `127.0.0.1:8886`, separates Config-/Log-Verzeichnis) validiert: erst
+isolierte Mock-Tests, dann wenige kurze Anfragen gegen das live laufende Gewell
+(Chat, SSE, `/props`, `/v1/models`, Vertrauensgrenze) — der Produktionsmonitor
+zeigte keine Zustandswechsel. Danach wurde der Adapter-Prozess beendet; kein
+Autostart, kein dauerhafter Dienst, Port 8886 wieder frei. Details: `adapter/README.md`.
+
 | Ressource | Pfad/Name (geplant) |
 |---|---|
 | Staging-Wurzel | `~/ai-buddy-staging/` mit `app/`, `config/`, `logs/`, `build/` |
@@ -146,7 +157,9 @@ neuen Eintrag + `mtime`-Reload (kein Neustart nötig).
 
 ## 7. Bewusst nicht Bestandteil von Task 14.0
 
-- Inferenz-Adapter auf gpu25:8886 (kein Dienst installiert)
+- Dauerhafter Inferenz-Adapter-Dienst auf gpu25:8886 (Task 14a hat den Adapter
+dort validiert, aber den Prozess wieder beendet; Integration folgt in einer
+späteren Migrationsaufgabe)
 - Go-Gateway auf Flint 2:9100 (kein Dienst installiert)
 - HyoAI-Deployment auf Staging, WireGuard-Integration, Änderungen an Gewell,
   Migration produktiver Keys, Produktionsumschaltung, Statistikseite,
