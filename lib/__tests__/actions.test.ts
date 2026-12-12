@@ -1,9 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
+    createProjectAndMove,
     deleteConversationsById,
     deleteProjectById,
-    moveConversationToNewProject,
+    moveConversationsToProject,
     moveConversationToProject,
 } from "../actions";
 import { conversationsStore, getMeta, upsertMeta } from "../stores/conversations";
@@ -126,25 +127,77 @@ describe("conversation and project actions", () => {
         });
     });
 
-    describe("moveConversationToNewProject", () => {
+    describe("moveConversationsToProject", () => {
+        it("moves the indexed conversations into a known project", () => {
+            const project = newProject("A");
+            upsertMeta(meta("a"));
+            upsertMeta(meta("b", "other"));
+
+            expect(moveConversationsToProject(["a", "b", "draft"], project.id)).toBe(2);
+
+            expect(getMeta("a")?.projectId).toBe(project.id);
+            expect(getMeta("b")?.projectId).toBe(project.id);
+            expect(ids()).toEqual(["a", "b"]);
+        });
+
+        it("moves nothing into an unknown project", () => {
+            upsertMeta(meta("a"));
+
+            expect(moveConversationsToProject(["a"], "gone")).toBe(0);
+
+            expect(getMeta("a")?.projectId).toBeUndefined();
+        });
+
+        it("does nothing without conversations", () => {
+            const project = newProject("A");
+
+            expect(moveConversationsToProject([], project.id)).toBe(0);
+        });
+    });
+
+    describe("createProjectAndMove", () => {
+        beforeEach(() => {
+            projectsStore.setState({ hydrated: true });
+        });
+
         it("creates the project and moves the conversation into it", () => {
             upsertMeta(meta("c"));
 
-            const project = moveConversationToNewProject("c", " New ");
+            const project = createProjectAndMove(" New ", "c");
 
             expect(project?.name).toBe("New");
             expect(getMeta("c")?.projectId).toBe(project?.id);
         });
 
-        it("creates nothing for a conversation without a meta", () => {
-            expect(moveConversationToNewProject("draft", "New")).toBeNull();
-            expect(projectsStore.getState().projects).toEqual([]);
+        it("creates the project alone without a conversation", () => {
+            upsertMeta(meta("c"));
+
+            const project = createProjectAndMove("New");
+
+            expect(projectsStore.getState().projects).toEqual([project]);
+            expect(getMeta("c")?.projectId).toBeUndefined();
+        });
+
+        it("still creates the project when the conversation is gone", () => {
+            const project = createProjectAndMove("New", "draft");
+
+            expect(project?.name).toBe("New");
+            expect(ids()).toEqual([]);
         });
 
         it("creates nothing for a blank name", () => {
             upsertMeta(meta("c"));
 
-            expect(moveConversationToNewProject("c", "  ")).toBeNull();
+            expect(createProjectAndMove("  ", "c")).toBeNull();
+            expect(projectsStore.getState().projects).toEqual([]);
+            expect(getMeta("c")?.projectId).toBeUndefined();
+        });
+
+        it("creates nothing before the projects are read from storage", () => {
+            projectsStore.setState({ hydrated: false });
+            upsertMeta(meta("c"));
+
+            expect(createProjectAndMove("New", "c")).toBeNull();
             expect(projectsStore.getState().projects).toEqual([]);
             expect(getMeta("c")?.projectId).toBeUndefined();
         });

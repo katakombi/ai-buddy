@@ -2,10 +2,10 @@
 
 import {
     ChevronRight,
+    ListPlus,
     MoreHorizontal,
     Pencil,
     PenLine,
-    Plus,
     Search,
     Settings2,
     Trash2,
@@ -32,7 +32,8 @@ export type ProjectActivity = "approval" | "generating" | null;
 
 /**
  * Header of one project section: a toggle with chevron, name and count, a
- * hover-revealed "new conversation" button and the "..." menu of the project. A
+ * hover-revealed "new conversation" button with the pen of the main "new
+ * conversation" button, and the "..." menu of the project. A
  * folded project shows a dot while one of its conversations generates (pulsing)
  * or waits for approval (amber), so nothing is missed behind the fold. Purely
  * presentational: the caller owns the store and every action.
@@ -43,6 +44,7 @@ export type ProjectActivity = "approval" | "generating" | null;
  * @param activity - Live state worth signalling while folded
  * @param onToggle - Fold or unfold the section
  * @param onNewChat - Start a conversation in the project
+ * @param onAdd - Pick existing conversations to put into the project
  * @param onSearch - Limit the search to the project; the menu entry is hidden without it
  * @param onSettings - Open the project settings
  * @param onRename - Commit a new, non-empty name typed in the inline field
@@ -55,6 +57,7 @@ export function ProjectHeader({
     activity,
     onToggle,
     onNewChat,
+    onAdd,
     onSearch,
     onSettings,
     onRename,
@@ -66,6 +69,7 @@ export function ProjectHeader({
     activity: ProjectActivity;
     onToggle: () => void;
     onNewChat: () => void;
+    onAdd: () => void;
     onSearch?: () => void;
     onSettings: () => void;
     onRename: (name: string) => void;
@@ -87,7 +91,9 @@ export function ProjectHeader({
                 <Input
                     autoFocus
                     defaultValue={project.name}
+                    placeholder={t("newProject.placeholder")}
                     className="h-8"
+                    onFocus={(event) => event.currentTarget.select()}
                     onBlur={(event) => commitRename(event.target.value)}
                     onKeyDown={(event) => {
                         if (event.key === "Enter") commitRename(event.currentTarget.value);
@@ -145,7 +151,7 @@ export function ProjectHeader({
                         className="max-w-0 overflow-hidden opacity-0 duration-200 group-hover/project:max-w-7 group-hover/project:opacity-100 group-focus-within/project:max-w-7 group-focus-within/project:opacity-100 pointer-coarse:hidden"
                         onClick={onNewChat}
                     >
-                        <Plus aria-hidden="true" />
+                        <PenLine aria-hidden="true" />
                     </Button>
                 </TooltipTrigger>
                 <TooltipContent>{t("newChatInProject", { name: label })}</TooltipContent>
@@ -168,6 +174,10 @@ export function ProjectHeader({
                 <ResponsiveMenuItem onSelect={onNewChat}>
                     <PenLine aria-hidden="true" />
                     {t("projectMenu.newChat")}
+                </ResponsiveMenuItem>
+                <ResponsiveMenuItem onSelect={onAdd}>
+                    <ListPlus aria-hidden="true" />
+                    {t("add.menu")}
                 </ResponsiveMenuItem>
                 {onSearch && (
                     <ResponsiveMenuItem onSelect={onSearch}>
