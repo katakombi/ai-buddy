@@ -2,8 +2,10 @@
     "common": {
         "appName": "HyoAI",
         "cancel": "Abbrechen",
+        "undo": "Rückgängig",
         "save": "Speichern",
         "close": "Schliessen",
+        "learnMore": "Mehr erfahren",
         "delete": "Löschen",
         "copy": "Kopieren",
         "copied": "Kopiert",
@@ -11,8 +13,7 @@
         "linkCopied": "Link kopiert",
         "edit": "Bearbeiten",
         "loading": "Lädt",
-        "downloadSvg": "SVG herunterladen",
-        "learnMore": "Mehr erfahren"
+        "downloadSvg": "SVG herunterladen"
     },
     "sidebar": {
         "newChat": "Neue Unterhaltung",
@@ -37,6 +38,8 @@
         "awaitingApproval": "Wartet auf deine Genehmigung",
         "runningTool": "Werkzeug wird ausgeführt…",
         "newProjectName": "Neues Projekt",
+        "newProjectNumbered": "Neues Projekt {count}",
+        "projects": "Projekte",
         "searchIn": "Im Projekt suchen...",
         "scopeChip": "Projekt: {name}",
         "clearScope": "Alle Unterhaltungen durchsuchen",
@@ -49,6 +52,17 @@
         "newChatInProject": "Neue Unterhaltung in {name}",
         "newChatIn": "in {name}",
         "pinnedAbove": "Angeheftete Unterhaltungen stehen oben in der Liste.",
+        "newProject": {
+            "title": "Neues Projekt",
+            "description": "Wähle einen Namen. Anweisungen und Modell legst du später in den Projekteinstellungen fest.",
+            "descriptionMove": "„{title}“ wird in dieses Projekt verschoben.",
+            "name": "Name",
+            "placeholder": "Projektname",
+            "create": "Erstellen",
+            "createAndMove": "Erstellen und verschieben",
+            "duplicate": "Ein Projekt hat bereits diesen Namen.",
+            "created": "Projekt „{name}“ erstellt"
+        },
         "conversationMenu": {
             "move": "In Projekt verschieben"
         },
@@ -66,10 +80,32 @@
             "search": "Projekt suchen...",
             "heading": "Projekte",
             "none": "Kein Projekt",
-            "create": "Neues Projekt",
+            "create": "Neues Projekt…",
+            "createNamed": "„{name}“ erstellen",
             "empty": "Kein Projekt gefunden.",
             "submenu": "Verschieben nach",
             "back": "{label}, zurück"
+        },
+        "drag": {
+            "moveTo": "Verschieben nach „{name}“",
+            "takeOut": "Aus dem Projekt entfernen",
+            "create": "Neues Projekt…",
+            "dropOut": "Hier ablegen, um sie aus dem Projekt zu entfernen",
+            "moved": "Verschoben nach „{name}“",
+            "takenOut": "Aus „{name}“ entfernt"
+        },
+        "add": {
+            "menu": "Unterhaltungen hinzufügen…",
+            "title": "Hinzufügen zu „{name}“",
+            "description": "Wähle die Unterhaltungen aus, die in dieses Projekt sollen.",
+            "search": "Unterhaltung suchen...",
+            "loose": "Ohne Projekt",
+            "elsewhere": "In einem anderen Projekt",
+            "empty": "Keine Unterhaltung gefunden.",
+            "none": "Alle Unterhaltungen sind bereits in diesem Projekt.",
+            "submit": "Hinzufügen ({count})",
+            "done": "{count, plural, one {# Unterhaltung} other {# Unterhaltungen}} zu „{name}“ hinzugefügt",
+            "checked": "ausgewählt"
         },
         "settings": {
             "title": "Projekteinstellungen",
@@ -118,6 +154,7 @@
         "modelInfo": "Modell-Informationen",
         "configMissing": "Kein Modell verfügbar: config.json-Datei prüfen, die mit der App bereitgestellt wurde.",
         "modelUnavailable": "Modell nicht erreichbar: Prüfen, ob der Endpunkt läuft und CORS diesen Ursprung erlaubt.",
+        "modelMixedContent": "Modell nicht erreichbar: Die Adresse ist http und diese Seite ist https. Erlaube in Chrome den Zugriff auf lokale Netzwerke; sonst nutze https oder den lokalen Proxy.",
         "modelDisabled": "Modell deaktiviert",
         "modelUnknownType": "Kein installiertes Plugin verarbeitet den Typ \"{type}\".",
         "modelRequiresPin": "Dieser Server-Typ listet seine Modelle nicht auf: \"model\"-Feld des Eintrags setzen.",
@@ -125,8 +162,7 @@
         "thinking": "Denken",
         "thinkingDescription": "Kann komplexere Aufgaben durchdenken",
         "effortDescription": "Höherer Aufwand bedeutet gründlichere, aber langsamere Antworten",
-        "default": "Standard",
-        "modelMixedContent": "Modell nicht erreichbar: Die Adresse ist http und diese Seite ist https. Erlaube in Chrome den Zugriff auf lokale Netzwerke; sonst nutze https oder den lokalen Proxy."
+        "default": "Standard"
     },
     "palette": {
         "themeAction": "Theme ändern",
@@ -180,6 +216,7 @@
         "chapterGroup": "Kapitel {start}–{end}",
         "saveAndSend": "Speichern und senden",
         "errorNetwork": "Modell nicht erreichbar. Prüfe, ob der Endpunkt läuft und CORS diesen Ursprung erlaubt.",
+        "errorMixedContent": "Modell nicht erreichbar: Die Adresse ist http, während diese Seite https ist; der Browser kann das blockieren. Erlaube für diese Seite in Chrome den Zugriff auf lokale Netzwerke; sonst nutze https oder den mit HYOAI mitgelieferten lokalen Proxy. Prüfe, ob CORS diese Origin erlaubt.",
         "errorAuth": "Authentifizierung abgelehnt: Prüfe den API-Schlüssel des Servers.",
         "errorHttp": "Der Server hat einen Fehler zurückgegeben: {message}",
         "errorStream": "Der Stream wurde unterbrochen: {message}",
@@ -217,8 +254,7 @@
         "flowStepStage": "Schritt {step}",
         "imageBlocked": "Bild nicht geladen: {url}",
         "toolProviderFailed": "Werkzeuge von {provider} sind für diese Antwort nicht verfügbar.",
-        "errorToolsRejected": "Der Server hat die Werkzeuge abgelehnt ({message}). Starte llama.cpp mit --jinja oder vLLM mit --enable-auto-tool-choice, oder setze \"tools\" bei diesem Eintrag auf false.",
-        "errorMixedContent": "Modell nicht erreichbar: Die Adresse ist http, während diese Seite https ist; der Browser kann das blockieren. Erlaube für diese Seite in Chrome den Zugriff auf lokale Netzwerke; sonst nutze https oder den mit HYOAI mitgelieferten lokalen Proxy. Prüfe, ob CORS diese Origin erlaubt."
+        "errorToolsRejected": "Der Server hat die Werkzeuge abgelehnt ({message}). Starte llama.cpp mit --jinja oder vLLM mit --enable-auto-tool-choice, oder setze \"tools\" bei diesem Eintrag auf false."
     },
     "composer": {
         "placeholder": "Nachricht senden...",
@@ -397,10 +433,10 @@
         "reasonDisabled": "Dieses Modell ist in der Konfiguration deaktiviert.",
         "reasonNotListed": "Der Server bietet dieses Modell nicht mehr an.",
         "reasonUnreachable": "Der Server antwortet nicht. Das Modell ist wieder verfügbar, sobald es erreichbar ist.",
+        "reasonMixedContent": "Der Server antwortet nicht: Seine Adresse ist http und diese Seite ist https. Erlaube in Chrome den Zugriff auf lokale Netzwerke; sonst nutze https oder den lokalen Proxy.",
         "reasonTimeout": "Der Server hat nicht rechtzeitig mit der Antwort begonnen.",
         "skippedHint": "Dieses Fenster wird beim gemeinsamen Senden ausgelassen, solange sein Modell nicht verfügbar ist.",
-        "keptHint": "Auto-Deaktivierung ist aus: dieses Modell erhält weiterhin Nachrichten.",
-        "reasonMixedContent": "Der Server antwortet nicht: Seine Adresse ist http und diese Seite ist https. Erlaube in Chrome den Zugriff auf lokale Netzwerke; sonst nutze https oder den lokalen Proxy."
+        "keptHint": "Auto-Deaktivierung ist aus: dieses Modell erhält weiterhin Nachrichten."
     },
     "modelInfo": {
         "title": "Modell-Informationen",
@@ -635,6 +671,7 @@
             "modelShortNamePlaceholder": "Mistral",
             "baseUrl": "Basis-URL",
             "baseUrlHint": "Basisadresse des Modell-Servers.",
+            "baseUrlMixedContent": "Diese Seite nutzt https: Der Browser blockiert eventuell reine http-Adressen. Erlaube in Chrome den lokalen Netzwerkzugriff und CORS auf dem Server oder nutze https bzw. den lokalen Proxy.",
             "serverType": "Server-Typ",
             "serverTypeHint": "Backend-Typ; passt das Anforderungsformat an.",
             "serverTypeNotInstalled": "{type} (nicht installiert)",
@@ -854,8 +891,7 @@
             "mcpScopeMissing": "{id} (nicht im Katalog)",
             "mcpScopeOff": "Tool-Aufrufe sind für dieses Modell deaktiviert.",
             "noModels": "Kein Modell konfiguriert.",
-            "editModel": "{name} bearbeiten",
-            "baseUrlMixedContent": "Diese Seite nutzt https: Der Browser blockiert eventuell reine http-Adressen. Erlaube in Chrome den lokalen Netzwerkzugriff und CORS auf dem Server oder nutze https bzw. den lokalen Proxy."
+            "editModel": "{name} bearbeiten"
         },
         "tools": {
             "title": "Tool-Aufrufe",
