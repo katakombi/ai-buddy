@@ -45,11 +45,11 @@ Produktion `ai.kombrink.page` weiterhin 200.
 ### gpu25 (KI-VM)
 - 22 (ssh), **5092** (parakeet), **8777** (assetfurnace — fremdes Projekt),
   **8888** (hyoai-serve, Produktion), **8889** (gewell, nur loopback), **8890** (strata)
-- **8886 frei** ✓
+- **8886**: Staging-Adapter aus Task 15a (`192.168.0.37:8886`) — Prozess beendet, Port frei, kein Autostart
 
 ### Flint 2 (Router)
 - 22 (dropbear), 53 (dnsmasq), 80/443 (nginx), 8080/8443 (uhttpd)
-- **9100 frei** ✓ (in Task 13 bereits als Testport validiert)
+- **9100**: Staging-Gateway aus Task 15a (`192.168.8.1:9100`) — Dienst gestoppt, kein Autostart
 
 ---
 
@@ -58,8 +58,8 @@ Produktion `ai.kombrink.page` weiterhin 200.
 | Komponente | Produktion | Staging | Status |
 |---|---|---|---|
 | Uberspace HTTP-Backend | bestehend (`ai.kombrink.page → 8888`) | **8887** (`ai-dev.kombrink.page`) | 8887 aktiv seit 2026-12-12 |
-| Flint 2 Gateway | nicht vorhanden | **9100** | geplant, Port frei, kein Dienst installiert |
-| KI-VM Inferenz-Adapter | bestehender Proxy (`gpu25:8888`) | **8886** | Task 14a validiert (2026-12-12); Port wieder frei, kein dauerhafter Dienst |
+| Flint 2 Gateway | nicht vorhanden | **9100** | Staging-Instanz installiert (Task 15a): `192.168.8.1:9100`, Dienst gestoppt, kein Autostart |
+| KI-VM Inferenz-Adapter | bestehender Proxy (`gpu25:8888`) | **8886** | Mehrhost-Kette validiert (Task 15a): `192.168.0.37:8886`, vertrauenswürdiges Gateway `192.168.0.76`; Prozess beendet, kein Autostart |
 | Gewell | 8889 (loopback) | später gemeinsam genutzt | unverändert |
 | Transport | autossh (gpu25 → diphda) | später WireGuard | WG Flint 2 ↔ diphda existiert bereits (siehe baseline §4.3) |
 
@@ -77,30 +77,63 @@ Produktion `ai.kombrink.page` weiterhin 200.
 | Service-Name | `ai-buddy-staging` (Cron-Watchdog) |
 | Build-Artefakte | keine (reines Python, kein Build-Schritt) |
 
-### gpu25 — Task 14a validiert, kein dauerhafter Dienst
+### gpu25 — Staging-Workspace (Task 14a/15a validiert, kein dauerhafter Dienst)
 
-**Status (Task 14a, 2026-12-12):** Der Minimal-Inferenzadapter (`adapter/inference_adapter.py`,
-Repo-Develop-Branch) wurde auf gpu25 als Benutzers `holu` unter `~/ai-buddy-staging/`
-(loopback `127.0.0.1:8886`, separates Config-/Log-Verzeichnis) validiert: erst
-isolierte Mock-Tests, dann wenige kurze Anfragen gegen das live laufende Gewell
-(Chat, SSE, `/props`, `/v1/models`, Vertrauensgrenze) — der Produktionsmonitor
-zeigte keine Zustandswechsel. Danach wurde der Adapter-Prozess beendet; kein
-Autostart, kein dauerhafter Dienst, Port 8886 wieder frei. Details: `adapter/README.md`.
+**Status (Task 15a, 2026-12-12):** Der Inferenzadapter wurde auf gpu25 als
+Benutzer `holu` unter `~/ai-buddy-staging/` an der LAN-Adresse
+`192.168.0.37:8886` gebunden (`--trusted-gateway 192.168.0.76`, Shared-Secret
+aus `config/gateway-auth.txt` 0600) und als Teil der Mehrhost-Kette
+Client → Flint-2-Gateway → Adapter → Upstream validiert: zuerst ausschließlich
+gegen den kontrollierten Mock-Upstream (`mock-staging.py`, loopback 18081),
+danach wenige kurze Sequenz-Anfragen gegen das live laufende Gewell
+(Modelliste, `/props`, Chat, SSE — Produktionsmonitor ohne Zustandswechsel).
+Anschließend wurden Adapter- und Mock-Prozess beendet; kein Autostart, Port
+8886 wieder frei. Workspace (App, Config, Logs) bleibt für den nächsten
+Auftrag bestehen. Details: `staging-gateway-adapter.md` § 15a.
 
-| Ressource | Pfad/Name (geplant) |
+**Status (Task 14a, 2026-12-12):** Erstvalidierung des Minimal-Inferenzadapters
+loopback auf gpu25 (Mock-Tests + kurze Gewell-Anfragen).
+
+| Ressource | Pfad/Name |
 |---|---|
-| Staging-Wurzel | `~/ai-buddy-staging/` mit `app/`, `config/`, `logs/`, `build/` |
+| Staging-Wurzel | `~/ai-buddy-staging/` mit `app/`, `config/`, `logs/` |
+| Adapter-Bind (Task 15a) | `192.168.0.37:8886` (LAN-Adresse, nicht 0.0.0.0); vertrauenswürdiges Gateway `192.168.0.76` |
+| Shared Secret (R45) | `~/ai-buddy-staging/config/gateway-auth.txt` (0600, nie im Repo/Klartext-Protokoll) |
+| Mock-Upstream | `~/ai-buddy-staging/app/mock-staging.py` (loopback 18081, nur für Staging-Tests) |
 | Key-Store (Staging) | `~/ai-buddy-staging/config/keys-staging.json` (0600) — **nie** der produktive Store `~/ai-buddy/auth/keys.json` |
-| Service-Name | `aibuddy-staging-adapter.service` (systemd-User-Unit, künftig) |
-| Port | 8886 (Bind-Adresse erst in der Migrationsaufgabe festlegen) |
+| Service-Name | künftig `aibuddy-staging-adapter.service` (systemd-User-Unit) — in Task 15a **nicht** installiert |
+| Port | 8886 (Bind-Adresse in Task 15a auf LAN-IP festgelegt; öffentliche Freigabe erfolgt bewusst nicht) |
 | Berührverbot | `~/ai-buddy/`, `~/hyoai/`, `~/gewell-main/`, `~/venvs/parakeet`, produktive systemd-Units, `~/backups/` |
 
-### Flint 2 — geplant (noch nichts installiert)
-| Ressource | Pfad/Name (geplant) |
+### Flint 2 — Staging-Instanz installiert (Task 15a, Dienst gestoppt)
+
+**Status (Task 15a, 2026-12-12):** Das ARM64-Gateway (Repo-Develop-Branch,
+inkl. R34–R36: nobody/nogroup-Service-Identität, atomarer Binary-Austausch,
+`term_timeout 35`) wurde als Staging-Instanz installiert: `192.168.8.1:9100`,
+separater Staging-Key-Store (`keys-staging.json`) und separater Ressourcen-Pool
+(`llm-staging`), Route `/llm` → `http://192.168.0.37:8886` (Inferenzadapter auf
+gpu25) mit Shared-Secret-Datei (`upstream_secret_file`). Der Dienst wurde nach
+den Tests gestoppt; **kein Autostart** (keine RC-Links). Artefakte und
+geschützte Konfigurationen bleiben für den nächsten Auftrag bestehen.
+
+**Wichtiger Netzwerk-Befund (Task 15a):** Die WAN-Zone von Flint 2 setzt
+`masq '1'` — jede LAN→WAN-Weiterleitung wird auf die Router-IP `192.168.0.76`
+umgeschrieben. Für den Adapter auf gpu25 sehen damit alle über Flint 2
+gerouteten LAN-Teilnehmer aus wie das Gateway selbst; die Quell-IP-Prüfung
+allein unterscheidet Gateway und LAN nicht. Der Shared Secret (R45) ist daher
+die eigentliche Garantieleiste — belegt durch Direktzugriffstest (Latitude →
+Adapter mit fremdem Secret → 401). Firewall-/Routing-Regeln wurden **nicht**
+geändert; eine solche Härtung (z. B. ufw-Regel auf gpu25) erfordert
+Betreiberfreigabe und ist nicht Teil von Task 15a.
+
+| Ressource | Pfad/Name |
 |---|---|
-| Binary/Config/Init | Schema aus `gateway/deploy/openwrt/` (task 13): `/usr/bin/ai-buddy-gateway`, `/etc/ai-buddy-gateway/`, `/etc/init.d/ai-buddy-gateway` |
-| Service-Name | `ai-buddy-gateway` (procd) |
-| Port | 9100 |
+| Binary/Config/Init | Schema aus `gateway/deploy/openwrt/` (Task 13/15a): `/usr/bin/ai-buddy-gateway`, `/etc/ai-buddy-gateway/`, `/etc/init.d/ai-buddy-gateway` |
+| Staging-Konfiguration | `/etc/ai-buddy-gateway/config.json` (640 root:nogroup), Beispielform: `gateway/deploy/staging/gateway-config.example.json` |
+| Staging-Key-Store | `/etc/ai-buddy-gateway/keys-staging.json` (640 root:nogroup, Wegwerf-Keys für Task 15a) |
+| Shared Secret (R45) | `/etc/ai-buddy-gateway/gateway-auth.txt` (640 root:nogroup; identischer Wert wie auf gpu25) |
+| Service-Name | `ai-buddy-gateway` (procd, nobody/nogroup) — gestoppt, **nicht** enablet |
+| Port | 9100 (`192.168.8.1`, nur LAN; WAN-Input DROP, keine Portfreigabe) |
 | Logs | logd/syslog (JSON-Logs des Gateways) |
 | Hinweis | Der bestehende WG-TCP-Tunnel (wireproxy) zielt auf `10.77.0.2:8888` — das künftige Gateway lauscht auf 9100; die Angleichung (Tunnel-Ziel oder Gateway-Port) ist Entscheidung der Migrationsaufgabe, hier nur dokumentiert. |
 

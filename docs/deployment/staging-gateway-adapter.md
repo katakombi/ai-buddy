@@ -1,12 +1,15 @@
 <!-- pi-language: de -->
-# Staging-Integration: Go-Gateway + Inferenzadapter (Task 14b)
+# Staging-Integration: Go-Gateway + Inferenzadapter (Task 14b + 15a)
 
-Stand: 2026-12-12, Referenz `develop` (Task 14a: `ec4ad07`). Begleitdokumente:
-`staging.md` (Ressourcenplan), `production-baseline.md`, `../adapter/README.md`.
+Stand: 2026-12-12, Referenz `develop` (Task 14a: `ec4ad07`, Task 14b: `8b1b3c7`,
+Task 15a: dieser Stand). Begleitdokumente: `staging.md` (Ressourcenplan),
+`production-baseline.md`, `../adapter/README.md`.
 
 Task 14b verbindet den Go-Gateway mit dem neuen Minimal-Inferenzadapter in einer
 isolierten Staging-Umgebung und verifiziert die vollständige Request-Kette
-**Client → Gateway → Inferenzadapter → Gewell**. Die Produktion
+**Client → Gateway → Inferenzadapter → Gewell** (Abschnitt 1–8). Task 15a überträgt
+die Integration auf die realen Zielsysteme Flint 2 (Gateway) und gpu25 (Adapter)
+und härtet die Vertrauensgrenze (Abschnitt 9). Die Produktion
 (`https://ai.kombrink.page`) wurde zu keinem Zeitpunkt verändert; der
 Produktionsmonitor zeigte während sämtlicher Live-Tests **keine
 Zustandswechsel**.
@@ -225,3 +228,116 @@ ohne Autostart bestehen. Produktionsbaseline erneut verifiziert (Abschnitt
    `10.77.0.2:8888`, das geplante Gateway lauscht auf 9100 (siehe
    `staging.md`, Abschnitt Flint 2).
 5. Bei Bedarf Streaming-Pacing evaluieren (Befund 5.1) — separat entscheiden.
+
+---
+
+## 9. Task 15a: Mehrhost-Kette Flint 2 → gpu25 (2026-12-12)
+
+Task 15a überträgt die in Abschnitt 1–8 validierte Integration auf die realen
+Zielsysteme. Produktionskomponenten blieben unverändert; der
+Produktionsmonitor zeigte 0 Zustandswechsel über die gesamte Laufzeit.
+
+### 9.1 Netzwerk-Mapping (read-only geplant, keine Regeländerungen)
+
+```
+Client (Latitude 192.168.8.217, br-lan)
+  → Gateway   Flint 2  192.168.8.1:9100   (br-lan, nur LAN; WAN-Input DROP)
+  → Adapter   gpu25    192.168.0.37:8886 (ens18, identisches Modem-LAN 192.168.0.0/24)
+  → Upstream  gpu25    127.0.0.1:18081 (Mock) bzw. 127.0.0.1:8889 (Gewell)
+```
+
+- Flint 2 `eth1` = 192.168.0.76/24 (WAN-Seite, gleiches Modem-LAN wie gpu25);
+  die Quelle von Gateway→Adapter ist daher **192.168.0.76** (`--trusted-gateway`).
+- Bestehende Regeln genügen: lan-Forward ACCEPT (Latitude→gpu25), wan Output
+  ACCEPT (Flint 2→gpu25), wan Input DROP (gpu25→Flint 2 blockiert, erwartet).
+  **Keine Firewall-, Routing- oder Tunneländerung** durchgeführt oder nötig.
+- gpu25 hat keine aktive Host-Firewall (ufw `ENABLED=no`, firewalld inaktiv);
+  Port 8886 ist im LAN erreichbar. Eine Härtungsregel (z. B. ufw: 8886 nur für
+  192.168.0.76) wäre möglich, wurde aber **nicht** angewandt (Betreiberfreigabe
+  nötig — und siehe 9.2: sie wäre gegen masqueradete Quellen wirkungslos).
+- gpu25 besitzt zusätzlich globale IPv6-Adressen; der Adapter bindet
+  bewusst nur IPv4 (`192.168.0.37`), keine IPv6-Exposure.
+
+### 9.2 Kritischer Befund: WAN-Masquerade entwertet Quell-IP-Vertrauen
+
+Die WAN-Zone von Flint 2 setzt `masq '1'`: Jede LAN→WAN-Weiterleitung wird auf
+**192.168.0.76** umgeschrieben. Ein Direktzugriffstest von Latitude (192.168.8.217)
+auf den Adapter wurde im Adapter-Log als Quelle `192.168.0.76` protokolliert —
+die Quell-IP-Prüfung (`--trusted-gateway`) kann Gateway- und LAN-Traffic über
+ein Flint 2 hinweg **nicht** unterscheiden. Konsequenzen:
+
+- Der **Shared Secret** (R45, Header `X-AI-Buddy-Gateway-Auth`) ist die
+eigentliche Garantieleiste — genau so im Task-15a-Auftrag gefordert.
+- Eine gpu25-seitige ufw-Quellrestrict auf 192.168.0.76 wäre **wirkungslos**
+  gegen masqueradete Quellen und wird daher nicht als Mitigation empfohlen.
+- Geräte direkt im 192.168.0.0/24 behalten ihre eigene Quelle und werden von
+der IP-Prüfung korrekt abgewiesen.
+
+### 9.3 Deployment (Staging, ohne Autostart)
+
+**Flint 2 (Gateway):** ARM64-Build (CGO_ENABLED=0, -trimpath -s -w, statisch)
+nach `gateway/deploy/openwrt/`; R34–R36 berücksichtigt: Service-Identität
+`nobody:nogroup` (dedizierter User weiter unmöglich — „no uids left“ erneut
+geprüft), atomarer Binary-Austausch (cp + `mv -f`), procd `term_timeout 35`
+(Gateway-Drain 30 s + Puffer). Staging-Konfiguration
+`/etc/ai-buddy-gateway/config.json`: Bind `192.168.8.1:9100`, separater
+Key-Store `keys-staging.json` (Wegwerf-Keys), ein Ressourcen-Pool
+`llm-staging` (rpm 60, burst 4, max_concurrent 2, queue 4, wait 10), Route
+`/llm` → `http://192.168.0.37:8886` (`strip_prefix: true`,
+`required_privilege: service.llm`, `upstream_secret_file: gateway-auth.txt`).
+Key-Store und Secret 640 root:nogroup. Dienst per `/etc/init.d/... start`,
+**nicht** enablet.
+
+**gpu25 (Adapter):** `~/ai-buddy-staging/` (App, Config 0700, Logs); Adapter
+auf `192.168.0.37:8886` mit `--trusted-gateway 192.168.0.76`,
+`--gateway-secret-file config/gateway-auth.txt` (0600, identischer Wert wie auf
+Flint 2), `--required-privilege service.llm`, `--max-connections 8`; zuerst
+allein gegen den Mock (`mock-staging.py`, loopback 18081) validiert.
+
+### 9.4 Testergebnisse ( Mehrhost, alle bestanden)
+
+| Batch | Test | Ergebnis |
+|---|---|---|
+| A | Auth-Matrix ohne Key/falscher Key/nackter Key/gültiger Key | 401 / 401 / 403 / 200 ✓ |
+| A | Gefälschte interne Header vom Client (Principal/Privileges/**Gateway-Auth**) | Gateway ersetzt Identität und Secret; nackter Key bleibt 403, gefälschter Secret wird verworfen ✓ |
+| A | Direkter Adapterzugriff (Latitude → 8886) mit gefälschten Headern | 401 (Secret-Prüfung; IP allein täuscht, s. 9.2) ✓ |
+| B1 | Gestaffeltes SSE end-to-end (5 Events à 0,3 s) | Ankunftszeiten verteilt — keine Pufferung in Adapter/Gateway ✓ |
+| B2 | Client-Abbruch mitten im Stream | Mock zählt `client_gone` (Upstream-Verbindung tatsächlich geschlossen, nicht nur Gateway-Slot frei), Gateway-Outcome `client_cancellation`, Slot sofort frei ✓ |
+| B3 | Mid-Stream-Stall (Upstream verstummt) | Stream nach 1 Event abgeschnitten, Adapter-Log „upstream stream timeout“, keine Hänger ✓ |
+| B4 | Upstream-Timeout (Mock delay 10 s, Adapter-Timeout 5 s) | Adapter-504 nach 5,04 s, durch Gateway durchgereicht (Outcome `success` mit Upstream-Status) ✓ |
+| B5 | Ressourcen-Freigabe | Mock idle nach den Tests, keine lekenden Handler ✓ |
+| C1 | Gateway-Neustart (procd restart) | Adapter unberührt, Kette danach 200 ✓ |
+| C2 | Adapter-Neustart | Gateway unberührt; Kette 502 während des Ausfalls, 200 nach Recovery ✓ |
+
+**Betriebsnotiz:** Beim Adapter-Neustart einmal „EADDRINUSE“, weil der alte
+Prozess den Port binnen einer Sekunde nicht freigegeben hatte. Verlässliches
+Muster: Process killen, **auf freien Port warten** (Poll), dann neu starten.
+
+### 9.5 Begrenzter Gewell-Livetest (sequentiell, max. 1 gleichzeitige Anfrage)
+
+Nach Umstellung des Adapters auf `127.0.0.1:8889` (Gewell unverändert):
+
+| Test | Ergebnis |
+|---|---|
+| `GET /llm/v1/models` | 200, Modellliste (0,03 s) ✓ |
+| `GET /llm/props` | 200, `n_ctx` 105216 aus echten Gewell-KV-Metriken, tools/vision true ✓ |
+| Chat non-stream („PONG“, max_tokens 16) | 200 in 0,18 s, Prefix-Cache aktiv (cached_tokens 7) ✓ |
+| Chat SSE (max_tokens 32) | 200, 4 Datenzeilen ✓ |
+
+Kein langer Kontext, keine Benchmark-Last, keine Gewell-Änderung. Danach:
+Gewell wieder idle (`kv_cache_usage_perc` 0), Produktionsmonitor unverändert ok
+(0 Changes), Produktions-Smoke 200/200/401 — Produktion identisch zur Baseline.
+
+### 9.6 Teardown und verbleibende Punkte
+
+Alle temporären Prozesse (Gateway auf Flint 2, Adapter und Mock auf gpu25)
+wurden gestoppt; Ports 9100/8886/18081 frei; **kein Autostart** (keine RC-Links,
+kein Cron für Testkomponenten). Verbleibend für den nächsten Auftrag:
+Deployment-Artefakte und geschützte Staging-Konfigurationen (Flint 2
+`/etc/ai-buddy-gateway/`, gpu25 `~/ai-buddy-staging/`).
+
+- **Offen (Betreiberentscheidung):** Härtung der LAN-Erreichbarkeit von 8886
+  (ufw auf gpu25 — nur wirksam gegen Nicht-masqueradete Quellen, s. 9.2);
+  Port-Angleichung WG-Tunnel-Ziel 8888 vs. Gateway 9100 (aus 14b übernommen);
+  dauerhafte Adapter-Betreuung (systemd-User-Unit) erst mit der
+  Migrationsaufgabe.

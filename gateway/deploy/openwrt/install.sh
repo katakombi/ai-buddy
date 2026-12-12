@@ -20,14 +20,18 @@ SVC_GROUP=nogroup
 
 log() { echo "ai-buddy-gateway install: $*"; }
 
-# 1. Binary.
+# 1. Binary (R35, task 15a: atomic replacement — copy to a temporary file on
+# the same filesystem and rename over the target, so a running instance is
+# never overwritten in place (no ETXTBSY) and a failed copy cannot leave a
+# half-written binary behind).
 if [ ! -f "$SRC/ai-buddy-gateway" ]; then
 	echo "ai-buddy-gateway install: missing binary $SRC/ai-buddy-gateway" >&2
 	exit 1
 fi
-cp "$SRC/ai-buddy-gateway" "$PROG"
-chmod 755 "$PROG"
-log "installed $PROG"
+cp "$SRC/ai-buddy-gateway" "$PROG.new"
+chmod 755 "$PROG.new"
+mv -f "$PROG.new" "$PROG"
+log "installed $PROG (atomic replacement)"
 
 # 2. Config directory: root-owned, group nogroup may traverse and read.
 mkdir -p "$CONFDIR"

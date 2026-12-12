@@ -96,12 +96,13 @@ const authzForbiddenBody = `{"error":{"message":"insufficient privileges","type"
 // backend: the internal authorization-context headers plus a note
 // whether either credential header showed up.
 type upstreamRequest struct {
-	principal  string
-	privileges string
-	requestID  string
-	clientIP   string
-	bearerSeen bool
-	apiKeySeen bool
+	principal   string
+	privileges  string
+	requestID   string
+	clientIP    string
+	gatewayAuth string
+	bearerSeen  bool
+	apiKeySeen  bool
 }
 
 // contextLog captures the internal headers of every request that reaches
@@ -115,12 +116,13 @@ func (l *contextLog) record(r *http.Request) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.requests = append(l.requests, upstreamRequest{
-		principal:  r.Header.Get("X-AI-Buddy-Principal"),
-		privileges: r.Header.Get("X-AI-Buddy-Privileges"),
-		requestID:  r.Header.Get("X-AI-Buddy-Request-ID"),
-		clientIP:   r.Header.Get("X-AI-Buddy-Client-IP"),
-		bearerSeen: r.Header.Get("Authorization") != "",
-		apiKeySeen: r.Header.Get("X-API-Key") != "",
+		principal:   r.Header.Get("X-AI-Buddy-Principal"),
+		privileges:  r.Header.Get("X-AI-Buddy-Privileges"),
+		requestID:   r.Header.Get("X-AI-Buddy-Request-ID"),
+		clientIP:    r.Header.Get("X-AI-Buddy-Client-IP"),
+		gatewayAuth: r.Header.Get("X-AI-Buddy-Gateway-Auth"),
+		bearerSeen:  r.Header.Get("Authorization") != "",
+		apiKeySeen:  r.Header.Get("X-API-Key") != "",
 	})
 }
 

@@ -95,8 +95,10 @@ python3 inference_adapter.py \
   --upstream-host 127.0.0.1 --upstream-port 8889 \
   --prefix /llm \
   --trusted-gateway 127.0.0.1 \
+  --gateway-secret-file /etc/ai-buddy-adapter/gateway-auth.txt \
   --required-privilege service.llm \
   --max-tokens 2048 --ctx 0 --ctx-fallback 65536 \
+  --max-connections 16 \
   --model gemma-4-31b-g32 \
   --upstream-timeout 120 --request-timeout 300 --max-body-bytes 33554432
 ```
@@ -107,7 +109,9 @@ python3 inference_adapter.py \
 | `--upstream-host/--upstream-port` | gewell-Adresse |
 | `--prefix` | Gateway-Route-Präfix zum Strippen; sowohl präfixierte als auch nackte Pfade werden akzeptiert |
 | `--trusted-gateway` | Quell-IP, deren `X-AI-Buddy-*` vertraut wird; leer = geschützte Endpunkte lehnen alle ab (fail-closed) |
+| `--gateway-secret-file` | Datei mit dem Shared Secret, das das vertraute Gateway als `X-AI-Buddy-Gateway-Auth` vorweisen muss (R45); leer = nur Quell-IP-Prüfung |
 | `--required-privilege` | Privileg, das in `X-AI-Buddy-Privileges` enthalten sein muss |
+| `--max-connections` | Maximalezahl gleichzeitig bearbeiteter Requests (Standard 16); darüber 503 (R46) |
 | `--max-tokens` | injizierter Output-Cap (0 = nie) |
 | `--ctx` / `--ctx-fallback` | Kontext für `/props` (0 = aus Upstream ableiten) |
 | `--system-prompt` / `--system-prompt-if-absent` | serverseitige Prompt-Injection (inline oder `@datei`) |
@@ -137,6 +141,19 @@ Das Gateway setzt interne Autorisierungs-Header:
 - **Vertraut nur der konfigurierten Gateway-Adresse:** Die Header werden nur
   ausgewertet, wenn die Quell-IP des Requests exakt `--trusted-gateway`
   entspricht. Andernfalls werden sie ignoriert (fail-closed).
+- **Quell-IP allein ist kein hinreichender Schutz (R45, Task 15a):** Die IP-Prüfung
+  bleibt als erste Schicht bestehen, wird aber nicht als alleinige
+  Sicherheitsgarantie betrachtet — ein Test auf Flint 2 zeigte, dass dessen
+  WAN-Masquerade (`masq '1'`) jede LAN→WAN-Weiterleitung auf die Router-IP
+  (192.168.0.76) umschreibt, sodass andere LAN-Teilnehmer für den Adapter
+  wie das Gateway aussehen. Deshalb zusätzlich ein **Shared Secret**:
+  Ist `--gateway-secret-file` gesetzt, muss jeder geschützte Request das
+  Secret in `X-AI-Buddy-Gateway-Auth` vorweisen (konstanter Zeitvergleich;
+  fehlend/falsch/mehrdutig → 401). Das Secret liegt ausschließlich in einer
+  geschützten Konfigurationsdatei (0600/0640), wird nie protokolliert und
+  nie an Gewell weitergegeben (der `X-AI-Buddy-*`-Stripping deckt es ab).
+  Das Gateway setzt den Header aus seiner eigenen Routenkonfiguration
+  (`upstream_secret_file`).
 - **Ablehnung bei fehlend/mehrdutig/ungültig:** Auf geschützten Endpunkten führt
   ein fehlender oder leerer Principal, ein mehrdeutiger (duplizierter) Principal
   oder eine nicht vertrauenswürdige Quelle (ungleich der Gateway-Adresse) zu **401**. Ein gültiger
@@ -262,9 +279,33 @@ Zustandswechsel) und gewell-KV-Überwachung. Danach Prozess beendet.
 
 ## 10. Codeumfang und Abhängigkeiten
 
-- `inference_adapter.py`: ~600 Zeilen, **nur Python-Standardbibliothek**
-  (`argparse`, `http.client`, `http.server`, `json`, `os`, `re`, `signal`,
-  `socket`, `sys`, `time`, `urllib.parse`). Keine dritten Pakete.
+- `inference_adapter.py`: ~650 Zeilen, **nur Python-Standardbibliothek**
+  (`argparse`, `hmac`, `http.client`, `http.server`, `json`, `os`, `re`,
+  `signal`, `socket`, `sys`, `threading`, `time`, `urllib.parse`). Keine
+  dritten Pakete.
 - `test_inference_adapter.py`: isolierte Tests (Mock-Upstream + Adapter als
-  Subprozess), ebenfalls stdlib-only.
+  Subprozess), ebenfalls stdlib-only; 45 Tests inklusive R45–R49-Regressionen.
+- `mock-staging.py`: kontrollierbarer Mock-Upstream für die Mehrhost-
+  Validierung (Task 15a) mit Modus-Umschaltung (`/_control`), Zustands-
+  abfrage (`/_state`) und Verbindungs-Zählern (`client_gone`,
+  `write_failures`) — loopback only.
 - Getestet mit Python 3.12 (Development) und Python 3.14.4 (gpu25).
+
+---
+
+## 11. Task 15a: Härtung (R45–R49)
+
+| Befund | Umsetzung |
+|---|---|
+| **R45** Vertrauensgrenze | Quell-IP-Prüfung bleibt, ist aber nicht alleinige Garantie; zusätzlich Shared Secret (`--gateway-secret-file`, Header `X-AI-Buddy-Gateway-Auth`, konstanter Zeitvergleich). Secret nur in geschützten Dateien (Adapter 0600, Gateway 0640 root:nogroup), nie geloggt, nie weitergegeben. Gateway-Seite: Routenfeld `upstream_secret_file` (siehe `gateway/config.go`). |
+| **R46** Ressourcenlimit | `--max-connections` (Standard 16): Semaphore pro Request; überzählige Requests erhalten 503 `server_overloaded`. `/healthz` bleibt auch bei vollen Slots answerbar (kein False-Down unter Last). |
+| **R47** KV-Retry | `budget_error()` matcht nur noch explizit identifizierte Kapazitätsfehler (gewell „exceed the configured GPU KV capacity“ und der Standard „maximum context length“); der generische Teilstring „budget“ wurde entfernt, damit unrelated Errors nie rettet werden. |
+| **R48** Kontextspezifik | Die Herleitungskonstanten (`GLOBAL_BYTES_PER_TOKEN` usw.) sind bewusst **modellspezifisch** (gemma4-31b-g32 mit fp8-KV auf gewell); für andere Modelle/Engines gibt es `--ctx` (explizit) statt einer generischen Modellabstraktion. Dokumentiert in den Code-Kommentaren. |
+| **R49** JSON-Typ-Validierung | `inject_system_prompt()` prüft `isinstance(payload, dict)`, bevor `messages` accessed wird; Nicht-Objekt-Bodies (Liste, String, Zahl) werden unverändert durchgereicht statt zu crashen. |
+
+Zusätzlich (Auftrag 15a, Testpunkt „Mid-Stream-Stall“): Ein Upstream, der
+mitten im Stream verstummt, wird durch den Upstream-Timeout beendet — der
+Adapter protokolliert „upstream stream timeout“, schließt die
+Client-Verbindung sauber (`close_connection`) und gibt die Upstream-
+Verbindung frei; der Client sieht eine abgeschnittene Antwort statt eines
+Hängers.

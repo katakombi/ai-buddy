@@ -7,7 +7,10 @@ chat completions, SSE streaming (without extra buffering), context/token
 limits, upstream errors, timeouts and cancellation, the trust boundary of the
 internal headers, rejection of manipulated headers, the guarantee that internal
 authorization information is never forwarded upstream, and resource release
-after requests.
+after requests. Task 15a adds regression tests for the shared-secret trust
+boundary (R45), the concurrent-connection limit (R46), the tightened
+KV-budget error detection (R47), the explicit context override (R48) and the
+JSON type validation before system-prompt injection (R49).
 
 Run with:  python3 test_inference_adapter.py   (or python3 -m unittest -v)
 """
@@ -19,6 +22,7 @@ import os
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -59,6 +63,8 @@ class MockState:
         self.error_status = 0           # 0 = off; else answer chat with this status
         self.stream_events = 3          # SSE events to emit when stream=true
         self.stream_interval = 0.2      # seconds between SSE events
+        self.stall_after_events = 0     # 0 = off; else stall mid-stream after N events
+        self.stall_seconds = 8.0        # how long the mid-stream stall lasts
 
 
 class MockHandler(http.server.BaseHTTPRequestHandler):
@@ -129,6 +135,8 @@ class MockHandler(http.server.BaseHTTPRequestHandler):
                 stream = bool(payload.get("stream"))
                 events = self.state.stream_events
                 interval = self.state.stream_interval
+                stall_after = self.state.stall_after_events
+                stall_secs = self.state.stall_seconds
                 max_tokens = payload.get("max_tokens")
 
             if delay:
@@ -171,7 +179,12 @@ class MockHandler(http.server.BaseHTTPRequestHandler):
                     except (BrokenPipeError, ConnectionResetError):
                         gone = True
                         break
-                    time.sleep(interval)
+                    if stall_after and i + 1 == stall_after:
+                        # simulate a dead upstream mid-stream (task 15a):
+                        # stay silent far longer than any sane client timeout
+                        time.sleep(stall_secs)
+                    else:
+                        time.sleep(interval)
                 if not gone:
                     try:
                         # terminate the chunked stream
@@ -263,7 +276,7 @@ class AdapterProcess:
 
 def chat_request(port, path="/llm/v1/chat/completions", principal="test-user",
                  privileges=None, key=None, body=None, method="POST", stream=False,
-                 duplicate_principal=False, timeout=10):
+                 duplicate_principal=False, gateway_secret=None, timeout=10):
     """Send a request to the adapter; returns (status, headers, body_bytes)."""
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     headers = {}
@@ -273,6 +286,8 @@ def chat_request(port, path="/llm/v1/chat/completions", principal="test-user",
         headers["x-ai-buddy-privileges"] = privileges
     if key:
         headers["authorization"] = "Bearer " + key
+    if gateway_secret:
+        headers["x-ai-buddy-gateway-auth"] = gateway_secret
     if method == "POST":
         if body is None:
             body = {"model": "gemma-4-31b-g32", "messages": [{"role": "user", "content": "hi"}],
@@ -311,8 +326,11 @@ class UnitTests(unittest.TestCase):
         self.assertEqual(json.loads(body)["max_tokens"], 2048)
 
     def test_budget_error_detection(self):
+        # task 15a R47: only explicitly identified KV/context errors match
         self.assertTrue(ia.budget_error(b"... exceed the configured GPU KV capacity ..."))
-        self.assertTrue(ia.budget_error(b"... budget exceeded ..."))
+        self.assertTrue(ia.budget_error(b"this model's maximum context length is 4096 tokens"))
+        # a generic 'budget' substring is deliberately NOT retried anymore
+        self.assertFalse(ia.budget_error(b"... budget exceeded ..."))
         self.assertFalse(ia.budget_error(b"some other error"))
 
     def test_derive_context_tokens(self):
@@ -330,6 +348,14 @@ class UnitTests(unittest.TestCase):
             b'{"messages": [{"role": "system", "content": "own"}, {"role": "user", "content": "hi"}]}',
             "global", only_if_absent=True)
         self.assertEqual(action, "kept")
+
+    def test_inject_system_prompt_non_dict_body(self):
+        # R49 (task 15a): a JSON body that is not an object is forwarded
+        # untouched instead of crashing on payload.get()
+        for raw in (b'[1, 2, 3]', b'"a string"', b'null', b'42', b'{"messages": "not a list"}'):
+            body, action = ia.inject_system_prompt(raw, "be kind")
+            self.assertEqual(action, "none")
+            self.assertEqual(body, raw)
 
     def test_evaluate_trust_cases(self):
         # no trusted gateway configured -> fail closed
@@ -356,6 +382,34 @@ class UnitTests(unittest.TestCase):
         d = ia.evaluate_trust({"X-AI-Buddy-Principal": "u", "X-AI-Buddy-Privileges": "service.llm,other"},
                               "127.0.0.1", "127.0.0.1", "service.llm")
         self.assertTrue(d.trusted)
+
+    def test_evaluate_trust_gateway_secret(self):
+        # task 15a R45: the shared secret is a second factor next to the
+        # source-IP check
+        secret = "s3cret-value"
+        base = {"X-AI-Buddy-Principal": "u"}
+        # no secret configured -> IP check only (backward compatible)
+        d = ia.evaluate_trust(base, "127.0.0.1", "127.0.0.1", "")
+        self.assertTrue(d.trusted)
+        # secret configured and correct
+        d = ia.evaluate_trust({**base, "X-AI-Buddy-Gateway-Auth": secret},
+                              "127.0.0.1", "127.0.0.1", "", secret)
+        self.assertTrue(d.trusted)
+        # secret configured but missing
+        d = ia.evaluate_trust(base, "127.0.0.1", "127.0.0.1", "", secret)
+        self.assertFalse(d.trusted)
+        self.assertEqual(d.reason, "gateway secret missing")
+        # secret configured but wrong
+        d = ia.evaluate_trust({**base, "X-AI-Buddy-Gateway-Auth": "wrong"},
+                              "127.0.0.1", "127.0.0.1", "", secret)
+        self.assertFalse(d.trusted)
+        self.assertEqual(d.reason, "gateway secret invalid")
+        # the source-IP check still comes first: an untrusted source with a
+        # correct secret is rejected
+        d = ia.evaluate_trust({**base, "X-AI-Buddy-Gateway-Auth": secret},
+                              "10.0.0.1", "127.0.0.1", "", secret)
+        self.assertFalse(d.trusted)
+        self.assertEqual(d.reason, "source not the trusted gateway")
 
     def test_strip_internal_headers(self):
         # exercise the handler's strip logic through a minimal fake
@@ -663,6 +717,249 @@ class SystemPromptTests(unittest.TestCase):
         chat_request(self.port, principal="test-user")
         caps = [c for c in self.mock.state.received_max_tokens if c is not None]
         self.assertNotIn(2048, caps)
+
+
+# ---------------------------------------------------------------------------
+# task 15a R45: shared-secret trust boundary
+# ---------------------------------------------------------------------------
+
+class SecretTrustTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.mock = MockUpstream()
+        cls.adapter_port = free_port()
+        cls.secret = "test-gateway-secret-not-for-production"
+        fd, cls.secret_path = tempfile.mkstemp(prefix="gw-secret-")
+        with os.fdopen(fd, "w") as handle:
+            handle.write(cls.secret + "\n")
+        cls.adapter = AdapterProcess(cls.mock.port, cls.adapter_port,
+                                     extra_args=["--gateway-secret-file", cls.secret_path])
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.adapter.stop()
+        cls.mock.stop()
+        os.unlink(cls.secret_path)
+
+    def setUp(self):
+        s = self.mock.state
+        with s.lock:
+            s.received_headers = []
+            s.received_max_tokens = []
+            s.client_gone = 0
+            s.delay = 0.0
+            s.reject_above_max_tokens = 0
+            s.error_status = 0
+            s.stream_events = 3
+            s.stream_interval = 0.2
+
+    def test_correct_secret_accepted(self):
+        status, _, _ = chat_request(self.adapter_port, principal="test-user",
+                                    gateway_secret=self.secret)
+        self.assertEqual(status, 200)
+
+    def test_wrong_secret_rejected(self):
+        status, _, body = chat_request(self.adapter_port, principal="test-user",
+                                       gateway_secret="wrong-secret")
+        self.assertEqual(status, 401)
+        self.assertIn(b"gateway secret invalid", body)
+
+    def test_missing_secret_rejected(self):
+        status, _, body = chat_request(self.adapter_port, principal="test-user")
+        self.assertEqual(status, 401)
+        self.assertIn(b"gateway secret missing", body)
+
+    def test_secret_never_forwarded_upstream(self):
+        status, _, _ = chat_request(self.adapter_port, principal="test-user",
+                                    gateway_secret=self.secret)
+        self.assertEqual(status, 200)
+        last = self.mock.state.received_headers[-1]
+        for name in last:
+            self.assertNotEqual(name.lower(), "x-ai-buddy-gateway-auth")
+
+
+class SecretFileValidationTests(unittest.TestCase):
+    """A configured secret file that is missing or empty must abort startup."""
+
+    def setUp(self):
+        self.mock = MockUpstream()
+
+    def tearDown(self):
+        self.mock.stop()
+
+    def test_missing_secret_file_exits(self):
+        with self.assertRaises(RuntimeError):
+            AdapterProcess(self.mock.port, free_port(),
+                           extra_args=["--gateway-secret-file", "/nonexistent/secret-file.txt"])
+
+    def test_empty_secret_file_exits(self):
+        fd, path = tempfile.mkstemp(prefix="gw-empty-")
+        os.close(fd)
+        try:
+            with self.assertRaises(RuntimeError):
+                AdapterProcess(self.mock.port, free_port(),
+                               extra_args=["--gateway-secret-file", path])
+        finally:
+            os.unlink(path)
+
+
+# ---------------------------------------------------------------------------
+# task 15a R46/R48: connection limit and explicit context
+# ---------------------------------------------------------------------------
+
+class ConnectionLimitTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.mock = MockUpstream()
+        cls.adapter_port = free_port()
+        cls.adapter = AdapterProcess(cls.mock.port, cls.adapter_port,
+                                     extra_args=["--max-connections", "1"])
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.adapter.stop()
+        cls.mock.stop()
+
+    def setUp(self):
+        s = self.mock.state
+        with s.lock:
+            s.received_headers = []
+            s.received_max_tokens = []
+            s.client_gone = 0
+            s.delay = 0.0
+            s.reject_above_max_tokens = 0
+            s.error_status = 0
+            s.stream_events = 3
+            s.stream_interval = 0.2
+
+    def test_second_request_gets_503_while_first_holds_the_slot(self):
+        s = self.mock.state
+        with s.lock:
+            s.delay = 1.0
+        results = {}
+
+        def do_chat():
+            try:
+                status, _, _ = chat_request(self.adapter_port, principal="test-user", timeout=15)
+                results["chat"] = status
+            except OSError as exc:
+                results["chat"] = exc
+
+        first = threading.Thread(target=do_chat)
+        first.start()
+        time.sleep(0.3)  # let the chat request occupy the only slot
+        status, _, body = chat_request(self.adapter_port, path="/llm/props", method="GET",
+                                       principal="test-user", timeout=15)
+        self.assertEqual(status, 503)
+        self.assertIn(b"too many concurrent connections", body)
+        first.join()
+        self.assertEqual(results.get("chat"), 200)
+
+    def test_slot_is_released_afterwards(self):
+        # the limit must not leak: a fresh request is served normally
+        status, _, _ = chat_request(self.adapter_port, principal="test-user")
+        self.assertEqual(status, 200)
+
+
+class MidstreamStallTests(unittest.TestCase):
+    """An upstream that stalls mid-stream must end the response cleanly.
+
+    The adapter's upstream timeout also bounds body reads, so a stream that
+    goes silent after the headers must be truncated and closed (instead of
+    hanging the client), and the upstream connection must actually be closed.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.mock = MockUpstream()
+        cls.adapter_port = free_port()
+        # upstream-timeout 2s: the adapter gives up on the stalled stream
+        # after two seconds and closes both connections
+        cls.adapter = AdapterProcess(cls.mock.port, cls.adapter_port,
+                                     extra_args=["--upstream-timeout", "2"])
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.adapter.stop()
+        cls.mock.stop()
+
+    def setUp(self):
+        s = self.mock.state
+        with s.lock:
+            s.received_headers = []
+            s.received_max_tokens = []
+            s.client_gone = 0
+            s.delay = 0.0
+            s.reject_above_max_tokens = 0
+            s.error_status = 0
+            s.stream_events = 5
+            s.stream_interval = 0.1
+            s.stall_after_events = 1
+            s.stall_seconds = 6.0
+
+    def test_midstream_stall_truncates_and_closes(self):
+        # a raw socket keeps the exact wire behaviour visible: http.client
+        # would swallow the buffered first event when the chunked stream is
+        # truncated, while the raw view shows what the client really gets
+        body = json.dumps({"model": "m",
+                           "messages": [{"role": "user", "content": "hi"}],
+                           "stream": True}).encode()
+        request = (b"POST /llm/v1/chat/completions HTTP/1.1\r\n"
+                   b"Host: 127.0.0.1\r\n"
+                   b"Content-Type: application/json\r\n"
+                   b"Content-Length: " + str(len(body)).encode() + b"\r\n"
+                   b"X-AI-Buddy-Principal: test-user\r\n"
+                   b"Connection: close\r\n"
+                   b"\r\n" + body)
+        sock = socket.create_connection(("127.0.0.1", self.adapter_port), timeout=15)
+        sock.sendall(request)
+        sock.settimeout(12)
+        started = time.monotonic()
+        data = b""
+        try:
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+        except (socket.timeout, ConnectionResetError):
+            pass
+        finally:
+            elapsed = time.monotonic() - started
+            sock.close()
+        # the response started, the first event got through, the stream was
+        # truncated (not the full 5 events, no chunked terminator) and the
+        # adapter ended it at its own upstream timeout (~2 s) instead of
+        # hanging on the dead upstream
+        self.assertIn(b"200", data)
+        self.assertIn(b"data:", data)
+        self.assertLess(data.count(b"data:"), 5)
+        self.assertFalse(data.endswith(b"0\r\n\r\n"))
+        self.assertGreaterEqual(elapsed, 1.5)
+        self.assertLess(elapsed, 6)
+
+
+class ExplicitCtxTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.mock = MockUpstream()
+        cls.adapter_port = free_port()
+        cls.adapter = AdapterProcess(cls.mock.port, cls.adapter_port,
+                                     extra_args=["--ctx", "4096"])
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.adapter.stop()
+        cls.mock.stop()
+
+    def test_explicit_ctx_overrides_metric_derivation(self):
+        # the mock /metrics reports 2048 MiB (derivation would yield 64768);
+        # --ctx 4096 must win for models that need an explicit horizon (R48)
+        status, _, body = chat_request(self.adapter_port, path="/llm/props", method="GET",
+                                       principal="test-user")
+        self.assertEqual(status, 200)
+        data = json.loads(body)
+        self.assertEqual(data["default_generation_settings"]["n_ctx"], 4096)
 
 
 if __name__ == "__main__":

@@ -436,6 +436,10 @@ type route struct {
 	// pool is the configured resource pool name of the route (empty
 	// when unlimited); it labels access log and debug entries.
 	pool string
+	// upstreamSecret is the shared secret presented to the upstream
+	// as X-AI-Buddy-Gateway-Auth (empty when the route configures
+	// no upstream_secret_file); task 15a R45.
+	upstreamSecret string
 	// sched gates the route when it references a resource pool that
 	// limits rate or concurrency; nil means the route is unlimited.
 	// Routes sharing a pool share the same scheduler instance.
@@ -453,6 +457,11 @@ const (
 	headerPrivileges = "X-AI-Buddy-Privileges"
 	headerRequestID  = "X-AI-Buddy-Request-ID"
 	headerClientIP   = "X-AI-Buddy-Client-IP"
+	// headerGatewayAuth carries the per-route shared secret to an
+	// upstream that verifies internal gateway authorization (task
+	// 15a R45). It is only set when the route configures an
+	// upstream_secret_file; the secret itself is never logged.
+	headerGatewayAuth = "X-AI-Buddy-Gateway-Auth"
 )
 
 // authContextKey is the private context key under which the handler
@@ -540,20 +549,23 @@ func resolveClientIP(r *http.Request, trustedPrefixes []netip.Prefix) (netip.Add
 	return client, true
 }
 
-// newReverseProxy builds the reverse proxy for the given upstream origin
-// and transport. The Rewrite function routes every request to the target
-// origin with SetURL, which joins the (empty) target base path and
-// rewrites the outbound Host header to the target's host, and attaches
-// the internal authorization-context headers from the request-local
-// context. Setting them inside Rewrite happens after the standard library
-// removed the hop-by-hop headers, so a manipulated Connection header
+// newReverseProxy builds the reverse proxy for the given upstream origin,
+// transport and optional shared upstream secret. The Rewrite function routes
+// every request to the target origin with SetURL, which joins the (empty)
+// target base path and rewrites the outbound Host header to the target's
+// host, and attaches the internal authorization-context headers from the
+// request-local context. When upstreamSecret is non-empty (task 15a R45) it
+// is additionally presented as X-AI-Buddy-Gateway-Auth so the upstream can
+// verify that the request really comes from a configured gateway; the secret
+// is never logged. Setting them inside Rewrite happens after the standard
+// library removed the hop-by-hop headers, so a manipulated Connection header
 // cannot delete them again. FlushInterval -1 flushes after every write so
 // that SSE events reach the client immediately instead of waiting for a
 // full buffer. Client cancellation propagates automatically because
 // ReverseProxy derives the upstream request from the inbound request
 // context. The error handler answers unreachable upstreams with 502,
 // upstream timeouts with 504 and exceeded body limits with 413.
-func newReverseProxy(target *url.URL, transport http.RoundTripper) *httputil.ReverseProxy {
+func newReverseProxy(target *url.URL, transport http.RoundTripper, upstreamSecret string) *httputil.ReverseProxy {
 	return &httputil.ReverseProxy{
 		Transport:     transport,
 		FlushInterval: -1,
@@ -568,6 +580,9 @@ func newReverseProxy(target *url.URL, transport http.RoundTripper) *httputil.Rev
 				pr.Out.Header.Set(headerPrivileges, strings.Join(ac.privileges, ","))
 				pr.Out.Header.Set(headerClientIP, ac.clientIP.String())
 				pr.Out.Header.Set(headerRequestID, ac.requestID)
+			}
+			if upstreamSecret != "" {
+				pr.Out.Header.Set(headerGatewayAuth, upstreamSecret)
 			}
 		},
 	}
@@ -622,7 +637,7 @@ func buildRoutes(cfg *Config) ([]route, []*http.Transport, error) {
 			uploadTimeout:     rc.resolvedUploadTimeout(cfg),
 			pool:              rc.ResourcePool,
 			sched:             sched,
-			proxy:             newReverseProxy(target, transport),
+			proxy:             newReverseProxy(target, transport, rc.upstreamSecret),
 		})
 	}
 	sort.Slice(routes, func(i, j int) bool {

@@ -45,6 +45,16 @@ type RouteConfig struct {
 	// http.upload_timeout_seconds for this route. It must be positive;
 	// a missing field means the global value.
 	UploadTimeoutSeconds *int `json:"upload_timeout_seconds"`
+	// UpstreamSecretFile optionally names a file holding the shared
+	// secret this route presents to its upstream as the internal
+	// X-AI-Buddy-Gateway-Auth header (task 15a R45). It resolves
+	// against the configuration file's directory, like keys_file.
+	// The secret is never logged. A missing or empty file aborts
+	// configuration loading.
+	UpstreamSecretFile string `json:"upstream_secret_file"`
+
+	// upstreamSecret is the resolved secret content, set by loadConfig.
+	upstreamSecret string
 }
 
 // resolvedMaxBodyBytes returns the effective upload limit of this route
@@ -157,6 +167,28 @@ func loadConfig(path string) (*Config, error) {
 		cfg.keysPath = cfg.KeysFile
 	} else {
 		cfg.keysPath = filepath.Join(filepath.Dir(path), cfg.KeysFile)
+	}
+	// Resolve and read every route's upstream secret (task 15a R45).
+	// The secret never appears in an error message: only the configured
+	// path and the route index are reported.
+	for i := range cfg.Routes {
+		rc := &cfg.Routes[i]
+		if rc.UpstreamSecretFile == "" {
+			continue
+		}
+		secretPath := rc.UpstreamSecretFile
+		if !filepath.IsAbs(secretPath) {
+			secretPath = filepath.Join(filepath.Dir(path), secretPath)
+		}
+		data, err := os.ReadFile(secretPath)
+		if err != nil {
+			return nil, fmt.Errorf("routes[%d]: upstream_secret_file: %w", i, err)
+		}
+		secret := strings.TrimSpace(string(data))
+		if secret == "" {
+			return nil, fmt.Errorf("routes[%d]: upstream_secret_file %q is empty", i, rc.UpstreamSecretFile)
+		}
+		rc.upstreamSecret = secret
 	}
 	return &cfg, nil
 }

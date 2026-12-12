@@ -21,21 +21,28 @@ serving, no ASR/TTS/image generation, no tool orchestration. The HyoAI clock
 ("current_time") tool runs entirely in the browser; this adapter only passes
 the OpenAI tool-calling fields through untouched.
 
-Trust boundary (task 14a):
+Trust boundary (task 14a, hardened in task 15a R45):
   The gateway may attach internal authorization headers (X-AI-Buddy-Principal,
-  X-AI-Buddy-Privileges, X-AI-Buddy-Request-ID, X-AI-Buddy-Client-IP). This
+  X-AI-Buddy-Privileges, X-AI-Buddy-Request-ID, X-AI-Buddy-Client-IP) and,
+  when configured, the shared-secret header X-AI-Buddy-Gateway-Auth. This
   adapter trusts them ONLY when the request originates from the explicitly
-  configured --trusted-gateway address. On protected endpoints a missing,
-  ambiguous or invalid principal is rejected. The internal headers and the
-  client's own credentials are NEVER forwarded to the upstream.
+  configured --trusted-gateway address AND, when --gateway-secret-file is
+  set, carries the matching shared secret. The source-IP check alone is
+  deliberately not treated as a sufficient guarantee; the secret is a second,
+  independent factor. On protected endpoints a missing, ambiguous or invalid
+  principal is rejected. The internal headers, the shared secret and the
+  client's own credentials are NEVER forwarded to the upstream and never
+  logged.
 
-Resource discipline:
-  single-threaded-per-request ThreadingHTTPServer with daemon threads, bounded
-  upstream and request timeouts, a request body size cap, and the upstream
-  connection is closed after every request so nothing leaks.
+Resource discipline (task 15a R46):
+  ThreadingHTTPServer with daemon threads and a cap on concurrently processed
+  requests (--max-connections; excess requests get 503), bounded upstream and
+  request timeouts, a request body size cap, and the upstream connection is
+  closed after every request so nothing leaks.
 """
 
 import argparse
+import hmac
 import http.client
 import http.server
 import json
@@ -44,6 +51,7 @@ import re
 import signal
 import socket
 import sys
+import threading
 import time
 import urllib.parse
 
@@ -65,11 +73,14 @@ INTERNAL_PREFIX = "x-ai-buddy-"
 # (unauthenticated, loopback) upstream either.
 STRIP_UPSTREAM_HEADERS = {"authorization", "x-api-key", "cookie"}
 
-# gewell KV-capacity derivation (gemma4-31b-g32 with fp8 KV, verified against
-# the gewell startup event): kv 2048 MiB -> 64,512 tokens, 4096 MiB -> 146,432
-# tokens per request. The per-request sliding-window ring is reserved out of
-# the same pool, so the usable horizon is (pool - ring) / bytes_per_token,
-# floored to whole 256-token global pages.
+# gewell KV-capacity derivation (task 15a R48): the constants below are
+# MODEL-SPECIFIC. They were derived for gemma4-31b-g32 with fp8 KV on gewell
+# (verified against the gewell startup event): kv 2048 MiB -> 64,512 tokens,
+# 4096 MiB -> 146,432 tokens per request. The per-request sliding-window ring
+# is reserved out of the same pool, so the usable horizon is
+# (pool - ring) / bytes_per_token, floored to whole 256-token global pages.
+# A different model, KV quantization or engine needs its own constants or an
+# explicit --ctx value; there is deliberately no generic model abstraction.
 LOCAL_RING_BYTES = 50 * 16 * 1024 * 2 * 272   # 425 MiB per execution (fp8)
 GLOBAL_BYTES_PER_TOKEN = 26_240               # 10 full layers, 4 heads, fp8 rows
 GLOBAL_PAGE_TOKENS = 256
@@ -116,8 +127,17 @@ def normalize_max_tokens(body, default):
 
 
 def budget_error(resp_body):
-    """True when gewell refused because prompt plus output exceed the KV budget."""
-    return b"exceed the configured GPU KV capacity" in resp_body or b"budget" in resp_body
+    """True when the upstream refused because prompt plus output exceed the
+    KV/context budget (task 15a R47).
+
+    Only explicitly identified capacity errors match: gewell's own
+    KV-capacity refusal and the standard vLLM/OpenAI context-length refusal.
+    A generic 'budget' substring is deliberately NOT matched so unrelated
+    errors are never retried; adding a pattern requires the exact upstream
+    error text.
+    """
+    return (b"exceed the configured GPU KV capacity" in resp_body
+            or b"maximum context length" in resp_body)
 
 
 # ---------------------------------------------------------------------------
@@ -230,6 +250,26 @@ class Props:
 # system-prompt injection (carried over from the production proxy)
 # ---------------------------------------------------------------------------
 
+def load_gateway_secret(path):
+    """Read the shared gateway secret from a protected file (task 15a R45).
+
+    Returns "" when no file is configured (source-IP-only mode). A configured
+    file must exist, be readable and contain a non-empty secret; the secret
+    itself is never logged and never leaves the adapter (the header it is
+    carried in is stripped before the upstream request).
+    """
+    if not path:
+        return ""
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            secret = handle.read().strip()
+    except OSError as exc:
+        sys.exit("cannot read --gateway-secret-file: %s" % exc)
+    if not secret:
+        sys.exit("--gateway-secret-file %r is empty" % path)
+    return secret
+
+
 def load_system_prompt(text):
     """Resolve --system-prompt: inline text, @file reference, or empty."""
     if not text:
@@ -257,6 +297,10 @@ def inject_system_prompt(body, prompt, only_if_absent=False):
         payload = json.loads(body.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
         return body, "none"
+    if not isinstance(payload, dict):
+        # R49 (task 15a): only JSON objects can carry a messages list;
+        # anything else is forwarded untouched instead of crashing here.
+        return body, "none"
     messages = payload.get("messages")
     if not isinstance(messages, list):
         return body, "none"
@@ -283,18 +327,30 @@ class TrustDecision:
         self.reason = reason
 
 
-def evaluate_trust(headers, client_ip, trusted_gateway, required_privilege):
+def evaluate_trust(headers, client_ip, trusted_gateway, required_privilege, gateway_secret=""):
     """Decide whether a request carries valid internal authorization.
 
     The internal X-AI-Buddy-* headers are trusted only when the request source
-    is the configured gateway address. A missing, ambiguous (duplicated) or
-    empty principal is invalid; when a privilege is required it must be present
-    in X-AI-Buddy-Privileges.
+    is the configured gateway address. When a shared secret is configured
+    (task 15a R45) the request must additionally present it in
+    X-AI-Buddy-Gateway-Auth; the source-IP check alone is deliberately not a
+    sufficient guarantee. A missing, ambiguous (duplicated) or empty principal
+    is invalid; when a privilege is required it must be present in
+    X-AI-Buddy-Privileges.
     """
     if not trusted_gateway:
         return TrustDecision(False, None, "no trusted gateway configured")
     if client_ip != trusted_gateway:
         return TrustDecision(False, None, "source not the trusted gateway")
+
+    if gateway_secret:
+        secrets = [v for k, v in headers.items() if k.lower() == "x-ai-buddy-gateway-auth"]
+        if len(secrets) == 0:
+            return TrustDecision(False, None, "gateway secret missing")
+        if len(secrets) > 1:
+            return TrustDecision(False, None, "ambiguous gateway secret")
+        if not hmac.compare_digest(secrets[0].strip(), gateway_secret):
+            return TrustDecision(False, None, "gateway secret invalid")
 
     principals = [v for k, v in headers.items() if k.lower() == "x-ai-buddy-principal"]
     if len(principals) == 0:
@@ -325,9 +381,14 @@ def evaluate_trust(headers, client_ip, trusted_gateway, required_privilege):
 # request handler
 # ---------------------------------------------------------------------------
 
-def make_handler(options, upstream, props, system_prompt_text):
+def make_handler(options, upstream, props, system_prompt_text, gateway_secret=""):
     prefix = options.prefix.rstrip("/")
     max_body = options.max_body_bytes
+    # R46 (task 15a): cap the number of concurrently processed requests so a
+    # burst cannot exhaust threads, memory or upstream capacity. Idle
+    # keep-alive connections hold no slot; an in-flight request (including an
+    # SSE stream) holds exactly one.
+    conn_sem = threading.BoundedSemaphore(max(1, options.max_connections))
 
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -395,17 +456,32 @@ def make_handler(options, upstream, props, system_prompt_text):
             else:
                 rest = path
 
+            # the health probe stays answerable even when all request slots
+            # are busy, so load never turns the adapter into a false-down
             if rest == "/healthz" or rest == "/":
                 self._respond(200, json.dumps({"status": "ok", "service": "inference-adapter"}).encode(),
                               ERROR_JSON)
                 return
+
+            if not conn_sem.acquire(blocking=False):
+                self._respond(503, error_body("too many concurrent connections", "server_overloaded",
+                                              "server_error"))
+                log("rejected %s %s from %s: connection limit reached" % (self.command, rest, self._client_ip()))
+                return
+            try:
+                self._dispatch(rest)
+            finally:
+                conn_sem.release()
+
+        def _dispatch(self, rest):
             if rest.rstrip("/") not in ("/props", "/v1/models", "/v1/chat/completions", "/v1/completions"):
                 self._respond(404, error_body("not found", "invalid_request_error"))
                 return
 
             # protected endpoint: require valid internal authorization
             decision = evaluate_trust(self.headers, self._client_ip(),
-                                      options.trusted_gateway, options.required_privilege)
+                                      options.trusted_gateway, options.required_privilege,
+                                      gateway_secret)
             if not decision.trusted:
                 # a valid principal without the required privilege is forbidden
                 # (403); anything else lacks valid authorization (401)
@@ -509,6 +585,15 @@ def make_handler(options, upstream, props, system_prompt_text):
                         self.wfile.flush()
                     self.wfile.write(b"0\r\n\r\n")
                 self.wfile.flush()
+            except socket.timeout:
+                # the upstream went silent mid-response (task 15a): the
+                # response headers (and possibly part of the body) are already
+                # on the wire, so the only clean outcome is to end the stream
+                # here and close the connection — the client sees a truncated
+                # response instead of hanging on a dead upstream, and the
+                # upstream connection is closed in the finally block.
+                self.close_connection = True
+                log("upstream stream timeout %s %s" % (self.command, rest))
             except (BrokenPipeError, ConnectionResetError):
                 # client went away: stop reading the upstream and let it see the
                 # closed connection (cancellation propagation)
@@ -596,8 +681,13 @@ def parse_args(argv=None):
                         help="gateway route prefix to strip; both prefixed and bare paths are accepted")
     parser.add_argument("--trusted-gateway", default="",
                         help="source IP whose X-AI-Buddy-* headers are trusted; empty = protected endpoints reject all")
+    parser.add_argument("--gateway-secret-file", default="",
+                        help="file with the shared secret the trusted gateway must present in "
+                             "X-AI-Buddy-Gateway-Auth (empty = source-IP check only)")
     parser.add_argument("--required-privilege", default="",
                         help="privilege that must be present in X-AI-Buddy-Privileges (empty = not required)")
+    parser.add_argument("--max-connections", type=int, default=16,
+                        help="maximum number of concurrently processed requests; excess requests get 503")
     parser.add_argument("--max-tokens", type=int, default=2048,
                         help="output cap injected when the request has none (0: never inject)")
     parser.add_argument("--ctx", type=int, default=0,
@@ -634,23 +724,23 @@ class AdapterServer(http.server.ThreadingHTTPServer):
 
 def main(argv=None):
     options = parse_args(argv)
+    gateway_secret = load_gateway_secret(options.gateway_secret_file)
     upstream = Upstream(options.upstream_host, options.upstream_port, options.upstream_timeout)
     props = Props(upstream, options)
     system_prompt_text = load_system_prompt(options.system_prompt)
-    handler = make_handler(options, upstream, props, system_prompt_text)
+    handler = make_handler(options, upstream, props, system_prompt_text, gateway_secret)
     server = AdapterServer((options.listen_host, options.listen_port), handler)
 
     def shutdown(_signum, _frame):
         log("signal received, shutting down")
         # shutdown() must not run inside the signal handler's thread
-        import threading
         threading.Thread(target=server.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
-    log("inference adapter listening on %s:%d (upstream %s:%d, trusted-gateway=%r)"
+    log("inference adapter listening on %s:%d (upstream %s:%d, trusted-gateway=%r, secret-auth=%s, max-connections=%d)"
         % (options.listen_host, options.listen_port, options.upstream_host, options.upstream_port,
-           options.trusted_gateway))
+           options.trusted_gateway, "on" if gateway_secret else "off", options.max_connections))
     server.serve_forever()
     server.server_close()
 

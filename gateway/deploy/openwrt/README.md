@@ -27,9 +27,10 @@ Die Dateien sind:
 
 Ein **dedizierter** Systembenutzer lässt sich auf einer minimalen OpenWrt-
 Installation nicht sauber anlegen: `busybox adduser -S` meldet *„no uids
-left"* (der System-UID-Bereich ist erschöpft), ein normales `adduser`
-vergibt eine reservierte UID (2) mit Gruppenfehlersmeldung. Es werden
-keine zusätzlichen Pakete installiert.
+left"* (der System-UID-Bereich ist erschöpft — erneut geprüft am 2026-12-12
+in Task 15a, Befund R34), ein normales `adduser` vergibt eine reservierte
+UID (2) mit Gruppenfehlersmeldung. Es werden keine zusätzlichen Pakete
+installiert.
 
 Das Gateway läuft deshalb **unprivilegiert** als die vorhandenen Konten
 `nobody`/`nogroup` (UID/GID 65534). `config.json` und `keys.json` gehören
@@ -82,7 +83,10 @@ sh install.sh
 
 `install.sh` ist idempotent:
 
-- kopiert das Binary nach `/usr/bin/ai-buddy-gateway`,
+- kopiert das Binary **atomar** nach `/usr/bin/ai-buddy-gateway` (R35,
+  Task 15a: Kopie auf eine temporäre Datei im selben Dateisystem plus `mv` —
+  ein laufender Prozess wird nie inplace ersetzt und ein fehlgeschlagener
+  Kopiervorgang lässt keine halbe Datei zurück),
 - legt `/etc/ai-buddy-gateway/` mit restriktiven Rechten an,
 - kopiert `config.json` und `keys.json` **nur wenn sie fehlen** – vorhandene
   Konfigurationen und Key-Stores werden bei einem Update **niemals
@@ -105,6 +109,12 @@ Logs (JSON) laufen über procd in das Systemlogging:
 ```sh
 logread | ai-buddy-gateway   # bzw. grep auf "ai-buddy-gateway" / Request-IDs
 ```
+
+**Termination-Timeout (R36, Task 15a):** Das Init-Script setzt
+`procd_set_param term_timeout 35`. Das Gateway braucht nach SIGTERM bis zu
+`shutdown_timeout_seconds` (Standard 30 s), um laufende Requests abzudrainen;
+procd sendet erst danach SIGKILL und unterbricht damit kein drainendes
+Gateway.
 
 ### Autostart (nur wenn gewünscht)
 

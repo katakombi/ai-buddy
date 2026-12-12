@@ -1,51 +1,16 @@
 {
-  "listen": "127.0.0.1:9100",
+  "listen": "192.168.8.1:9100",
   "keys_file": "keys-staging.json",
-  "http": {
-    "read_header_timeout_seconds": 10,
-    "idle_timeout_seconds": 60,
-    "max_header_bytes": 32768,
-    "max_body_bytes": 33554432,
-    "upload_timeout_seconds": 120,
-    "shutdown_timeout_seconds": 30
-  },
-  "logging": {
-    "level": "info",
-    "requests": true,
-    "client_ip": false
-  },
   "routes": [
     {
       "prefix": "/llm",
-      "upstream": "http://127.0.0.1:8886",
-      "strip_prefix": true,
-      "required_privilege": "service.llm",
-      "resource_pool": "llm-staging"
-    },
-    {
-      "prefix": "/dead",
-      "upstream": "http://127.0.0.1:9",
-      "strip_prefix": true,
-      "required_privilege": "service.llm",
-      "resource_pool": "llm-staging"
-    },
-    {
-      "prefix": "/slow",
-      "upstream": "http://127.0.0.1:18081",
+      "upstream": "http://192.168.0.37:8886",
       "strip_prefix": true,
       "required_privilege": "service.llm",
       "resource_pool": "llm-staging",
-      "response_header_timeout_seconds": 3
-    },
-    {
-      "prefix": "/slowllm",
-      "upstream": "http://127.0.0.1:8887",
-      "strip_prefix": true,
-      "required_privilege": "service.llm",
-      "resource_pool": "llm-staging"
+      "upstream_secret_file": "gateway-auth.txt"
     }
   ],
-  "trusted_proxies": [],
   "resource_pools": {
     "llm-staging": {
       "requests_per_minute": 60,
