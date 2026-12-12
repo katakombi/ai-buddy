@@ -1,0 +1,41 @@
+# AI-Buddy inference adapter as a user-level systemd unit (gpu25, staging).
+#
+# Staging service introduced by task 15c: the isolated inference adapter that
+# bridges the Flint 2 gateway (10.77.0.2:9100 over WireGuard) to the local
+# gewell engine (127.0.0.1:8889). It binds the LAN address 192.168.0.37:8886,
+# runs unprivileged as the logged-in user, and trusts only the gateway source
+# IP (192.168.0.76) plus the shared X-AI-Buddy-Gateway-Auth secret (R45/R50).
+#
+# This is a STAGING unit. It is fully separate from the production services
+# (hyoai-proxy.service, gewell.service, parakeet.service, strata.service) and
+# must never replace or touch them.
+#
+# Deploy with:
+#   mkdir -p ~/.config/systemd/user
+#   scp adapter/deploy/ai-buddy-adapter.service <host>:~/.config/systemd/user/
+#   ssh <host> 'systemctl --user daemon-reload && systemctl --user enable --now ai-buddy-adapter.service'
+# Logs (bounded by journald): journalctl --user -u ai-buddy-adapter.service -f
+#
+# Boot persistence: the unit is enabled (WantedBy=default.target) and relies on
+# user lingering (loginctl enable-linger) so it starts after a reboot without an
+# interactive login — the same mechanism the production user units use.
+
+[Unit]
+Description=AI-Buddy inference adapter (staging: Flint 2 gateway to gewell)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/ai-buddy-staging/app
+ExecStart=/usr/bin/python3 %h/ai-buddy-staging/app/inference_adapter.py --listen-host 192.168.0.37 --listen-port 8886 --upstream-host 127.0.0.1 --upstream-port 8889 --trusted-gateway 192.168.0.76 --gateway-secret-file %h/ai-buddy-staging/config/gateway-auth.txt --required-privilege service.llm --max-connections 8 --max-tokens 2048
+Restart=always
+RestartSec=5
+# Bounded resource consumption (task 15c): cap memory and the thread/process
+# count. The --max-connections flag above independently bounds concurrent
+# request slots (R46/R51); these systemd limits are defence in depth.
+MemoryMax=512M
+TasksMax=64
+
+[Install]
+WantedBy=default.target

@@ -1,5 +1,5 @@
 <!-- pi-language: de -->
-# Staging-Integration: Go-Gateway + Inferenzadapter (Task 14b + 15a + 15b)
+# Staging-Integration: Go-Gateway + Inferenzadapter (Task 14b + 15a + 15b + 15c)
 
 Stand: 2026-12-12, Referenz `develop` (Task 14a: `ec4ad07`, Task 14b: `8b1b3c7`,
 Task 15a: dieser Stand). Begleitdokumente: `staging.md` (Ressourcenplan),
@@ -517,3 +517,157 @@ autossh blieb aktiv; Gewell unverändert.
   Gateway 9100 (aus 14b/15a übernommen); Härtung der LAN-Erreichbarkeit von
   8886 (ufw auf gpu25 — nur wirksam gegen nicht masqueradete Quellen, siehe
   9.2); dauerhafte Adapter-Betreuung erst mit der Migrationsaufgabe.
+
+---
+
+## 11. Task 15c: Dauerhafter Staging-Betrieb und HyoAI-Release-Update (2026-12-12)
+
+Task 15c macht `https://ai-dev.kombrink.page` zu einer dauerhaft nutzbaren
+Staging-Instanz und aktualisiert HyoAI auf Release v1.9.1 — sowohl in der
+Produktion als auch im Staging, bei unveränderter Produktions-Backend-Architektur.
+Alle Arbeiten erfolgten auf dem Develop-Zweig (Referenz-Commit `de264d0`).
+
+### 11.1 HyoAI-Frontend-Update auf v1.9.1
+
+- **Release-Ermittlung:** Neuestes stabiles Release von `hyoai-upstream`
+  (`https://github.com/zenetys/hyoai.git`) ist v1.9.1 (Tag `b73b48f`, 2026-12-12),
+  ein Patch über dem bisherigen Subtree-Stand v1.9.0. Delta: 4 Commits, 5 Dateien,
+  keine API-/Proxy-Kompatibilitätsprobleme.
+- **Subtree-Pull:** `git subtree pull --squash` auf die explizite Referenz v1.9.1
+  (ohne Re-Initialisierung): Commit `a8cafcd` plus Merge `6ecccb4` — genau die 5
+  erwarteten Dateien, deutsches Overlay unversehrt, `package.json` bei 1.9.1.
+- **Locale-Overlay:** v1.9.1 fügt keine neuen Übersetzungsschlüssel hinzu
+  (`de.json` bleibt bei 911 Schlüsseln, identische Schlüsselmenge wie en/fr). Der
+  einzige Verhaltenswechsel (Commit 933897e) ergänzt `resolveLocale()` plus
+  `UNSUPPORTED_BROWSER_LOCALE 'en'`; deutsche Browser bleiben auf `de`. Der
+  Upstream-Test `locale.test.ts` (nimmt an, `de` sei kein gültiges Locale) wurde in
+  einem separaten Overlay-Commit `370cbd9` an das Overlay angepasst.
+- **Verifikation:** Vitest 925/925, `tsc --noEmit` und ESLint grün.
+  `prettier --check` meldet nur die unangetastete vendored Datei
+  `lib/chat/__tests__/headless.test.ts` (vorbestehende kosmetische
+  Umgebungsabweichung; nicht umformatiert, keine `package-lock.json` ergänzt).
+- **Gemeinsamer Build:** Ein statischer Produktions-Build (Next.js 16.4.6
+  Turbopack, 6 Seiten, 197 Dateien) für beide Umgebungen. `next.config.ts`
+  exportiert statisch nur bei `NODE_ENV=production`; `config.json` wird bei der
+  Auslieferung injiziert (kein `public/config.json` im Export). Version 1.9.1 via
+  `NEXT_PUBLIC_APP_VERSION` in 3 Chunks eingebettet; deutscher Katalog in Chunks.
+
+### 11.2 Produktions-Swap auf gpu25
+
+Der v1.9.1-Build wurde per Blue-Green-Doppel-Rename atomar getauscht
+(`mv ~/hyoai/out ~/hyoai/out.bak-v190-20261212 && mv ~/hyoai/out.v191 ~/hyoai/out`)
+— ohne Proxy-Neustart, sofort wirksam (der Produktions-Proxy liest Static-Dateien
+pro Anfrage von Disk und sendet `cache-control no-store`). Validierung: `healthz`
+und UI 200, 1.9.1-Marker in Chunks, deutscher Katalog, `/config.json` 200,
+`/llm/v1/models` ohne Schlüssel korrekt 401; authentifizierte Prüfung auf gpu25
+(Modelle, Chat „PONG“, SSE, `tool_calls` mit `current_time`) bestanden;
+Produktionsmonitor stabil (`changes` 0/0/0). Rollback: `mv out out.failed-v191 &&
+mv out.bak-v190-20261212 out`. Vorbestehendes Backup `out.bak-v182-20261212`
+blieb unberührt.
+
+### 11.3 Dauerhafter Gateway-Betrieb auf Flint 2
+
+- **Dauerhafter Key-Store:** `keys-staging.json` (root:nogroup 640) mit zwei
+  Schlüsseln (`staging-llm` mit Profil `llm-user`, `staging-bare` ohne Profil),
+  gespeichert als SHA-256-Digests; der alte Wegwerf-Store wurde als `.pre-15c`
+  gesichert. Klartexte liegen am sicheren Abrufort auf diphda
+  (`~/ai-buddy-staging/secrets/`, Verzeichnis 0700, Dateien 0600).
+- **Autostart:** `/etc/init.d/ai-buddy-gateway enable` (rc.d `K10`/`S99`). Der
+  Dienst läuft unprivilegiert als nobody/nogroup auf `10.77.0.2:9100`.
+- **Auto-Restart:** procd `respawn` (bei Crash). Begrenzte Ressourcen über den
+  `llm-staging`-Pool (max_concurrent 2, queue 4, rpm 60, burst 4, wait 10); keine
+  zusätzlichen procd-Ulimits (bewusst, um init-Skript-Divergenz zu vermeiden).
+- **Validiert (Neustart-Test, kein Host-Reboot):** `kill -9` → procd startet neu
+  (PID-Wechsel), Port 9100 lauscht wieder, `logread` zeigt „gateway listening“.
+
+### 11.4 Dauerhafter Inferenzadapter auf gpu25
+
+- **Systemd-User-Unit** `ai-buddy-adapter.service` (`~/.config/systemd/user/`,
+  Vorlage im Repo unter `adapter/deploy/`): läuft als `holu` mit `Restart=always`,
+  `MemoryMax=512M`, `TasksMax=64`; Bind `192.168.0.37:8886`, Gewell-Upstream
+  `127.0.0.1:8889`, `--trusted-gateway 192.168.0.76`, Secret-Datei,
+  `--required-privilege service.llm`, `--max-connections 8`, `--max-tokens 2048`.
+- **Boot-Persistenz:** aktiviert (Symlink in `default.target.wants`) plus aktives
+  Lingering (der User-Dienst startet ohne interaktives Login). Nur aus der
+  Konfiguration geprüft, kein Host-Reboot (wie beauftragt). Die vier produktiven
+  User-Units bleiben unverändert.
+- **Validiert (Neustart-Test):** `kill -9` → systemd startet neu (PID-Wechsel,
+  `NRestarts` zählt), Port 8886 lauscht wieder.
+
+### 11.5 Statische HyoAI-Auslieferung auf Uberspace
+
+Das Staging-Backend (`staging/serve-staging.py`) liefert den gemeinsamen
+v1.9.1-Statisch-Build unter `/` aus (keine Node.js-Runtime, kein zweiter
+Webserver nötig):
+
+- **WebUI-Schutz:** HTTP-Basic-Auth (eigenes Passwortdatei 0600,
+  `hmac.compare_digest`, Fail-Closed 401 wenn nicht konfiguriert). So kommt die
+  WebUI für Browser zustande (der bisherige Bearer-Gate der Statusseite war für
+  die Browser-Navigation unbrauchbar). HyoAI muss unter `/` liegen (statischer
+  Export ohne `basePath`).
+- **Statusseite** verschoben nach `/_status` (behält den Bearer-Key-Gate);
+  `/healthz` bleibt öffentlich; `/llm/*` bleibt ungegate (Authentifizierung
+  zentral am Gateway); `/config.json` wird Basic-geschützt ausgeliefert.
+- **Injektion:** Die Injektionslogik des Produktions-Proxys (uiDefaults,
+  systemPrompt, Generierungs-Seeding, `lc:`-localStorage-Schlüssel) wurde wörtlich
+  portiert, damit Sprache/Skin/Tool-Policies/Sampling wirksam sind (HyoAI konsumiert
+  aus `config.json` nur `models` und `tools.enabledByDefault`).
+- **Cache:** `/_next/static/*` (hashierte Assets) `public max-age=31536000
+  immutable`; HTML und `config.json` `no-store`. Pfad-Traversal-Schutz via
+  `normpath`, trailingSlash-Fallback auf `<route>/index.html`.
+- **Konfiguration:** `staging/hyoai-config.json` (Produktions-Konfiguration ohne
+  den mcp-/images-Abschnitt, angepasster systemPrompt, seedVersion 2,
+  `tools.enabledByDefault` true, uiDefaults warm/de/xlarge). Keine Schlüssel in
+  statischen Dateien/HTML/JS/Git/Logs.
+- **WebUI-Passwort:** Abrufstelle des Betreibers auf diphda
+  (`~/etc/ai-buddy-staging/webui-auth`, 0600). Für die Smartphone-Abnahme zeitweise
+  ein kurzes Passwort gesetzt (Backup des langen Passworts `.pre-shorttest`); nach
+  einem Passwortwechsel ist ein Backend-Neustart nötig.
+
+### 11.6 Staging-Monitor auf Uberspace
+
+`monitoring/staging-monitor.py` (angepasste Kopie von `prod-monitor.py`, nur
+stdlib, beobachtend) mit eigenem Watchdog plus zwei idempotenten cron-Einträgen
+(jede Minute und `@reboot`). Vier Prüfungen: `healthz` (30 s, erwartet 200),
+`webui` (60 s, erwartet 401), `llm` (60 s, `/llm/v1/models` mit Staging-Key,
+200 plus Datenliste — beweist die volle Kette) und `llm_gate` (300 s, 401 ohne
+Key). **Keine Inferenz-Prüfung** (keine regelmäßigen GPU-Kosten). R43:
+`_R43RedirectHandler` entfernt `Authorization` bei einem Redirect auf anderer
+netloc (empirisch verifiziert). Der Produktionsmonitor bleibt unberührt.
+
+### 11.7 Abnahme (E2E und Browser)
+
+- **API-E2E (öffentliche Kette, 10/10):** Modelle 200, props 200, Kurz-Chat 200,
+  SSE 200 (Chunk-Stream), Tool-Call `current_time` 200, ohne Key 401, falscher Key
+  401, Bare-Key 403, gefälschte `X-AI-Buddy-*`-/`X-Forwarded-For`-Header mit
+  Bare-Key 403 (keine Rechteausweitung), unbekanntes Modell 404 propagiert.
+- **Browser-Abnahme (Headless Chromium über Tunnel):** Seite lädt auf Deutsch
+  (`lang=de`), `config.json` lädt (Modell ersichtlich), Chat funktioniert
+  (Wort-Wiederholung), das `current_time`-Tool wurde echt aufgerufen („1
+  Tool-Aufruf“, Zeittabelle), Historie persistiert nach Reload (localStorage),
+  **null externe Requests**, **null Console-Fehler**, laufende Version 1.9.1
+  (Einstellungs-Changelog). Ein früherer „Frankösisch/keine-Config“-Befund des
+  Nutzers war ein Netzwerk-Symptom (IPv4-BAN der Heim-IP gegenüber Uberspace),
+  kein App-Fehler — bei sauberem Pfad lädt die WebUI korrekt auf Deutsch.
+
+### 11.8 Betriebs-Validierung (Neustarts, kein Host-Reboot)
+
+Alle vier dauerhaften Dienste wurden per `kill -9` auf Auto-Restart geprüft und
+kamen automatisch wieder (PID-Wechsel plus Port/healthz wieder ok): gpu25-Adapter
+(systemd `Restart=always`), Flint-2-Gateway (procd `respawn`), diphda-Staging-
+Backend (cron-Watchdog) und diphda-Staging-Monitor (cron-Watchdog). Die Autostart-
+Konfiguration ist für alle Dienste vorhanden (systemd enable plus Lingering, rc.d
+`K10`/`S99`, cron `@reboot`). Gesamtkette nach allen Neustarten validiert:
+healthz 200, WebUI 200 mit / 401 ohne Passwort, `/llm` 200 mit Key / 401 ohne.
+
+### 11.9 Produktionszustand und Backlog
+
+Die Produktion blieb während Task 15c durchgehend gesund (healthz/UI 200, Monitor
+`changes` 0/0/0); kein Produktionsdienst, -schlüssel, -Port, -Tunnel oder
+produktive systemd-Unit wurde geändert. Ein zwischenzeitlicher Produktions-Ausfall
+(2026-12-12 21:14) wurde als externer IPv4-BAN der Heim-IP gegenüber Uberspace
+diagnostiziert (nicht durch Task 15c verursacht; IPv6 und der Tunnel blieben über
+IPv6 healthy). Backlog (dokumentiert, NICHT implementiert — siehe
+`docs/backlog/`): Dependency-Härtung, LAN-Verschlüsselung Gateway↔Adapter,
+vertrauenswürdige Client-IP-Weiterleitung von Uberspace, Gewell-SSE-Pufferung und
+CPU-Notfall-LLM (`docs/backlog/cpu-emergency-llm.md`).

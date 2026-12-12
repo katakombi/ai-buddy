@@ -1,17 +1,22 @@
 <!-- pi-language: de -->
 # Staging-Umgebung — Ressourcenplan und Stand
 
-Stand: 2026-12-12 (Task 14.0, aktualisiert in Task 14a/14b). Begleitdokumente:
+Stand: 2026-12-12 (Task 14.0, aktualisiert in Task 14a/14b/15b, aktuell in Task 15c). Begleitdokumente:
 `production-baseline.md` (Produktionszustand), `backup-restore.md` (Sicherung),
 `staging-gateway-adapter.md` (Gateway-Adapter-Integration, Task 14b).
 
 Leitsatz: **Produktion bleibt unangetastet.** Alle Staging-Komponenten laufen in
 eigenen Verzeichnissen, eigenen Ports, eigenen Key-Stores und eigenen
-Service-Namen. Noch sind auf Staging **nur** die Staging-Subdomain und ihr
-minimales Backend aktiv — Gateway und Inferenz-Adapter sind geplant, aber
-bewusst **nicht installiert**. Der Minimal-Inferenzadapter wurde in Task 14a
-auf gpu25 (loopback, temporär) validiert; der Prozess wurde danach beendet, es
-besteht kein dauerhafter Dienst und kein Autostart.
+Service-Namen.
+
+**Aktueller Stand (Task 15c):** Staging ist eine dauerhaft genutzte Instanz. Das
+Staging-Backend (8887) liefert die statische HyoAI-WebUI (v1.9.1, Basic-Auth-
+geschützt) plus `/llm`-Weiterleitung aus; das Go-Gateway läuft dauerhaft auf
+Flint 2 (9100, procd-Dienst, Autostart) und der Inferenzadapter dauerhaft auf
+gpu25 (8886, systemd-User-Unit, Autostart); ein Staging-Monitor überwacht die
+öffentliche Kette. Die Abschnitte 1–7 unten beschreiben den historischen Aufbau
+(Task 14a/14b/15b); der aktuelle Dauerbetrieb ist in § 8 zusammengefasst und in
+`staging-gateway-adapter.md` § 11 ausführlich dokumentiert.
 
 ---
 
@@ -214,3 +219,34 @@ späteren Migrationsaufgabe)
 - HyoAI-Deployment auf Staging, WireGuard-Integration, Änderungen an Gewell,
   Migration produktiver Keys, Produktionsumschaltung, Statistikseite,
   Registrierungssystem (siehe Auftragsliste „Nicht Bestandteil")
+---
+
+## 8. Task 15c: Dauerhafter Staging-Betrieb (2026-12-12)
+
+Task 15c macht Staging dauerhaft nutzbar und aktualisiert HyoAI auf v1.9.1
+(Produktion und Staging, ein gemeinsamer statischer Build). Details in
+`staging-gateway-adapter.md` § 11; hier die Kurzfassung:
+
+| Komponente | Vorher (14b) | Jetzt (15c) |
+|---|---|---|
+| Staging-Backend (8887) | nur Statusseite hinter Bearer-Gate | statische HyoAI-WebUI (v1.9.1) unter `/` hinter Basic-Auth, Statusseite unter `/_status`, `/llm/*`-Weiterleitung zum Gateway, öffentliche `/healthz` |
+| Flint-2-Gateway (9100) | installiert, gestoppt, kein Autostart | dauerhafter procd-Dienst (nobody), Autostart (rc.d K10/S99), Auto-Restart (respawn), dauerhafter Key-Store |
+| gpu25-Adapter (8886) | validiert, Prozess beendet | dauerhafte systemd-User-Unit (Restart=always, MemoryMax 512M, TasksMax 64), Autostart (enable + Lingering) |
+| Staging-Monitor | — | `staging-monitor.py` (healthz/webui/llm/llm_gate, keine Inferenz), cron-Watchdog + @reboot |
+| HyoAI-Frontend | v1.9.0 | v1.9.1 (Produktion + Staging, gemeinsamer statischer Build, Blue-Green-Swap mit Rollback) |
+
+Der Zugriffsschutz ist jetzt dreistufig: WebUI und `/config.json` per HTTP-Basic
+-Auth (Passwortdatei 0600, fail-closed), die Statusseite `/_status` behält das
+Bearer-Key-Gate, `/llm/*` wird zentral am Gateway authentifiziert (keine
+Schlüssel in statischen Dateien). `/healthz` bleibt öffentlich.
+
+Validierung: API-E2E 10/10 über die öffentliche Kette; Browser-Abnahme (Deutsch,
+config.json, Chat, current_time-Tool, Historie, null externe Requests, laufende
+Version 1.9.1); Neustart-Validierung aller vier Dienste (Auto-Restart per
+kill -9, kein Host-Reboot). Produktion blieb durchgehend gesund; der Zwischenfall
+bei 21:14 war ein externer IPv4-BAN der Heim-IP gegenüber Uberspace, nicht durch
+15c verursacht.
+
+Backlog (dokumentiert, NICHT implementiert): siehe `docs/backlog/` —
+Dependency-Härtung, Gateway-Adapter-LAN-Verschlüsselung, vertrauenswürdige
+Client-IP-Weiterleitung von Uberspace, Gewell-SSE-Pufferung, CPU-Notfall-LLM.

@@ -38,6 +38,10 @@ import socket
 import sys
 import threading
 import time
+import urllib.parse
+import base64
+import mimetypes
+import re
 
 try:
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -52,6 +56,10 @@ DEFAULT_KEYS = os.path.expanduser("~/etc/ai-buddy-staging/keys.json")
 DEFAULT_STATUS_DIR = os.path.expanduser("~/ai-buddy-staging/status")
 DEFAULT_PORT = 8887
 DEFAULT_HOST = "0.0.0.0"
+# task 15c: HyoAI static delivery (overridable via CLI below).
+DEFAULT_HYOAI_DIR = os.path.expanduser("~/ai-buddy-staging/hyoai")
+DEFAULT_CONFIG_FILE = os.path.expanduser("~/ai-buddy-staging/hyoai-config.json")
+DEFAULT_WEBUI_AUTH = os.path.expanduser("~/etc/ai-buddy-staging/webui-auth")
 # Local wireproxy tunnel forward to the Flint 2 gateway (task 15b). An empty
 # value disables /llm/* forwarding (used while the gateway is not running).
 DEFAULT_LLM_UPSTREAM = "127.0.0.1:18889"
@@ -71,6 +79,322 @@ ALLOWED_HOSTS = ("127.0.0.1", "localhost", "0.0.0.0")
 HOP_BY_HOP = {"connection", "keep-alive", "proxy-authenticate",
               "proxy-authorization", "te", "trailers", "transfer-encoding",
               "upgrade"}
+
+
+
+# ---------- HyoAI browser defaults ----------
+# Ported verbatim from proxy/hyoai-serve.py. The static HyoAI build does not
+# read uiDefaults or systemPrompt from config.json itself, so this process seeds
+# each browser session with them (locale, skin, tool policies, sampling and the
+# global system prompt) the same way the production proxy does, minus the
+# production-only mic/imggen wiring the staging chain does not have.
+TOOL_POLICIES = ("ask", "allow", "deny")
+
+# A generation label: digits, or a short human label such as 2026-12-03-sampling.
+GENERATION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,39}")
+
+# The generation is a root key of config.json, not part of the uiDefaults block,
+# because a forced pass covers the system prompt as well and HYOAI keeps that
+# prompt as a root key too. HYOAI drops unknown root keys without complaining.
+SEED_VERSION_KEY = "seedVersion"
+
+# Sampling and penalty fields as HYOAI stores them (lc:settings groups, camelCase;
+# the transport renames them to the wire names top_k, min_p, repeat_penalty...).
+# Bounds follow the numeric inputs in components/settings/tabs/.
+SETTING_RANGES = {
+    "sampling": {
+        "temperature": (0.0, 2.0, False),
+        "topK": (0, 2147483647, True),
+        "topP": (0.0, 1.0, False),
+        "minP": (0.0, 1.0, False),
+        "maxTokens": (-1, 2147483647, True),
+    },
+    "penalties": {
+        "repeatPenalty": (0.0, 10.0, False),
+        "presencePenalty": (-2.0, 2.0, False),
+        "frequencyPenalty": (-2.0, 2.0, False),
+        "dryMultiplier": (0.0, 20.0, False),
+        "dryBase": (0.0, 2.0, False),
+        "dryAllowedLength": (0, 2147483647, True),
+        "dryPenaltyLastN": (-1, 2147483647, True),
+    },
+}
+
+SKIN_IDS = ("flat", "soft", "contrast", "warm", "forest", "dim")
+LANG_IDS = ("en", "fr", "de")
+THEME_IDS = ("system", "light", "dark")
+CHAT_WIDTH_IDS = ("medium", "large", "xlarge")
+
+TEXT_TYPES = {"application/json", "application/javascript", "application/manifest+json",
+              "image/svg+xml", "text/html", "text/css", "text/plain", "text/javascript"}
+
+
+def system_prompt(config_path, cli_default, _cache={}):
+    """Read the global system prompt from config.json (key "systemPrompt").
+
+    This value seeds the browser (see ui_defaults); it is no longer injected
+    into requests, so the user can read and change it in the interface. The
+    file is re-read when its mtime changes, and an empty string means no seed.
+    HYOAI ignores unknown root keys, so this lives next to uiDefaults."""
+    try:
+        stamp = os.path.getmtime(config_path)
+    except OSError:
+        return cli_default
+    hit = _cache.get("prompt")
+    if hit and hit[0] == stamp:
+        return hit[1]
+    try:
+        with open(config_path, "rb") as handle:
+            raw = json.loads(handle.read().decode("utf-8"))
+    except (OSError, ValueError):
+        _cache["prompt"] = (stamp, cli_default)
+        return cli_default
+    value = raw.get("systemPrompt") if isinstance(raw, dict) else None
+    if value is None:
+        value = cli_default
+    elif not isinstance(value, str):
+        value = ""
+    value = value.strip()
+    _cache["prompt"] = (stamp, value)
+    return value
+
+
+def read_generation(root, ui):
+    """The deployment generation of config.json, as a string or None.
+
+    A forced pass covers everything the deployment seeds, and the system prompt
+    sits at the config root rather than in the uiDefaults block, so the
+    generation lives at the root too: one scope, one place to edit.
+    """
+    label = SEED_VERSION_KEY
+    value = root.get(label)
+    if value is None and "version" in ui:
+        sys.stderr.write("uiDefaults: version moved to the config root as %s, "
+                         "reading it from there for now\n" % label)
+        value = ui.get("version")
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        sys.stderr.write("%s: ignoring true, use a number or a label\n" % label)
+        return None
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, str):
+        value = value.strip()
+        if GENERATION.fullmatch(value):
+            return value
+        sys.stderr.write("%s: ignoring %r (needs %s)\n" % (label, value, GENERATION.pattern))
+        return None
+    sys.stderr.write("%s: ignoring %r (needs a number or a label)\n" % (label, value))
+    return None
+
+
+def ui_defaults(config_path, _cache={}) :
+    """Read the defaults the proxy seeds into the browser: the uiDefaults object
+    of the served config.json plus the root keys it seeds (the system prompt and
+    the generation). HYOAI itself drops those unknown root keys, so they stay a
+    plain JSON edit; the file is re-read when its mtime changes."""
+    try:
+        stamp = os.path.getmtime(config_path)
+    except OSError:
+        return ""
+    hit = _cache.get("entry")
+    if hit and hit[0] == stamp:
+        return hit[1]
+    try:
+        with open(config_path, "rb") as handle:
+            raw = json.loads(handle.read().decode("utf-8"))
+    except (OSError, ValueError):
+        _cache["entry"] = (stamp, "")
+        return ""
+    root = raw if isinstance(raw, dict) else {}
+    raw = root.get("uiDefaults")
+    raw = raw if isinstance(raw, dict) else {}
+    version = read_generation(root, raw)
+    # The system prompt is a settings value in HYOAI, so it rides along here
+    # although config.json keeps it as a root key.
+    prompt = system_prompt(config_path, "")
+    # Tool policies are settings too (settings.tools.policies, keyed
+    # "<providerId>/<toolName>"); config.json has no schema for them, so they are
+    # seeded the same way. enabledByDefault needs none of this, HYOAI reads it
+    # from the config root itself.
+    # Sampling defaults live in the same settings object, so they are seeded too.
+    # Unknown fields are dropped rather than passed through: HYOAI would ignore
+    # them anyway, and a typo here would silently do nothing forever.
+    seed = {}
+    for group, bounds in sorted(SETTING_RANGES.items()):
+        declared_group = raw.get(group)
+        if not isinstance(declared_group, dict):
+            continue
+        values = {}
+        for key, value in declared_group.items():
+            bound = bounds.get(key)
+            if bound is None:
+                sys.stderr.write("uiDefaults %s: unknown field %r\n" % (group, key))
+                continue
+            low, high, is_int = bound
+            ok = isinstance(value, (int, float)) and not isinstance(value, bool)
+            if ok and is_int and float(value) != int(value):
+                ok = False
+            if ok and not (low <= value <= high):
+                ok = False
+            if ok and key == "maxTokens" and value == -1:
+                pass           # the UI's own spelling of "no limit"
+            if ok and key == "maxTokens" and value == 0:
+                ok = False     # the UI spells unlimited as -1; 0 would reach the API
+            if ok:
+                values[key] = int(value) if is_int else float(value)
+                if key in ("presencePenalty", "frequencyPenalty") and value:
+                    # Not a rejected value: llama.cpp and vLLM accept penalties.
+                    # gewell answers HTTP 400 unsupported_parameter to anything
+                    # but 0, so a deployment aimed at it should know.
+                    sys.stderr.write("uiDefaults penalties: %s=%s will make gewell "
+                                     "return 400\n" % (key, value))
+            else:
+                sys.stderr.write("uiDefaults %s: ignoring %s=%r (needs %s in %s..%s)\n"
+                                 % (group, key, value, "an integer" if is_int else "a number",
+                                    low, high))
+        if values:
+            seed[group] = values
+        elif declared_group:
+            sys.stderr.write("uiDefaults %s: nothing usable in %r\n" % (group, declared_group))
+
+    declared = raw.get("tools")
+    declared = declared.get("policies") if isinstance(declared, dict) else None
+    policies = {}
+    if isinstance(declared, dict):
+        for key, value in declared.items():
+            if isinstance(key, str) and key and value in TOOL_POLICIES:
+                policies[key] = value
+            elif isinstance(key, str) and key:
+                sys.stderr.write("uiDefaults tools: ignoring %r = %r\n" % (key, value))
+    skin = raw.get("skin") if raw.get("skin") in SKIN_IDS else None
+    lang = raw.get("lang") if raw.get("lang") in LANG_IDS else None
+    theme = raw.get("theme") if raw.get("theme") in THEME_IDS else None
+    width = raw.get("chatWidth") if raw.get("chatWidth") in CHAT_WIDTH_IDS else None
+    if not (skin or lang or theme or width or prompt or policies or seed or version):
+        _cache["entry"] = (stamp, "")
+        return ""
+    # chatWidth is a member of the display group of the settings object, so the
+    # partial written to lc:settings has to nest it, matching withDefaults().
+    patch = {"display": {"chatWidth": width}} if width else {}
+    payload = json.dumps(json.dumps({
+        "skin": skin, "lang": lang, "theme": theme, "prompt": prompt,
+        "toolPolicies": policies, "seedSettings": seed, "version": version,
+        "settings": patch,
+        # A stored "soft" or "medium" usually came from HyoAI's own defaults
+        # rather than from a deliberate choice, so the configured value wins by
+        # default. "enforce": false in uiDefaults keeps a browser's own choice.
+        "enforce": raw.get("enforce") is not False,
+    }))
+    # chatWidth lives in the display group of the settings object, so the patch
+    # for lc:settings nests it, matching how withDefaults() merges groups.
+    script = (
+        "<script>(function(){try{"
+        "var d=JSON.parse(%s),ls=window.localStorage;var OWN=Object.prototype.hasOwnProperty;"
+        "function raw(k){try{return ls.getItem(k)}catch(e){return null}}"
+        "function put(k,v){try{ls.setItem(k,v)}catch(e){}}"
+        "var HADSET=raw('lc:settings')!==null;"
+        # First sight (no version stored yet) is not a forced pass: the ordinary
+        # seeding already writes every declared value on a blank browser.
+        "var vmark='lc:buddy-version',vnow=(d.version==null?null:String(d.version)),"
+        "vwas=raw(vmark);"
+        "var FORCE=(vnow!==null&&vwas!==null&&vwas!==vnow);"
+        # A bump is an explicit deploy, so it outranks "enforce": false too.
+        "var EF=(d.enforce||FORCE);"
+        "function merge(o){"
+        "var cur=null;try{var t=raw('lc:settings');if(t)cur=JSON.parse(t)}catch(e){}"
+        "if(cur==null){if(!EF)return;cur={}}"
+        "if(o.skin&&(EF||!cur.skin))cur.skin=o.skin;"
+        "if(o.display)cur.display=Object.assign({},cur.display||{},o.display);"
+        ""
+        "put('lc:settings',JSON.stringify(cur));}"
+        "var S=%s,L=%s,T=%s,el=document.documentElement;"
+        "if(d.skin&&S.indexOf(d.skin)>=0&&(EF||raw('lc:skin')==null)){"
+        "put('lc:skin',d.skin);merge({skin:d.skin});"
+        "if(el&&el.dataset)el.dataset.skin=d.skin;}"
+        "if(d.lang&&L.indexOf(d.lang)>=0&&(EF||raw('lc:locale')==null)){"
+        "put('lc:locale',d.lang);if(el)el.lang=d.lang;}"
+        "if(d.theme&&T.indexOf(d.theme)>=0&&(EF||raw('theme')==null))"
+        "put('theme',d.theme);"
+        "if(d.settings&&Object.keys(d.settings).length)merge(d.settings);"
+        # Seed the system prompt once, then leave it to its owner. The marker
+        # records the value deployed last, so a prompt edited here is followed
+        # by browsers that never touched it, while a browser whose prompt
+        # differs from the marker changed it by hand and keeps it.
+        "if(d.prompt){"
+        "var mark='lc:buddy-prompt',flag=raw(mark),st=null,w=false;"
+        "try{var t=raw('lc:settings');if(t)st=JSON.parse(t)}catch(e){}"
+        "if(FORCE||flag!=='manual'){"
+        "st=st||{};"
+        "if(FORCE){st.systemPrompt=d.prompt;w=true;}"
+        "var had=OWN.call(st,'systemPrompt'),cur=st.systemPrompt||'';"
+        "if(flag==null){if(!had||cur===''||cur===d.prompt){st.systemPrompt=d.prompt;w=true;}}"
+        "else if(cur===flag&&flag!==d.prompt){st.systemPrompt=d.prompt;w=true;}"
+        "else if(!had){st.systemPrompt=d.prompt;w=true;}"
+        "if(w){put(mark,d.prompt);put('lc:settings',JSON.stringify(st));}"
+        "else if(flag==null&&had&&cur!==''){put(mark,'manual');}"
+        "}}"
+        # Tool policies, seeded like the prompt: an entry the browser already
+        # has is its own business, while one it never touched follows a change
+        # made here. The marker holds what was deployed, so "touched" is
+        # something the browser changed, not merely a value that differs.
+        "if(d.toolPolicies){"
+        "var mark='lc:buddy-tools',flag=raw(mark),st=null,w=false;"
+        "try{var t=raw('lc:settings');if(t)st=JSON.parse(t)}catch(e){}"
+        "if(!HADSET)flag=null;"
+        "st=st||{};st.tools=st.tools||{};"
+        "var pol=st.tools.policies&&typeof st.tools.policies==='object'?st.tools.policies:{};"
+        "var dep={};if(flag&&flag!=='manual'){try{dep=JSON.parse(flag)||{}}catch(e){dep={}}}"
+        "for(var k in d.toolPolicies){var v=d.toolPolicies[k];"
+        "if(FORCE){pol[k]=v;w=true;}"
+        "else if(!OWN.call(pol,k)){if(!(flag&&OWN.call(dep,k))){pol[k]=v;w=true;}}"
+        "else if(flag&&OWN.call(dep,k)&&pol[k]===dep[k]&&dep[k]!==v){pol[k]=v;w=true;}}"
+        "st.tools.policies=pol;"
+        "if(w){var nd={};for(var a in dep)nd[a]=dep[a];"
+        "for(var b in d.toolPolicies)nd[b]=d.toolPolicies[b];"
+        "put(mark,JSON.stringify(nd));put('lc:settings',JSON.stringify(st));}}"
+        # Sampling and penalties: same rule as the policies, keyed by group and
+        # field in one marker, because a hand-tuned temperature must outlive the
+        # deployment that seeded the others.
+        "if(d.seedSettings){"
+        "var smark='lc:buddy-settings',sflag=raw(smark),s=null,sw=false;"
+        "try{var t2=raw('lc:settings');if(t2)s=JSON.parse(t2)}catch(e){}"
+        "if(!HADSET)sflag=null;"
+        "s=s||{};var sdep={};if(sflag){try{sdep=JSON.parse(sflag)||{}}catch(e){sdep={}}}"
+        "var snd={};"
+        "for(var g in d.seedSettings){var grp=d.seedSettings[g];"
+        "for(var f in grp){var id=g+'.'+f,v=grp[f];snd[id]=v;"
+        "var cur2=s[g]&&typeof s[g]==='object'?s[g]:{};"
+        "if(FORCE){cur2[f]=v;s[g]=cur2;sw=true;}"
+        "else if(!OWN.call(cur2,f)){if(!(sflag&&OWN.call(sdep,id))){cur2[f]=v;s[g]=cur2;sw=true;}}"
+        "else if(sflag&&OWN.call(sdep,id)&&cur2[f]===sdep[id]&&sdep[id]!==v){"
+        "cur2[f]=v;s[g]=cur2;sw=true;}}}"
+        "if(sw){var end={};for(var c in sdep)end[c]=sdep[c];"
+        "for(var e2 in snd)end[e2]=snd[e2];"
+        "put(smark,JSON.stringify(end));put('lc:settings',JSON.stringify(s));}}"
+        "if(vnow!==null&&vwas!==vnow){put(vmark,vnow);}"
+        "}catch(e){}})();</script>"
+        % (payload, json.dumps(list(SKIN_IDS)), json.dumps(list(LANG_IDS)),
+           json.dumps(list(THEME_IDS)))
+    )
+    _cache["entry"] = (stamp, script)
+    return script
+
+
+def inject_defaults(html, script):
+    """Place the defaults script first inside <head>, ahead of the app's own
+    pre-paint script, so the configured skin shows without a flash."""
+    if not script:
+        return html
+    lowered = html.lower()
+    for marker in ("<head>", "<head "):
+        at = lowered.find(marker)
+        if at != -1:
+            at = html.index(">", at) + 1
+            return html[:at] + script + html[at:]
+    return script + html
+
 
 
 class KeyStore:
@@ -148,6 +472,10 @@ class StagingServer(ThreadingHTTPServer):
     # (host, port) of the local wireproxy forward to the gateway, or None to
     # disable /llm/* forwarding (wired in main()).
     llm_upstream = None
+    # task 15c: HyoAI static delivery (wired in main()).
+    hyoai_dir = None
+    config_path = None
+    webui_password = ""
 
     def process_request(self, request, client_address):
         with StagingServer._conn_lock:
@@ -216,11 +544,12 @@ class Handler(BaseHTTPRequestHandler):
             return auth[7:].strip()
         return self.headers.get("x-api-key", "").strip() or None
 
-    def _send(self, code, body=b"", content_type="application/json; charset=utf-8", extra=None):
+    def _send(self, code, body=b"", content_type="application/json; charset=utf-8", extra=None,
+              cache_control="no-store"):
         self.send_response(code)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache_control)
         for key, value in (extra or {}).items():
             self.send_header(key, value)
         self.end_headers()
@@ -262,24 +591,119 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/llm" or path.startswith("/llm/"):
             self._proxy_llm()
             return
-        if not self.store.check(self._client_key()):
-            self._error(
-                401,
-                "missing or unknown staging api key",
-                "invalid_api_key",
-                {"WWW-Authenticate": 'Bearer realm="ai-buddy-staging"'},
-            )
-            return
-        if path in ("/", "/index.html"):
-            try:
-                with open(os.path.join(self.status_dir, "index.html"), "rb") as fh:
-                    body = fh.read()
-            except OSError:
-                self._error(500, "status page unavailable", "server_error")
+        # task 15c: the status page keeps its Bearer key gate but moves off the
+        # site root so the HyoAI build can own /; it stays a curl/monitor surface.
+        if path == "/_status" or path.startswith("/_status/"):
+            if not self.store.check(self._client_key()):
+                self._error(
+                    401,
+                    "missing or unknown staging api key",
+                    "invalid_api_key",
+                    {"WWW-Authenticate": 'Bearer realm="ai-buddy-staging"'},
+                )
                 return
-            self._send(200, body, "text/html; charset=utf-8")
+            self._send_status()
             return
-        self._error(404, "not found", "invalid_request_error")
+        # task 15c: the HyoAI WebUI is served from the static build behind a
+        # browser-native Basic-auth gate (no HyoAI source changes). This gate never
+        # applies to /healthz or /llm/*, so the gateway's Bearer auth is untouched.
+        if not self._check_webui_auth():
+            self._send(401, b"", "text/html; charset=utf-8",
+                       {"WWW-Authenticate": 'Basic realm="ai-buddy-staging"'})
+            return
+        if path == "/config.json":
+            self._send_config()
+            return
+        self._send_static(path)
+
+    def _check_webui_auth(self):
+        """Browser-native HTTP Basic auth for the HyoAI WebUI.
+
+        Any username is accepted; the password is matched constant-time against
+        the configured staging secret. Fails closed when no secret is configured
+        (the WebUI is then unreachable rather than public). Never applies to
+        /healthz or /llm/*, so the gateway's Bearer auth is unaffected.
+        """
+        password = self.server.webui_password
+        if not password:
+            return False
+        auth = self.headers.get("Authorization", "")
+        if auth[:6].lower() != "basic ":
+            return False
+        try:
+            decoded = base64.b64decode(auth[6:]).decode("utf-8")
+        except (ValueError, UnicodeDecodeError):
+            return False
+        _, _, given = decoded.partition(":")
+        return hmac.compare_digest(given, password)
+
+    def _send_status(self):
+        try:
+            with open(os.path.join(self.status_dir, "index.html"), "rb") as fh:
+                body = fh.read()
+        except OSError:
+            self._error(500, "status page unavailable", "server_error")
+            return
+        self._send(200, body, "text/html; charset=utf-8")
+
+    def _send_config(self):
+        try:
+            with open(self.server.config_path, "rb") as fh:
+                body = fh.read()
+        except OSError:
+            self._error(500, "config unavailable", "server_error")
+            return
+        self._send(200, body, "application/json; charset=utf-8")
+
+    def _send_static(self, path):
+        """Serve a file from the HyoAI static build under the site root."""
+        root = os.path.abspath(self.server.hyoai_dir)
+        rel = urllib.parse.unquote(path).lstrip("/")
+        target = os.path.normpath(os.path.join(root, rel)) if rel else os.path.join(root, "index.html")
+        if not (target == root or target.startswith(root + os.sep)):
+            self._send_404_page()
+            return
+        if os.path.isdir(target):
+            target = os.path.join(target, "index.html")
+        if not os.path.isfile(target):
+            # trailingSlash build: /chat is served from <dir>/chat/index.html
+            alt = os.path.join(root, rel, "index.html") if rel else os.path.join(root, "index.html")
+            if os.path.isfile(alt):
+                target = alt
+            else:
+                self._send_404_page()
+                return
+        try:
+            with open(target, "rb") as fh:
+                body = fh.read()
+        except OSError:
+            self._send_404_page()
+            return
+        ctype = mimetypes.guess_type(target)[0] or "application/octet-stream"
+        if ctype in TEXT_TYPES and "charset" not in ctype:
+            ctype += "; charset=utf-8"
+        # Content-hashed assets are immutable and cacheable long-term; HTML and
+        # config.json stay no-store so an update is picked up immediately.
+        if "/_next/static/" in target.replace(os.sep, "/"):
+            cache = "public, max-age=31536000, immutable"
+        else:
+            cache = "no-store"
+        if target.endswith(".html"):
+            script = ui_defaults(self.server.config_path)
+            body = inject_defaults(body.decode("utf-8", "replace"), script).encode("utf-8")
+        self._send(200, body, ctype, cache_control=cache)
+
+    def _send_404_page(self):
+        target = os.path.join(os.path.abspath(self.server.hyoai_dir), "404.html")
+        try:
+            with open(target, "rb") as fh:
+                body = fh.read()
+        except OSError:
+            self._error(404, "not found", "invalid_request_error")
+            return
+        script = ui_defaults(self.server.config_path)
+        body = inject_defaults(body.decode("utf-8", "replace"), script).encode("utf-8")
+        self._send(404, body, "text/html; charset=utf-8")
 
     def _proxy_llm(self):
         """Forward /llm/* to the gateway through the local wireproxy tunnel.
@@ -389,6 +813,13 @@ def main():
     ap.add_argument("--llm-upstream", default=DEFAULT_LLM_UPSTREAM,
                     help="host:port of the local wireproxy forward to the gateway; "
                          "empty disables /llm/* forwarding")
+    ap.add_argument("--hyoai-dir", default=DEFAULT_HYOAI_DIR,
+                    help="static HyoAI build served at / (task 15c)")
+    ap.add_argument("--config-file", default=DEFAULT_CONFIG_FILE,
+                    help="HyoAI config.json served at /config.json and used to seed "
+                         "browser defaults (task 15c)")
+    ap.add_argument("--webui-auth-file", default=DEFAULT_WEBUI_AUTH,
+                    help="file holding the WebUI Basic-auth password (task 15c)")
     args = ap.parse_args()
     if args.host not in ALLOWED_HOSTS:
         sys.exit("refusing to bind host %r (allowed: %s)" % (args.host, ", ".join(ALLOWED_HOSTS)))
@@ -404,6 +835,17 @@ def main():
     httpd = StagingServer((args.host, args.port), Handler)
     httpd.daemon_threads = True
     httpd.llm_upstream = llm_upstream
+    httpd.hyoai_dir = args.hyoai_dir
+    httpd.config_path = args.config_file
+    # task 15c: WebUI Basic-auth secret; fail closed (empty) when unreadable so
+    # the WebUI is unreachable rather than public.
+    webui_password = ""
+    try:
+        with open(args.webui_auth_file, "r", encoding="utf-8") as fh:
+            webui_password = fh.read().strip()
+    except OSError:
+        webui_password = ""
+    httpd.webui_password = webui_password
 
     def terminate(signum, frame):
         # shutdown() must not run inside the signal handler's thread

@@ -233,3 +233,24 @@ der Generierung stoppt der Dienst und strata bekommt sein VRAM zurück.
 - [x] Die fünf in 1.8.x neuen Keys (mixed-content/learn-more) mit gemma
       (gemma-4-31b-g32 auf gpu25) übersetzen lassen und übernommen.
 - [x] Build clean; Deploy auf gpu25:~/hyoai/out; Push auf GitHub.
+
+## Durchlaufen am 2026-12-12 (v1.9.0 -> v1.9.1, Task 15c)
+
+- [x] Subtree-Pull auf v1.9.1 (Tag `b73b48f`, `--squash`, ohne Re-Initialisierung):
+      Commit `a8cafcd` plus Merge `6ecccb4` — genau die 5 erwarteten Dateien.
+- [x] Locale-Audit: keine neuen Upstream-Keys (`de.json` bleibt bei 911 Schlüsseln,
+      Parität zu en/fr), daher keine Übersetzung, kein Umlaut-Fehler. Einziger
+      Verhaltenswechsel (933897e): `resolveLocale()` plus
+      `UNSUPPORTED_BROWSER_LOCALE 'en'`; der Upstream-Test `locale.test.ts` (nimmt
+      an, `de` sei ungültig) wurde in einem separaten Overlay-Commit `370cbd9` an
+      das Overlay angepasst.
+- [x] Verifikation: Vitest 925/925, `tsc --noEmit` und ESLint grün; `prettier
+      --check` meldet nur die vendored `headless.test.ts` (vorbestehend, nicht
+      umformatiert); kein `package-lock.json` ergänzt (bewusste Entscheidung).
+- [x] Ein gemeinsamer statischer Build (Next.js 16.4.6 Turbopack, 6 Seiten,
+      197 Dateien, Version 1.9.1 eingebettet) für Produktion und Staging.
+- [x] Deploy Produktion: Blue-Green-Swap auf gpu25 (kein Proxy-Neustart, Rollback
+      bereit), Validierung bestanden, Monitor stabil. Deploy Staging: statische
+      Auslieferung über Backend 8887 (Basic-Auth-WebUI plus `/llm`-Weiterleitung),
+      siehe `docs/deployment/staging-gateway-adapter.md` § 11.
+- [x] Commit + Push ausschließlich auf `develop`.
