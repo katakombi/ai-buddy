@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI-Buddy Staging</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 42rem; margin: 3rem auto; padding: 0 1rem; color: #1f2933; line-height: 1.55; }
+  h1 { font-size: 1.5rem; margin-bottom: 0.25rem; }
+  .sub { color: #616e7c; margin-top: 0; }
+  ul { padding-left: 1.2rem; }
+  li { margin: 0.35rem 0; }
+  code { background: #f1f3f5; padding: 0.1rem 0.35rem; border-radius: 3px; font-size: 0.9em; }
+  .ok { color: #0b7285; font-weight: 600; }
+  .warn { color: #b54708; font-weight: 600; }
+  .note { background: #fff8e6; border: 1px solid #f0d9a0; border-radius: 6px; padding: 0.6rem 0.9rem; font-size: 0.92rem; }
+</style>
+</head>
+<body>
+<h1>AI-Buddy Staging</h1>
+<p class="sub">Isolierte Testumgebung f&uuml;r die AI-Buddy-Migration (Blue-Green-Prinzip).</p>
+<ul>
+  <li>Backend-Status: <span class="ok">aktiv</span> (deployed 2026-12-12, Task 14.0)</li>
+  <li>KI-Endpunkte: <span class="warn">noch nicht bereitgestellt</span> ( Task 14a ff. )</li>
+  <li>Zugangsschutz: Bearer-API-Key &mdash; <code>Authorization: Bearer &lt;key&gt;</code> oder <code>x-api-key: &lt;key&gt;</code></li>
+  <li>&Ouml;ffentliche Health-Probe: <code>GET /healthz</code></li>
+</ul>
+<p class="note">Diese Instanz ist vom Produktionsbetrieb getrennt: keine
+produktiven Keys, kein Produktions-Upstream, eigene Verzeichnisse und Logs.
+Die Produktionsinstanz l&auml;uft unbeeintr&auml;chtigt unter
+<code>ai.kombrink.page</code>.</p>
+</body>
+</html>
