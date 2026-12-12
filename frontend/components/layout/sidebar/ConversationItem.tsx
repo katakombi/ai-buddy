@@ -43,12 +43,13 @@ import { Input } from "@/components/ui/input";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useActiveConversationId } from "@/hooks/chat/useConversations";
 import { useProjects } from "@/hooks/chat/useProjects";
+import { useConversationDragContext } from "@/hooks/ui/useConversationDrag";
 import { useLongPress } from "@/hooks/ui/useLongPress";
 import { useIsCoarsePointer, useIsCompact, useIsMobile } from "@/hooks/ui/useMediaQuery";
 import { useStore } from "@/hooks/useStore";
 import {
+    createProjectAndMove,
     deleteConversationById,
-    moveConversationToNewProject,
     moveConversationToProject,
     openConversationInView,
 } from "@/lib/actions";
@@ -63,38 +64,12 @@ import {
     liveStore,
     stopConversation,
 } from "@/lib/stores/live";
-import { focusComposer, setMobileSidebarOpen, uiStore } from "@/lib/stores/ui";
+import { focusComposer, openNewProject, setMobileSidebarOpen, uiStore } from "@/lib/stores/ui";
+import { refocusSidebarItem } from "@/lib/ui/focus";
 import { conversationShareUrl } from "@/lib/url";
 import { cn } from "@/lib/utils";
 import type { ConversationMeta } from "@/types/chat";
 import type { Project } from "@/types/projects";
-
-/**
- * Give the focus back to a conversation row after it moved to another section. The
- * row remounts there and takes its menu and dialog with it, so the focus would fall
- * back on the page. Does nothing when the focus already sits on an element. When the
- * row is not drawn, because the section it moved to is folded or shows only a preview,
- * the focus goes to the header of that section instead.
- *
- * @param id - Id of the conversation that moved
- * @param projectId - Project it moved to, if any
- */
-function refocusRow(id: string, projectId?: string) {
-    window.setTimeout(() => {
-        if (document.activeElement && document.activeElement !== document.body) return;
-        const row = document.querySelector<HTMLElement>(
-            `[data-conversation-id="${CSS.escape(id)}"]`,
-        );
-        if (row) {
-            row.focus();
-            return;
-        }
-        if (!projectId) return;
-        document
-            .querySelector<HTMLElement>(`[data-project-id="${CSS.escape(projectId)}"]`)
-            ?.focus();
-    }, 100);
-}
 
 /**
  * Sidebar row of one conversation: opens it on click, with inline rename, pin, move to a
@@ -104,6 +79,9 @@ function refocusRow(id: string, projectId?: string) {
  * confirmation dialog. The finished mark pops in only on the render where the row finishes:
  * playing the animation from the class alone would restart it whenever React moves the row, for
  * instance when another row finishes and the list is reordered.
+ * In the grouped list of a wide window, pressing the title with the mouse and moving starts a
+ * drag onto a project: the row fades while it is dragged, no hover card opens meanwhile, and
+ * the row where the conversation lands is tinted for a moment.
  *
  * @param meta - Conversation metadata from the index
  * @param project - Project whose name follows the title, for the lists that mix projects
@@ -149,6 +127,8 @@ export function ConversationItem({ meta, project }: { meta: ConversationMeta; pr
         setMenuOpen(open);
     };
     const longPress = useLongPress({ onLongPress: () => changeMenu(true), contextMenu: true });
+    const drag = useConversationDragContext();
+    const dragging = Boolean(drag?.draggingId);
     const active = compare.enabled ? compare.inPane : activeId === meta.id;
     const dateFormat = useMemo(
         () => new Intl.DateTimeFormat(locale, { dateStyle: "medium" }),
@@ -173,12 +153,12 @@ export function ConversationItem({ meta, project }: { meta: ConversationMeta; pr
 
     const pickProject = (projectId: string | undefined) => {
         moveConversationToProject(meta.id, projectId ?? null);
-        refocusRow(meta.id, projectId);
+        refocusSidebarItem({ conversationId: meta.id, projectId });
     };
 
-    const createProjectAndMove = () => {
-        const created = moveConversationToNewProject(meta.id, t("newProjectName"));
-        refocusRow(meta.id, created?.id);
+    const moveToNamedProject = (name: string) => {
+        const created = createProjectAndMove(name, meta.id);
+        refocusSidebarItem({ conversationId: meta.id, projectId: created?.id });
     };
 
     const handleExport = async () => {
@@ -202,6 +182,7 @@ export function ConversationItem({ meta, project }: { meta: ConversationMeta; pr
                     autoFocus
                     defaultValue={meta.title}
                     className="h-8"
+                    onFocus={(event) => event.currentTarget.select()}
                     onBlur={(event) => commitRename(event.target.value)}
                     onKeyDown={(event) => {
                         if (event.key === "Enter") commitRename(event.currentTarget.value);
@@ -222,6 +203,10 @@ export function ConversationItem({ meta, project }: { meta: ConversationMeta; pr
                 handleOpen();
             }}
             {...longPress.handlers}
+            onPointerDown={(event) => {
+                longPress.handlers.onPointerDown(event);
+                if (!menuOpen) drag?.begin(meta, event);
+            }}
         >
             <span className="min-w-0 truncate">{meta.title || t("untitled")}</span>
             {project && (
@@ -237,6 +222,8 @@ export function ConversationItem({ meta, project }: { meta: ConversationMeta; pr
             className={cn(
                 "group/item flex items-center gap-1 rounded-lg pr-1 transition-colors hover:bg-sidebar-accent",
                 active && "bg-sidebar-accent text-sidebar-accent-foreground",
+                drag?.landedId === meta.id && "bg-primary/10",
+                drag?.draggingId === meta.id && "opacity-50",
             )}
         >
             {generating && (
@@ -284,7 +271,7 @@ export function ConversationItem({ meta, project }: { meta: ConversationMeta; pr
                 titleButton
             ) : (
                 <HoverCard
-                    open={cardOpen}
+                    open={cardOpen && !dragging}
                     onOpenChange={setCardOpen}
                     openDelay={300}
                     closeDelay={100}
@@ -344,7 +331,7 @@ export function ConversationItem({ meta, project }: { meta: ConversationMeta; pr
                         currentId={meta.projectId}
                         onBack={() => setDrilled(false)}
                         onPick={pickProject}
-                        onCreate={createProjectAndMove}
+                        onCreate={() => openNewProject(meta.id)}
                     />
                 ) : (
                     <>
@@ -417,7 +404,8 @@ export function ConversationItem({ meta, project }: { meta: ConversationMeta; pr
                     projects={projects}
                     currentId={meta.projectId}
                     onPick={pickProject}
-                    onCreate={createProjectAndMove}
+                    onCreate={() => openNewProject(meta.id)}
+                    onCreateNamed={moveToNamedProject}
                     onClose={() => setMoveOpen(false)}
                 />
             )}

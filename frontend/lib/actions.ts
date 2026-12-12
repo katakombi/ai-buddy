@@ -15,6 +15,7 @@ import { peekPaneInstance } from "@/lib/chat/slots";
 import { deleteConversation as deleteConversationPayload } from "@/lib/storage/persistence";
 import { compareStore } from "@/lib/stores/compare";
 import {
+    assignProject,
     conversationsStore,
     detachProject,
     getMeta,
@@ -24,7 +25,7 @@ import {
 } from "@/lib/stores/conversations";
 import { removeProjectDocuments } from "@/lib/stores/documents";
 import { setLiveStatus } from "@/lib/stores/live";
-import { createProject, getProject, removeProject } from "@/lib/stores/projects";
+import { createProject, getProject, projectsStore, removeProject } from "@/lib/stores/projects";
 import { refreshStorage } from "@/lib/stores/storage";
 import type { Project } from "@/types/projects";
 
@@ -150,17 +151,32 @@ export function moveConversationToProject(id: string, projectId: string | null):
 }
 
 /**
- * Create a project and move a conversation into it. Nothing is created for a
- * conversation that is not indexed yet.
+ * Move several conversations into a project with one write, keeping their pin and their
+ * modification date. Ids no longer in the index are skipped.
  *
- * @param id - Conversation id
- * @param name - Name of the new project
- * @returns The new project, or null when the name is blank or the conversation is not indexed
+ * @param ids - Conversation ids
+ * @param projectId - Target project
+ * @returns How many conversations moved; 0 when the project is gone
  */
-export function moveConversationToNewProject(id: string, name: string): Project | null {
-    if (!getMeta(id)) return null;
+export function moveConversationsToProject(ids: string[], projectId: string): number {
+    if (ids.length === 0 || !getProject(projectId)) return 0;
+    return assignProject(ids, projectId);
+}
+
+/**
+ * Create a named project, and move a conversation into it when one is given.
+ * Nothing is created before the projects are read from storage, since the write
+ * of the new list would replace every stored project. A conversation gone in the
+ * meantime stays where it is, and the project is still created.
+ *
+ * @param name - Name of the new project
+ * @param conversationId - Conversation to move into the project
+ * @returns The new project, or null when the name is blank or the projects are not read yet
+ */
+export function createProjectAndMove(name: string, conversationId?: string): Project | null {
+    if (!projectsStore.getState().hydrated) return null;
     const project = createProject({ name });
-    if (project) moveConversationToProject(id, project.id);
+    if (project && conversationId) moveConversationToProject(conversationId, project.id);
     return project;
 }
 
