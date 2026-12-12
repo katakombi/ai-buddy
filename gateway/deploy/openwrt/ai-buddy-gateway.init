@@ -1,0 +1,49 @@
+#!/bin/sh /etc/rc.common
+# AI-Buddy Gateway - procd service definition.
+#
+# The gateway is a static Go binary. It reads its configuration from
+# /etc/ai-buddy-gateway/config.json and the key store from the keys_file
+# referenced there. JSON logs are written to stderr; procd forwards them
+# to the OpenWrt system log (logd), so they show up in logread.
+#
+# Service account: a dedicated system user is not cleanly creatable on a
+# minimal OpenWrt (busybox adduser reports "no uids left" for system users
+# and a plain adduser assigns a reserved UID with group errors), so the
+# service runs unprivileged as the existing nobody/nogroup accounts. The
+# config and key store are owned by root and group-readable by nogroup,
+# which lets the service read them but not modify them.
+
+START=99
+STOP=10
+USE_PROCD=1
+
+PROG=/usr/bin/ai-buddy-gateway
+CONF=/etc/ai-buddy-gateway/config.json
+
+SVC_USER=nobody
+SVC_GROUP=nogroup
+
+start_service() {
+	[ -x "$PROG" ] || {
+		echo "ai-buddy-gateway: binary not found: $PROG" >&2
+		return 1
+	}
+	[ -f "$CONF" ] || {
+		echo "ai-buddy-gateway: config not found: $CONF" >&2
+		return 1
+	}
+
+	procd_open_instance
+	procd_set_param command "$PROG" -config "$CONF"
+	# Restart the service if it crashes; the gateway handles SIGTERM for a
+	# graceful shutdown on its own.
+	procd_set_param respawn
+	# Forward stdout/stderr to the system log so the JSON access log and
+	# the startup/shutdown messages reach logread.
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	# Run unprivileged as the existing nobody/nogroup accounts.
+	procd_set_param user "$SVC_USER"
+	procd_set_param group "$SVC_GROUP"
+	procd_close_instance
+}

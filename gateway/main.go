@@ -76,7 +76,6 @@ import (
 	"os/signal"
 	"sort"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -186,6 +185,14 @@ type accessRecorder struct {
 }
 
 func (rec *accessRecorder) WriteHeader(code int) {
+	if code >= 100 && code < 200 {
+		// Informational response (100 Continue, 101 Switching Protocols,
+		// ...): pass it through but never record it as the final status.
+		// The final status follows, or — for a 101 upgrade — the connection
+		// is hijacked and nothing more is written through this recorder.
+		rec.ResponseWriter.WriteHeader(code)
+		return
+	}
 	if !rec.written {
 		rec.status = code
 		rec.written = true
@@ -246,126 +253,62 @@ func accessAttrs(e *accessEntry, rec *accessRecorder, logClientIP bool) []any {
 	return attrs
 }
 
-// errUploadTimeout signals that the request body read phase exceeded
-// the configured upload deadline.
-var errUploadTimeout = errors.New("upload deadline exceeded")
+// deadlineController is the slice of http.ResponseController the upload
+// guard needs; the real *http.ResponseController satisfies it, and tests
+// can substitute a fake.
+type deadlineController interface {
+	SetReadDeadline(time.Time) error
+}
 
-// bodyDeadlineReader bounds the request body read phase. The deadline
-// is armed lazily with the first read, so requests without a body never
-// start it and scheduler queue wait is never counted; once the body is
-// fully read (EOF) the timer is stopped, so the upstream processing and
-// any response streaming that follow are not limited.
+// uploadDeadlineGuard bounds the request body read phase by enforcing a
+// read deadline that the handler arms on the connection with
+// http.ResponseController.SetReadDeadline. It replaces the former
+// goroutine-per-read design: no goroutine is spawned, the read buffer is
+// never touched after a read returns, and a stalled client cannot hold
+// the request past the deadline because the connection read itself fails
+// when the deadline elapses.
 //
-// A read races against the timer: when the deadline elapses, the read
-// fails with errUploadTimeout and onExpire cancels the upstream request.
-// The read runs in a goroutine so a stalled client cannot hold the
-// request past the deadline; a goroutine that outlives the deadline
-// terminates when the server closes the request body. With an unknown
-// Content-Length parts of the body may already have reached the
-// upstream when the deadline hits; full upstream isolation is not
-// promised in that case.
-type bodyDeadlineReader struct {
-	body     io.ReadCloser
-	timeout  time.Duration
-	onExpire func()
-
-	mu       sync.Mutex
-	timer    *time.Timer
-	expiredC chan struct{} // closed exactly once when the deadline expires
-	expired  bool
+// The deadline covers the body read phase only. Once the body is fully
+// read (EOF) the deadline is cleared, so the upstream processing and any
+// response streaming that follow are not limited. If a body read fails
+// because the deadline elapsed, the upload timeout is recorded on the
+// request state so the error handler can answer 408 while no response
+// has begun.
+type uploadDeadlineGuard struct {
+	body  io.ReadCloser
+	ctrl  deadlineController
+	state *requestState
+	done  bool // the body reached EOF or the deadline elapsed
 }
 
-func newBodyDeadlineReader(body io.ReadCloser, timeout time.Duration, onExpire func()) *bodyDeadlineReader {
-	return &bodyDeadlineReader{
-		body:     body,
-		timeout:  timeout,
-		onExpire: onExpire,
-		expiredC: make(chan struct{}),
+func (g *uploadDeadlineGuard) Read(p []byte) (int, error) {
+	n, err := g.body.Read(p)
+	if g.done {
+		return n, err
 	}
+	if err == io.EOF {
+		// The body is fully read: clear the connection read deadline so
+		// the upstream processing and response streaming are unlimited.
+		g.done = true
+		g.ctrl.SetReadDeadline(time.Time{})
+		return n, err
+	}
+	var netErr net.Error
+	if err != nil && errors.As(err, &netErr) && netErr.Timeout() {
+		// The upload deadline elapsed during the body read; record it for
+		// the error handler. The connection read deadline has already
+		// fired, so there is nothing left to clear.
+		g.done = true
+		g.state.uploadExpired.Store(true)
+	}
+	return n, err
 }
 
-func (d *bodyDeadlineReader) Read(p []byte) (int, error) {
-	d.mu.Lock()
-	if d.expired {
-		d.mu.Unlock()
-		return 0, errUploadTimeout
-	}
-	if d.timer == nil {
-		// time.AfterFunc timers never signal their C channel, so the
-		// callback closes a dedicated channel instead.
-		d.timer = time.AfterFunc(d.timeout, d.expire)
-	}
-	d.mu.Unlock()
-
-	type readResult struct {
-		n   int
-		err error
-	}
-	ch := make(chan readResult, 1)
-	go func() {
-		n, err := d.body.Read(p)
-		ch <- readResult{n, err}
-	}()
-	select {
-	case res := <-ch:
-		if res.err == io.EOF {
-			// The body is fully read: reset the deadline.
-			d.Stop()
-		}
-		return res.n, res.err
-	case <-d.expiredC:
-		// The deadline elapsed. If the body read completed at the same
-		// moment, prefer the completed read.
-		select {
-		case res := <-ch:
-			if res.err == io.EOF {
-				d.Stop()
-			}
-			return res.n, res.err
-		default:
-		}
-		return 0, errUploadTimeout
-	}
-}
-
-// expire marks the deadline as exceeded exactly once, signals the
-// waiting reads and cancels the upstream request.
-func (d *bodyDeadlineReader) expire() {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.expired {
-		return
-	}
-	d.expired = true
-	if d.timer != nil {
-		d.timer.Stop()
-	}
-	close(d.expiredC)
-	if d.onExpire != nil {
-		d.onExpire()
-	}
-}
-
-// Stop disarms the deadline timer; it is safe to call repeatedly.
-func (d *bodyDeadlineReader) Stop() {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.timer != nil {
-		d.timer.Stop()
-		d.timer = nil
-	}
-}
-
-// Close closes the underlying body and disarms the deadline timer, so
-// a closed request can never leave an armed timer behind.
-func (d *bodyDeadlineReader) Close() error {
-	// Stop the deadline timer only. The underlying request body is closed
-	// by the HTTP server after the handler returns (that path aborts any
-	// pending body read first). Closing it here would risk blocking on the
-	// body mutex held by a still-stalled read goroutine, which would stall
-	// the transport error path and delay the 408 answer.
-	d.Stop()
-	return nil
+// Close closes the underlying request body. The handler arms and clears
+// the deadline within its own lifetime, so no armed deadline is left
+// behind once the handler returns.
+func (g *uploadDeadlineGuard) Close() error {
+	return g.body.Close()
 }
 
 // writeGatewayError answers an HTTP error with the given static JSON
@@ -395,12 +338,11 @@ func isTimeoutError(err error) bool {
 // standard library calls it only when the upstream round trip failed
 // before any response header was written, so it can never produce a
 // second error response after a stream began. An exceeded upload
-// deadline (the body read failed with errUploadTimeout and the upstream
-// request was cancelled) is answered with 408; client cancellation ends
-// processing without an answer; an exceeded request body limit is
-// answered with 413; upstream timeouts before the response began with
-// 504; everything else (unreachable upstream, refused connection, ...)
-// with 502. All answers are static JSON bodies without internal
+// deadline (recorded by the body guard when the connection read deadline
+// elapsed) is answered with 408; client cancellation ends processing
+// without an answer; an exceeded request body limit is answered with
+// 413; upstream timeouts before the response began with 504; everything
+// else (unreachable upstream, refused connection, ...) with 502. All answers are static JSON bodies without internal
 // addresses, credentials or detailed network errors. The observed
 // outcome is recorded in the request-local state for the access log.
 func handleProxyError(w http.ResponseWriter, r *http.Request, err error) {
@@ -410,12 +352,12 @@ func handleProxyError(w http.ResponseWriter, r *http.Request, err error) {
 			state.outcome = o
 		}
 	}
-	if (state != nil && state.uploadExpired.Load()) || errors.Is(err, errUploadTimeout) {
-		// The upload deadline elapsed; the error handler runs before any
-		// response was written, so 408 is always answerable here. The flag
-		// is checked first because the transport error path reports the
-		// deadline-triggered cancellation as context.Canceled rather than
-		// the body read error.
+	if state != nil && state.uploadExpired.Load() {
+		// The upload deadline elapsed during the body read and the guard
+		// recorded it. The error handler runs before any response was
+		// written, so 408 is answerable here. This is checked first because
+		// the deadline-triggered body read error can surface as a plain
+		// timeout or cancellation rather than a distinguishable error.
 		setOutcome(outcomeUploadTimeout)
 		writeGatewayError(w, http.StatusRequestTimeout, uploadTimeoutErrorBody)
 		return
@@ -518,13 +460,6 @@ const (
 // compares by identity only, so no other code can collide with it.
 type authContextKey struct{}
 
-// uploadContextKey is the private context key under which the handler
-// stores the cancellable context of the upload phase. The Rewrite
-// function attaches it to the outbound request so an exceeded upload
-// deadline cancels the upstream call as well; it derives from the
-// inbound request context, so client cancellation still propagates.
-type uploadContextKey struct{}
-
 // authContext is the trusted authorization context of one request: the
 // label of the authenticated key, its privileges, the trusted client IP
 // and a per-request ID. It travels request-locally through the request
@@ -625,13 +560,6 @@ func newReverseProxy(target *url.URL, transport http.RoundTripper) *httputil.Rev
 		ErrorHandler:  handleProxyError,
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(target)
-			// Attach the upload-phase context so an exceeded upload
-			// deadline cancels the upstream request. A fully uploaded
-			// body leaves the context alive, so response processing and
-			// SSE streams are not limited by it.
-			if uc, ok := pr.Out.Context().Value(uploadContextKey{}).(context.Context); ok && uc != nil {
-				pr.Out = pr.Out.WithContext(uc)
-			}
 			// A request without an authorization context (which cannot
 			// happen for proxied requests) simply gets no internal
 			// headers.
@@ -1049,7 +977,11 @@ func (gw *gateway) handler() http.Handler {
 			res := rt.sched.acquire(r.Context(), ident.label, ident.weight, ident.fairSharePerIP, clientIP)
 			access.queueWait = time.Since(queueStart)
 			access.hasQueue = true
-			access.weight = ident.weight
+			// Log the weight the scheduler actually used (the identity
+			// queue's snapshotted weight), not the live key-snapshot weight,
+			// so a hot reload cannot make the log disagree with the
+			// scheduling decision (R33).
+			access.weight = res.weight
 			access.hasWeight = true
 			if gw.log != nil && gw.log.Handler().Enabled(r.Context(), slog.LevelDebug) {
 				// The snapshot is read under the scheduler mutex without
@@ -1091,21 +1023,33 @@ func (gw *gateway) handler() http.Handler {
 			requestID:  requestID,
 		}))
 		// Upload deadline: bounded to the request body read phase only.
-		// The deadline arms with the first body read after scheduler
-		// admission (queue wait is never counted) and resets when the
-		// body is fully read, so the upstream processing and any SSE
-		// response that follow are not limited. Exceeding it cancels the
-		// upstream request and answers 408 while no response has begun.
-		if rt.uploadTimeout > 0 {
-			uploadCtx, cancelUpload := context.WithCancel(r.Context())
-			defer cancelUpload()
-			r = r.WithContext(context.WithValue(r.Context(), uploadContextKey{}, uploadCtx))
-			reader := newBodyDeadlineReader(r.Body, rt.uploadTimeout, func() {
-				state.uploadExpired.Store(true)
-				cancelUpload()
-			})
-			defer reader.Stop()
-			r.Body = reader
+		// The read deadline is armed on the connection after scheduler
+		// admission, so queue wait is never counted. A request without a
+		// body (Content-Length 0) gets no deadline, so SSE and other
+		// streaming requests are unaffected. Once the body is fully read
+		// the deadline is cleared, so the upstream processing and any
+		// response that follow are not limited. Exceeding it fails the
+		// body read, aborts the upstream call and answers 408 while no
+		// response has begun.
+		if rt.uploadTimeout > 0 && r.ContentLength != 0 {
+			ctrl := http.NewResponseController(rec)
+			if err := ctrl.SetReadDeadline(time.Now().Add(rt.uploadTimeout)); err != nil {
+				// The connection does not support read deadlines (not a plain
+				// HTTP/1 connection); serve the request without the upload
+				// deadline rather than failing it.
+				if gw.log != nil {
+					gw.log.Warn("upload deadline not supported on this connection",
+						"error", err, "request_id", requestID)
+				}
+			} else {
+				r.Body = &uploadDeadlineGuard{body: r.Body, ctrl: ctrl, state: state}
+				// Safety net: clear the deadline if the handler returns before
+				// the body guard does (for example an early error answer), so
+				// an armed deadline can never leak into the connection's next
+				// read. The guard clears it on EOF in the normal path, so this
+				// defer is a no-op then.
+				defer ctrl.SetReadDeadline(time.Time{})
+			}
 		}
 		// Forwarding metadata and the external credential must never
 		// reach the upstream.

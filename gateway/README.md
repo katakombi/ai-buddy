@@ -1,5 +1,5 @@
 <!-- pi-language: de -->
-# Gateway — Minimaler Reverse-Proxy mit Service-Routing, API-Key-Auth, Route-Autorisierung, Authorization-Context, Client-IP, Ressourcen-Pools mit gewichteter Admission, HTTP-Härtung und Privacy-Logging (Task 12)
+# Gateway — Minimaler Reverse-Proxy mit Service-Routing, API-Key-Auth, Route-Autorisierung, Authorization-Context, Client-IP, Ressourcen-Pools mit gewichteter Admission, HTTP-Härtung, Privacy-Logging und OpenWrt-Deployment (Task 13)
 
 Eigenständiges Go-Modul (`gateway/`) für das künftige AI-Buddy Access
 Gateway auf OpenWrt. **Entwicklungsstadium: ausschließlich für lokale
@@ -645,14 +645,18 @@ protokolliert; auch Key-Store-Reload-Fehler enthalten keine sensiblen
 Werte.
 
 **Bekannte Einschränkung:** Die Upload-Deadline gilt ausschließlich der
-Body-Lese-Phase und wird zurückgesetzt, sobald der Body vollständig
-gelesen ist; Upstream-Verarbeitung und Response-Streaming (SSE) sind
-nicht combinationsfähig mit der Deadline — sie werden nach dem
-vollständigen Upload nicht mehr begrenzt. Läuft die Deadline ab,
-während der Client den Body noch schreibt, bricht der Gateway den
-Upstream-Call ab und antwortet mit 408; der eigene HTTP-Client des
-Rufers gibt die 408-Antwort jedoch frühestens zum Ende des Body-
-Schreibens frei (Standardverhalten von Go's `http.Client`).
+Body-Lese-Phase und wird aufgehoben, sobald der Body vollständig gelesen
+ist (erkannt am `EOF`); Upstream-Verarbeitung und Response-Streaming
+(SSE) sind nicht der Deadline unterworfen — sie werden nach dem
+vollständigen Upload nicht mehr begrenzt. Seit Task 13 (R30) wird die
+Deadline über die Lese-Deadline der Verbindung
+(`http.ResponseController.SetReadDeadline`) erzwungen, ohne dass dazu
+ein Lese-Goroutine gestartet wird; läuft sie ab, antwortet der Gateway
+unverzüglich mit 408 und gibt den Scheduler-Slot frei. Der eigene
+HTTP-Client des Rufers gibt die 408-Antwort jedoch frühestens zum Ende
+des Body-Schreibens frei (Standardverhalten von Go's `http.Client`);
+die 408-Zeitpunkte werden daher serverseitig über das Access-Log
+gemessen.
 
 ## Key-Store-Hot-Reload (Task 05)
 
@@ -980,6 +984,18 @@ Deadline, Routen-Override und die Slot-Freigabe nach Ablauf. `config_test.go`
 deckt den `logging`-Abschnitt (Defaults, explizite Werte, ungültige Level
 und Typen).
 
+`review_test.go` (Task 13) deckt die Review-Korrekturen R30–R33 ab: die
+Upload-Deadline-Guard-Logik (bei `EOF` wird die Deadline aufgehoben und
+`uploadExpired` bleibt false; ein Timeout-Read setzt `uploadExpired` und
+lässt die bereits abgelaufene Deadline unverändert; wiederholte Reads
+sind idempotent), dass `accessRecorder` informationale Statuscodes
+(100–199, einschließlich `101 Switching Protocols`) nicht als finalen
+Status protokolliert, sowie dass das Access-Log das **scheduler-
+effektive** Gewicht meldet: eine Anfrage, die einer bestehenden Queue
+mit älterem Snapshot beitritt, meldet das Snapshot-Gewicht und nicht ihr
+eigenes – deterministisch auf Scheduler-Ebene und als HTTP-Test mit
+Hot-Reload.
+
 ## Verhalten
 
 - Methode, URL-Pfad, Query-Parameter und Request-Body gehen **unverändert**
@@ -1036,6 +1052,51 @@ Client-IP-Gruppen (IPv6 auf /64 aggregiert, FIFO pro Gruppe).
   Ablauf werden Verbindungen erzwungen geschlossen; Scheduler-Timer und
   Reload-Worker stoppen, Idle-Upstream-Verbindungen werden geschlossen.
 
+## OpenWrt-Deployment (Task 13)
+
+Das Gateway läuft auf OpenWrt-Routern (Referenz: GL.iNet Flint 2 /
+GL-MT6000, OpenWrt 21.02, aarch64) als statisch gelinktes ARM64-Binary.
+Die Deployment-Dateien liegen in `deploy/openwrt/`:
+
+- `ai-buddy-gateway.init` – procd-Init-Script für
+  `/etc/init.d/ai-buddy-gateway`; startet das Binary mit `respawn`,
+  leitet stdout/stderr (die JSON-Logs) an das System-Logging (logd)
+  weiter und lässt den Dienst als `nobody`/`nogroup` laufen.
+- `install.sh` – idempotente Installation (Binary, Konfigurations-
+  verzeichnis, Init-Script). Kopiert `config.json` und `keys.json` nur,
+  wenn sie fehlen (Updates überschreiben keine bestehende Konfiguration)
+  und aktiviert **keinen** Autostart.
+- `uninstall.sh` – stoppt und deaktiviert den Dienst und entfernt Binary
+  und Init-Script; `/etc/ai-buddy-gateway` bleibt erhalten, außer bei
+  Aufruf mit `--purge`.
+- `README.md` – ausführliche Anleitung zu Installation, Update, Rollback
+  und Sicherheitsgrenzen.
+
+Pfade: Binary `/usr/bin/ai-buddy-gateway` (Modus `755`), Konfiguration
+`/etc/ai-buddy-gateway/config.json` und `.../keys.json` (Besitz `root`,
+Gruppe `nogroup`, Modus `640` – der Dienst kann die Schlüssel lesen aber
+nicht verändern), Init-Script `/etc/init.d/ai-buddy-gateway`.
+
+Ein dedizierter Systembenutzer lässt sich auf einer minimalen OpenWrt-
+Installation nicht sauber anlegen (`busybox adduser -S` meldet
+„no uids left", ein normales `adduser` vergibt eine reservierte UID).
+Das Gateway läuft deshalb unprivilegiert als die vorhandenen Konten
+`nobody`/`nogroup`; es werden keine zusätzlichen Pakete installiert.
+
+Build des Deployment-Binaries (statisch, ARM64):
+
+```sh
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
+  go build -trimpath -ldflags="-s -w" -o ai-buddy-gateway .
+```
+
+Die Validierung erfolgte auf dem Flint 2 mit einer isolierten Testinstanz
+auf `127.0.0.1` (freier Port, eigener Test-Key-Store, temporärer
+Test-Upstream im LAN). Nach den Tests wurde die Testinstanz vollständig
+entfernt. Produktionsdienste (Uberspace-Tunnel, Firewall, Python-Proxy,
+ai.kombrink.page) wurden **nicht** angefasst; es gab keine öffentliche
+Freigabe und keinen Autostart.
+
 ## Reihenfolge im Gateway-Plan
 
 Task 01 (`docs/gateway/proxy-inventory.md`) → Task 02 (Forwarding-Grundgerüst)
@@ -1050,6 +1111,8 @@ Timeout, Review-Korrekturen R18–R22) →
 Task 11 (HTTP-Härtung & Lifecycle: Server-Timeouts, Upstream-
 Transporte, Upload-Grenzen, kontrollierte Fehlerantworten, Graceful
 Shutdown, Review-Korrekturen R23–R26) →
-**Task 12 (Privacy-Logging & Observability: Access-Log, Request-ID,
-Upload-Deadline, Scheduler-Status, Review-Korrekturen R27–R29, dieses
-Update)**; danach WireGuard.
+Task 12 (Privacy-Logging & Observability: Access-Log, Request-ID,
+Upload-Deadline, Scheduler-Status, Review-Korrekturen R27–R29) →
+**Task 13 (OpenWrt-Deployment & Validierung: statisches ARM64-Binary,
+procd-Init-Script, isolierte Testinstanz auf dem Flint 2, Review-
+Korrekturen R30–R33, dieses Update)**; danach WireGuard.

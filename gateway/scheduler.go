@@ -66,6 +66,10 @@ type queueEntry struct {
 	queued     bool
 	admitted   bool
 	released   bool
+	// effWeight is the scheduling weight actually governing this entry:
+	// the weight snapshotted by its identity's queue (R22/R33), which may
+	// differ from the key's current weight after a hot reload.
+	effWeight int
 }
 
 // admission is a granted capacity slot. It must be released exactly
@@ -106,6 +110,12 @@ type acquireResult struct {
 	timedOut   bool
 	shutdown   bool
 	cancelled  bool
+	// weight is the scheduling weight the scheduler actually used for
+	// this request (R33): the identity queue's snapshotted weight when the
+	// request queued, otherwise the weight it arrived with. The access log
+	// reports this value, never the live key-snapshot weight, so a hot
+	// reload cannot make the log disagree with the scheduling decision.
+	weight int
 }
 
 // keyQueue holds every waiting request of one identity plus the
@@ -665,6 +675,11 @@ func (s *poolScheduler) tryEnqueueLocked(e *queueEntry, weight int, fairShare bo
 	k.entries = append(k.entries, e)
 	s.queued++
 	e.queued = true
+	// The entry is governed by its identity queue's snapshotted weight
+	// (R22), which tryEnqueueLocked fixed when the queue was created; a
+	// later hot reload of the key does not change it until the queue
+	// drains (R33).
+	e.effWeight = k.weight
 	return true
 }
 
@@ -686,7 +701,9 @@ func (s *poolScheduler) acquire(ctx context.Context, identity string, weight int
 	if s.queued == 0 && s.canAdmitLocked() {
 		adm := s.admitImmediateLocked()
 		s.mu.Unlock()
-		return acquireResult{adm: adm}
+		// No queue was involved, so the request's own weight is the one
+		// the scheduler used.
+		return acquireResult{adm: adm, weight: weight}
 	}
 	// The queue bounds are checked exactly once, inside tryEnqueueLocked.
 	e := &queueEntry{
@@ -699,8 +716,12 @@ func (s *poolScheduler) acquire(ctx context.Context, identity string, weight int
 	if !s.tryEnqueueLocked(e, weight, fairShare) {
 		retryAfter := s.retryAfterLocked()
 		s.mu.Unlock()
-		return acquireResult{retryAfter: retryAfter}
+		// Rejected before queueing, so the request's own weight applies.
+		return acquireResult{retryAfter: retryAfter, weight: weight}
 	}
+	// Capture the effective (queue-snapshotted) weight while holding the
+	// mutex; it is reported with every outcome of this admission attempt.
+	effWeight := e.effWeight
 	// One-shot wait timer per entry; there is no periodic cleanup
 	// worker. The bound covers the queue only, never the upstream
 	// processing that follows.
@@ -718,7 +739,7 @@ func (s *poolScheduler) acquire(ctx context.Context, identity string, weight int
 	select {
 	case <-e.ch:
 		// Admitted: capacity (token and slot) is already allocated.
-		return acquireResult{adm: &admission{s: s, entry: e}}
+		return acquireResult{adm: &admission{s: s, entry: e}, weight: effWeight}
 	case <-e.expired:
 		// The maximum wait elapsed. The timer callback removed the
 		// entry only when it was not admitted; if an admission won the
@@ -727,13 +748,13 @@ func (s *poolScheduler) acquire(ctx context.Context, identity string, weight int
 		admitted := e.admitted
 		s.mu.Unlock()
 		if admitted {
-			return acquireResult{adm: &admission{s: s, entry: e}}
+			return acquireResult{adm: &admission{s: s, entry: e}, weight: effWeight}
 		}
-		return acquireResult{retryAfter: s.maxWaitSeconds, timedOut: true}
+		return acquireResult{retryAfter: s.maxWaitSeconds, timedOut: true, weight: effWeight}
 	case <-e.shutdownCh:
 		// The graceful shutdown released this waiter; drainForShutdown
 		// already removed it from the queue under the mutex.
-		return acquireResult{shutdown: true}
+		return acquireResult{shutdown: true, weight: effWeight}
 	case <-ctx.Done():
 		// The client disconnected. If the scheduler admitted this entry
 		// at the same moment, its slot must be handed back exactly once;
@@ -747,6 +768,6 @@ func (s *poolScheduler) acquire(ctx context.Context, identity string, weight int
 		}
 		s.armTimerLocked()
 		s.mu.Unlock()
-		return acquireResult{cancelled: true}
+		return acquireResult{cancelled: true, weight: effWeight}
 	}
 }
