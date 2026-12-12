@@ -85,12 +85,22 @@ def strata_metrics(strata):
 
 
 def _vram_view(strata):
-    """(reserve_mib, free_mib) of the elastic VRAM, or None."""
+    """(reserve_mib, free_mib) of the elastic VRAM, or None.
+
+    strata 0.1.78 reports flat engine.vram_elastic / engine.vram_free_mib
+    and no longer exposes the reserve in /metrics (reserve_mib then comes
+    back as None); older builds nested both values under engine.vram.
+    """
     metrics = strata_metrics(strata)
     if not metrics:
         return None
-    vram = metrics.get("engine", {}).get("vram", {})
-    return vram.get("reserve_mib"), vram.get("vram_free_mib")
+    engine = metrics.get("engine", {})
+    nested = engine.get("vram") or {}
+    reserve = nested.get("reserve_mib")
+    free = engine.get("vram_free_mib")
+    if free is None:
+        free = nested.get("vram_free_mib")
+    return reserve, free
 
 
 def wait_idle(strata, timeout_s=IDLE_TIMEOUT_S):
@@ -105,16 +115,24 @@ def wait_idle(strata, timeout_s=IDLE_TIMEOUT_S):
 
 
 def vram_set_reserve(strata, reserve_mib):
-    """Set the VRAM strata keeps free for other programs."""
+    """Set the VRAM strata keeps free for other programs.
+
+    @returns the parsed strata response; strata 0.1.78 echoes the applied
+    reserve_mib and vram_free_mib in it (empty dict when the body is not JSON)
+    """
     headers = {
         "Authorization": "Bearer " + strata["key"],
         "Content-Type": "application/json",
     }
     body = json.dumps({"reserve_mib": int(reserve_mib)}).encode("utf-8")
-    status, _ = _request(strata["base"] + "/v1/vram", method="POST",
-                         headers=headers, data=body)
+    status, resp_body = _request(strata["base"] + "/v1/vram", method="POST",
+                                 headers=headers, data=body)
     if status != 200:
         raise FluxError("strata refused the VRAM reserve change (HTTP %s)" % status)
+    try:
+        return json.loads(resp_body.decode("utf-8"))
+    except ValueError:
+        return {}
 
 
 def ensure_free(strata, target_mib=FREE_TARGET_MIB):
@@ -128,7 +146,7 @@ def ensure_free(strata, target_mib=FREE_TARGET_MIB):
     if not wait_idle(strata):
         raise FluxError("strata is busy and did not go idle in time")
     view = _vram_view(strata)
-    if view is None or view[0] is None:
+    if view is None or view[1] is None:
         raise FluxError("strata metrics unreadable, cannot orchestrate VRAM")
     if view[1] >= target_mib:
         return
@@ -153,28 +171,40 @@ def restore_reserve(strata, original_reserve):
     """Give the VRAM back to strata and verify the change actually landed.
 
     strata once answered HTTP 200 for a reserve change without applying it,
-    so a bare 200 is not enough: poll the metrics until the reserve matches,
-    re-issuing the POST a few times, and wait for idle first so a streaming
-    request cannot swallow the change.
+    so a bare 200 is not enough: verify the applied reserve from the POST
+    response (strata 0.1.78 echoes reserve_mib and no longer exposes it in
+    /metrics) or from the metrics on older builds, re-issuing the POST a few
+    times, and wait for idle first so a streaming request cannot swallow the
+    change.
 
-    @returns True once the metrics show the original reserve again
+    @returns True once the applied reserve matches the requested value
     """
     wait_idle(strata, timeout_s=90)
+    view = _vram_view(strata)
+    if view and view[0] is not None and view[0] == original_reserve:
+        _log("reserve already at %s MiB (free %s MiB)" % (view[0], view[1]))
+        return True
     for attempt in range(6):
+        try:
+            resp = vram_set_reserve(strata, original_reserve)
+        except FluxError as exc:
+            _log("restore attempt %d refused: %s" % (attempt + 1, exc))
+            time.sleep(3)
+            continue
+        if resp.get("reserve_mib") == original_reserve:
+            _log("reserve restored to %s MiB (free %s MiB)"
+                 % (original_reserve, resp.get("vram_free_mib")))
+            return True
         view = _vram_view(strata)
         if view and view[0] == original_reserve:
             _log("reserve restored to %s MiB (free %s MiB)"
                  % (original_reserve, view[1]))
             return True
-        try:
-            vram_set_reserve(strata, original_reserve)
-        except FluxError as exc:
-            _log("restore attempt %d refused: %s" % (attempt + 1, exc))
         time.sleep(3)
     view = _vram_view(strata)
     _log("WARNING: reserve NOT restored, strata still at %s MiB (want %s, free %s)"
-         % (view[0] if view else "?", original_reserve,
-            view[1] if view else "?"))
+         % (view[0] if view and view[0] is not None else "?", original_reserve,
+            view[1] if view and view[1] is not None else "?"))
     return False
 
 
@@ -382,17 +412,19 @@ class FluxOrchestrator:
                 # Let the studio process release its CUDA memory before
                 # asking strata to grow the expert cache again.
                 time.sleep(2)
-            if original_reserve is not None:
-                job["phase"] = "restore"
-                if original_reserve != self.idle_reserve:
-                    _log("job %s: inherited reserve %s MiB differs from the "
-                         "configured idle %s MiB, restoring the configured one"
-                         % (job["id"], original_reserve, self.idle_reserve))
-                try:
-                    if not restore_reserve(self.strata, self.idle_reserve):
-                        job["restore_applied"] = False
-                except FluxError as exc:
-                    job["error"] = (job.get("error") or "") + " | " + str(exc)
+            # Always restore the configured idle reserve, even when the
+            # running strata does not report its current reserve (0.1.78
+            # dropped reserve_mib from /metrics) or the job failed early.
+            job["phase"] = "restore"
+            if original_reserve is not None and original_reserve != self.idle_reserve:
+                _log("job %s: inherited reserve %s MiB differs from the "
+                     "configured idle %s MiB, restoring the configured one"
+                     % (job["id"], original_reserve, self.idle_reserve))
+            try:
+                if not restore_reserve(self.strata, self.idle_reserve):
+                    job["restore_applied"] = False
+            except FluxError as exc:
+                job["error"] = (job.get("error") or "") + " | " + str(exc)
             job["finished"] = time.time()
             self._lock.release()
         return job

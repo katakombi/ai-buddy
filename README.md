@@ -73,8 +73,9 @@ und Seed des globalen Systemprompts ins Browser-Lokalstorage.
   setzt die Speicher-Limits (`PARAKEET_ORT_INTRA_THREADS=3`,
   `PARAKEET_ORT_INTER_THREADS=1`, `PARAKEET_WAITRESS_THREADS=1`,
   `PARAKEET_USE_GPU=false`) und `PARAKEET_DEFAULT_MODEL=parakeet-primeline-de`.
-  Python-Umgebung: `~/venvs/parakeet` (Python 3.12, onnx-asr 0.12.0, onnxruntime
-  1.32 CPU). Die alte Fassung auf diphda wurde am 2026-12-05 entfernt
+  Python-Umgebung: `~/venvs/parakeet` (seit 2026-12-12 Python 3.14, onnx-asr
+  0.12.0, onnxruntime 1.32 CPU, numpy 2.5.5, `audioop-lts` — `audioop` wurde
+  mit Python 3.13 aus der Stdlib entfernt). Die alte Fassung auf diphda wurde am 2026-12-05 entfernt
   (Verzeichnisse und HF-Cache gelöscht); `scripts/start-asr-vm.sh` bleibt als
   historisches Dokument bestehen.
 - **Keys**: `proxy/buddy-keys.py add|list|rotate|remove|show` verwaltet die
@@ -168,7 +169,17 @@ bevor echter Generator angebunden wird. Architektur festgelegt 2026-12-05:
   und health-pollen → `POST /api/generate` (multipart, optional Bild-Input) →
   Job-Poll → Bildbytes in `proxy/img/<id>.png` kopieren → Studio stoppen →
   Reserve auf 512 zurücksetzen (immer, auch bei Fehlern). Genau ein Job zur
-  Zeit; Timeouts für alle Warte-Schleifen.
+  Zeit; Timeouts für alle Warte-Schleifen. Das Studio-.venv läuft seit
+  2026-12-12 auf Python 3.14 (vorher 3.12, von `apt autoremove` zerlegt —
+  siehe „Boot-Persistenz" unten); `setup.sh` wurde entsprechend von
+  `python3.12 -m venv` auf `python3 -m venv` gepatcht; der pydantic-Pin in
+  der Studio-`requirements.txt` wurde auf 2.14.4 angehoben (pydantic-core
+  2.33.2 hat keine cp314-Wheels). Die 17-GB-Modelle unter `models/` waren
+  nicht betroffen. Außerdem liest `fluxctl.py` jetzt beide Metrics-Schemata:
+  strata 0.1.78 meldet flach `engine.vram_free_mib` statt verschachtelt
+  `engine.vram.*` und den Reserve-Wert nur als Echo der POST-Antwort auf
+  `/v1/vram`; die Restore-Verifikation nutzt diesen Echo (mit Fallback auf
+  die Metrics für ältere strata-Builds).
 - **Bild-Input für Edits:** Das Tool akzeptiert `image` als `data` (base64 oder
   data-URL) oder als `url`. Modell-Echos relativer `/img/...`-Links werden
   gegen die Site-Base aufgelöst (Host-Header des MCP-Requests, `X-Forwarded-
@@ -246,3 +257,19 @@ den frischen Runtime-Cgroup mit. Liveness daher per HTTP-Health auf 8890
 prüfen, nicht per `systemctl is-active`, das immer "active (exited)" meldet.) Templates liegen in `scripts/*.service`;
 Deploy: `scp scripts/<unit> gpu25:.config/systemd/user/ &&
 systemctl --user daemon-reload && systemctl --user enable --now <unit>`.
+
+**Incident 2026-12-10/12 (`apt autoremove` entfernte python3.12):** Am
+2026-12-10 08:08 entfernte `apt autoremove` (als User `holu`) `python3.12`
+einschließlich `python3.12-venv` und der Libs — Ubuntu 26.04 führt nur noch
+Python 3.14. Die venvs von parakeet (`~/venvs/parakeet`) und
+flux3-klein-studio (`~/flux3-klein/flux3-klein-studio/.venv`) waren gegen 3.12
+gebaut → kaputte Symlinks → `parakeet.service` im 203/EXEC-Crash-Loop,
+fluxctl konnte das Studio nicht starten (Bildgenerierung tot). Die
+gelaufenen Prozesse überlebten über die bereits gelöschten, aber noch offenen
+Binaries — der Reboot 08:21 legte den Schaden erst frei. Fix am 2026-12-12:
+beide venvs auf Python 3.14 neu gebaut; alle Pins lösten auf cp314 auf,
+einzige Ausnahme parakeets `numpy<2` (entschärft, onnxruntime 1.32 läuft mit
+numpy 2.x). Lehre: venvs auf ein **nicht**-Default-System-Python gepinnt
+brechen bei autoremove; das Default-`python3` ist davon geschützt.
+Flux hat bewusst keine systemd-Unit — es startet on-demand pro Job durch
+`fluxctl.py`; dort fehlte also kein Dienst, nur das venv.

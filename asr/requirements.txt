@@ -1,17 +1,17 @@
+# Production requirements for the gpu25 CPU deployment (since 2026-12-12).
+# Runs on Python 3.14 (Ubuntu 26.04 system default). audioop-lts backports
+# the audioop stdlib module removed in Python 3.13 (used by
+# parakeet_service/audio.py).
 onnx-asr[hub]==0.12.0
 fastapi>=0.115.0
 uvicorn[standard]>=0.30.0
 python-multipart>=0.0.9
-silero-vad>=6.0.0
 waitress>=3.0.0
-flask>=3.0.0
-openai>=1.0.0
-typing_extensions>=4.0.0
-psutil>=5.0.0
-requests>=2.0.0
-onnxruntime-gpu[cuda,cudnn]==1.23.2
-numpy<2
-tensorrt-cu12==10.9.0.34
+onnxruntime>=1.32.0
+audioop-lts>=0.2.0
 
-# CPU-only deployments replace onnxruntime-gpu with onnxruntime and run with:
-# PARAKEET_USE_GPU=false PARAKEET_DEFAULT_MODEL=parakeet-tdt-0.6b-v3 PARAKEET_BATCHED=0
+# Notes:
+# - The old `numpy<2` pin is dropped: numpy 1.x has no cp314 wheels and
+#   onnxruntime 1.32 works with numpy 2.x (production runs numpy 2.5.5).
+# - GPU variant (NOT used on gpu25, the unit sets PARAKEET_USE_GPU=false):
+#   replace onnxruntime with onnxruntime-gpu[cuda,cudnn] plus tensorrt-cu12.
