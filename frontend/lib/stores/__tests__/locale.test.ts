@@ -12,10 +12,15 @@ describe("resolveLocale", () => {
         expect(resolveLocale(null, "fr")).toBe("fr");
         expect(resolveLocale(null, "fr-CA")).toBe("fr");
         expect(resolveLocale(null, "en-GB")).toBe("en");
+        // German overlay: "de" is an offered locale on top of the upstream set.
+        expect(resolveLocale(null, "de")).toBe("de");
+        expect(resolveLocale(null, "de-AT")).toBe("de");
     });
 
     it("falls back to English for a browser language that is not offered", () => {
-        expect(resolveLocale(null, "de-CH")).toBe("en");
+        // German overlay: "de-CH" is offered here, so the unsupported cases use
+        // languages outside the fr/en/de set.
+        expect(resolveLocale(null, "es-ES")).toBe("en");
         expect(resolveLocale(null, "zh")).toBe("en");
     });
 
@@ -25,7 +30,9 @@ describe("resolveLocale", () => {
     });
 
     it("ignores a saved value that is not a locale", () => {
-        expect(resolveLocale("de", "fr")).toBe("fr");
-        expect(resolveLocale("de", "es")).toBe("en");
+        // German overlay: "de" is a valid saved value here, so the invalid
+        // examples use ids outside the fr/en/de set.
+        expect(resolveLocale("es", "fr")).toBe("fr");
+        expect(resolveLocale("xx", "es")).toBe("en");
     });
 });
