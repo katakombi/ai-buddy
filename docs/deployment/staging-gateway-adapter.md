@@ -1,5 +1,5 @@
 <!-- pi-language: de -->
-# Staging-Integration: Go-Gateway + Inferenzadapter (Task 14b + 15a)
+# Staging-Integration: Go-Gateway + Inferenzadapter (Task 14b + 15a + 15b)
 
 Stand: 2026-12-12, Referenz `develop` (Task 14a: `ec4ad07`, Task 14b: `8b1b3c7`,
 Task 15a: dieser Stand). Begleitdokumente: `staging.md` (Ressourcenplan),
@@ -9,7 +9,10 @@ Task 14b verbindet den Go-Gateway mit dem neuen Minimal-Inferenzadapter in einer
 isolierten Staging-Umgebung und verifiziert die vollständige Request-Kette
 **Client → Gateway → Inferenzadapter → Gewell** (Abschnitt 1–8). Task 15a überträgt
 die Integration auf die realen Zielsysteme Flint 2 (Gateway) und gpu25 (Adapter)
-und härtet die Vertrauensgrenze (Abschnitt 9). Die Produktion
+und härtet die Vertrauensgrenze (Abschnitt 9). Task 15b bindet Uberspace,
+WireGuard/wireproxy, das Flint-2-Gateway und den Adapter zu einer vollständigen
+Staging-API unter `https://ai-dev.kombrink.page/llm/v1` zusammen und härtet
+Staging-Backend und Adapter (Abschnitt 10). Die Produktion
 (`https://ai.kombrink.page`) wurde zu keinem Zeitpunkt verändert; der
 Produktionsmonitor zeigte während sämtlicher Live-Tests **keine
 Zustandswechsel**.
@@ -341,3 +344,176 @@ Deployment-Artefakte und geschützte Staging-Konfigurationen (Flint 2
   Port-Angleichung WG-Tunnel-Ziel 8888 vs. Gateway 9100 (aus 14b übernommen);
   dauerhafte Adapter-Betreuung (systemd-User-Unit) erst mit der
   Migrationsaufgabe.
+
+---
+
+## 10. Task 15b: WireGuard-Staging-Integration (öffentliche Kette, 2026-12-12)
+
+Task 15b bindet Uberspace, WireGuard/wireproxy, das Flint-2-Gateway und den
+Remote-Inferenzadapter zu einer vollständigen Staging-API unter
+`https://ai-dev.kombrink.page/llm/v1` zusammen. Produktion
+(`ai.kombrink.page`) blieb dabei vollständig unverändert.
+
+### 10.1 Vollständige Request-Kette
+
+```
+Client
+  → Uberspace-Edge (nginx, TLS, ai-dev.kombrink.page)
+  → Staging-Backend (diphda, 0.0.0.0:8887, serve-staging.py)
+  → wireproxy-Weiterleitung (diphda, 127.0.0.1:18889)
+  → WireGuard-Tunnel (diphda 10.77.0.1 → Flint 2 10.77.0.2)
+  → Go-Gateway (Flint 2, 10.77.0.2:9100)
+  → Inferenzadapter (gpu25, 192.168.0.37:8886)
+  → Mock-Upstream (gpu25, 127.0.0.1:18081)  bzw.  Gewell (gpu25, 127.0.0.1:8889)
+```
+
+Die API-Authentifizierung erfolgt zentral im Gateway (einziger Schlüsselbund
+`keys-staging.json`); das Backend führt keine zweite LLM-Schlüsselverwaltung.
+Die Statusseite bleibt über den eigenen Backend-Schlüsselbund (`keys.json`)
+separat geschützt.
+
+### 10.2 Infrastrukturänderungen (vom Betreiber freigegeben, rein additiv)
+
+Zwei additiv und reversibel umgesetzte Änderungen (Backups vorher angelegt):
+
+1. **diphda:** zweiter `[TCPClientTunnel]` in `~/etc/wireproxy/wireproxy.conf`
+   (`127.0.0.1:18889` → `10.77.0.2:9100`); die bestehende Weiterleitung
+   `18888 → 10.77.0.2:8888` blieb unberührt. Kurzer wireproxy-Neustart über
+   `supervisorctl`. Backup: `~/etc/wireproxy/wireproxy.conf.pre-15b`.
+2. **Flint 2:** neue Firewall-Regel `Allow-Uberspace-Gateway-9100`
+   (`src 10.77.0.1/32` → `dst 10.77.0.2/32`, tcp 9100, ACCEPT) als Gegenstück
+   zur vorhandenen `Allow-Uberspace-Proxy`-Regel; keine bestehende Regel
+   geändert. Backup: `/root/backups/firewall-pre-15b/`.
+
+Nach erfolgreicher Validierung dürfen beide Änderungen dauerhaft bestehen
+(Betreiberentscheidung). Das Gateway bindet ausschließlich `10.77.0.2:9100`
+(nur über den WireGuard-Tunnel erreichbar, keine WAN-Portfreigabe).
+
+### 10.3 Staging-Backend: /llm-Weiterleitung und Härtung (R38–R44)
+
+`staging/serve-staging.py` erhielt eine transparente `/llm/*`-Weiterleitung zum
+Gateway (via wireproxy `127.0.0.1:18889`) sowie die Härtungen aus Task 14.0:
+
+- **Transparente Weiterleitung:** Request-Body und SSE-Antwort ohne zusätzliche
+  Pufferung (SSE zeilenweise, chunked, mit Flush); Client-Cancellation
+  propagiert durch Schließen der Upstream-Verbindung; begrenzte Timeouts
+  (Connect 10 s, Read 300 s, Request 120 s); `X-AI-Buddy-*`, `X-Forwarded-*`,
+  `X-Real-IP` und Hop-by-Hop-Köpfe werden vor der Weiterleitung verworfen
+  (Ein Client kann Identität oder Client-IP nicht fälschen); `Authorization`
+  und `x-api-key` gehen zur Authentifizierung an das Gateway.
+- **R38:** keine Protokollaufzeichnung von Query-Strings oder Zugangsdaten
+  (nur Methode und Pfad).
+- **R39:** Socket-Timeouts und begrenzte Parallelität (Verbindungsobergrenze
+  32, Abschaltung vor dem Thread-Start; Request-Timeout schon vor dem
+  Header-Parsen — das schließt langsame oder unvollständige Requests).
+- **R40/R41/R42 (Watchdog):** Prozessidentität über ein Kommandozeilenmuster,
+  parallele Watchdog-Starte durch `flock` verhindert (das Backend erbt den
+  Lock-FD nicht, `9>&-`), `server.log`-Größe begrenzt.
+- **R43/R44:** Schlüsselbund threadsicher (Lock) und strikt validiert
+  (ein fehlerhafter Bund schlägt fehl, statt einen Thread zum Absturz zu bringen).
+
+Die Weiterleitung lässt sich über das Flag `~/etc/ai-buddy-staging/llm-forward.enabled`
+schalten: ohne Flag startet das Backend mit `--llm-upstream ""`, und `/llm/*`
+antwortet 503 „llm forwarding disabled“, während die Statusseite erreichbar
+bleibt.
+
+### 10.4 Inferenzadapter-Härtung (R50/R51) und R52
+
+- **R50:** Beim Binden einer Nicht-Loopback-Adresse ist das gemeinsame
+  Gateway-Secret Pflicht; startet der Adapter ohne Secret auf einer
+  Nicht-Loopback-Adresse, bricht der Start ab. Loopback-Mock-Tests bleiben
+  secret-frei möglich.
+- **R51:** `--max-connections` begrenzt nun auch die Thread-Erzeugung
+  (ein `process_request`-Override mit Verbindungszähler schiebt Überlauf vor
+  dem Thread-Start ab); der bisherige Semaphore begrenzte nur laufende
+  Requests. Socket-Timeouts decken langsame oder unvollständige Requests ab.
+- **R52:** Das Risiko der unverschlüsselten Gateway-Adapter-Strecke ist in
+  `adapter/README.md` (Abschnitt 5.1) dokumentiert; es wurde keine zusätzliche
+  VPN-Infrastruktur in Task 15b umgesetzt.
+
+### 10.5 E2E-Testmatrix (öffentliche HTTPS-Adresse, nur gegen den Mock)
+
+Alle Tests über `https://ai-dev.kombrink.page` (IPv4), gateway-seitig
+authentifiziert:
+
+| Test | Ergebnis |
+|---|---|
+| `GET /healthz` (öffentlich) | 200 ✓ |
+| `GET /llm/v1/models` ohne Schlüssel | 401 (Gateway-JSON) ✓ |
+| `GET /llm/v1/models` mit Schlüssel | 200, Mock-Modellliste ✓ |
+| `GET /llm/v1/models` falscher Schlüssel | 401 ✓ |
+| Statusseite `/` ohne Backend-Schlüssel | 401 ✓ |
+| Chat non-stream | 200, Mock-Antwort ✓ |
+| Chat SSE (4 Events à 0,3 s) | 4 Datenzeilen ✓ |
+| Forgery `X-AI-Buddy-Principal: evil` + gültiger Schlüssel | 200 (Gateway ersetzt Kopf) ✓ |
+| Forgery `X-AI-Buddy-Principal: evil` ohne Schlüssel | 401 ✓ |
+| `GET /llm/props` | 200, Adapter-JSON ✓ |
+| Fehlerweiterleitung (Mock 500) | 500 durchgereicht (siehe 10.7) ✓ |
+| Client-Cancellation mittendrin | Mock-`client_gone` 0→1 ✓ |
+
+Die Cancellation wurde über die **komplette** Kette nachgewiesen: nach dem
+Abbruch des Clients stieg der Mock-`client_gone`-Zähler — die Upstream-Verbindung
+schloss tatsächlich (nicht nur ein Gateway-Slot).
+
+### 10.6 Begrenzter Gewell-Livetest (öffentliche Kette, sequenziell)
+
+Nach Umstellung des Adapters auf `127.0.0.1:8889` (Gewell unverändert),
+maximal eine gleichzeitige Anfrage, kleine `max_tokens`:
+
+| Test | Ergebnis |
+|---|---|
+| `GET /llm/v1/models` | 200, Gewell-Modellliste (0,18 s) ✓ |
+| Chat non-stream („PONG“, max_tokens 16) | 200 in 0,23 s, Prefix-Cache aktiv (cached_tokens 19) ✓ |
+| Chat SSE (max_tokens 24) | 200, Chunk-Deltas durch die Kette ✓ |
+
+Produktion währenddessen unverändert: Monitor-`changes` 0/0/0,
+`ai.kombrink.page` healthz/UI 200, `/llm/v1/models` ohne Schlüssel 401.
+
+### 10.7 Befunde
+
+- **Uberspace-Edge ersetzt 5xx-Bodies:** Der Edge-Proxy (nginx) interceptet
+  5xx-Antworten und liefert die Platform-Fehlerseite; der Statuscode bleibt
+  erhalten, der JSON-Body geht verloren. 4xx-Antworten (401/403/404/413)
+  passen als JSON durch. Das Backend leitet Fehler-JSON korrekt weiter
+  (direkt verifiziert); das Ersetzen liegt allein am Edge (Plattform-Verhalten).
+- **`ss` auf diphda unzuverlässig:** `ss -tln` zeigt User-Space-Listener auf
+  diphda nicht (netstat schon). Der Watchdog ermittelt daher die PID über die
+  Prozessabelle (`pgrep`), nicht über `ss`.
+- **wireproxy-Todesiel-Zeitlimit:** Eine Verbindung durch einen wireproxy-Tunnel,
+  dessen Zielport keinen Listener hat, läuft in etwa 6 s in ein Zeitlimit (kein
+  schnelles Refused); die Tunnel-Erreichbarkeit muss mit einem echten Listener
+  geprüft werden.
+- **Client-IP-Sichtbarkeit:** Über den WireGuard-Tunnel erscheint für alle
+  Staging-API-Clients die Quell-IP `10.77.0.1` (diphda) beim Gateway; die
+  eigentliche Edge-Client-IP wird nicht durchgestellt (das Gateway verwirft
+  client-gesetzte `X-Forwarded-*`- und `X-AI-Buddy-*`-Köpfe). Bewusste
+  Vertrauensgrenze, in Task 15b nicht gelöst.
+
+### 10.8 Teardown und Start-/Stopp-Verfahren (für Task 15c)
+
+Durchgeführt: LLM-Weiterleitung deaktiviert (Flag entfernt, Backend mit
+`--llm-upstream ""` neu gestartet → `/llm/*` 503), Statusseite erreichbar
+(`/healthz` 200, `/` 401 ohne Schlüssel), Gateway (Flint 2), Adapter und Mock
+(gpu25) gestoppt, Ports 9100/8886/18081 frei, **kein Autostart**.
+Deployment-Artefakte und geschützte Konfigurationen bleiben erhalten
+(Flint 2 `/etc/ai-buddy-gateway/` mit `config.json` (listen `10.77.0.2:9100`),
+`keys-staging.json`, `gateway-auth.txt` 640; gpu25 `~/ai-buddy-staging/` mit
+`config/gateway-auth.txt` 600). Die wireproxy-Weiterleitung `18889` und die
+Firewall-Regel `9100` bleiben bestehen (freigegeben, aktuell ungenutzt).
+
+Start-Reihenfolge für Task 15c: (1) Adapter und Mock auf gpu25, (2) Gateway auf
+Flint 2 (`/etc/init.d/ai-buddy-gateway start`), (3) Flag
+`llm-forward.enabled` auf diphda anlegen plus Backend-Neustart. Stopp in
+umgekehrter Reihenfolge.
+
+### 10.9 Produktionszustand und verbleibende Betreiberentscheidungen
+
+Produktion vor und nach Task 15b identisch zur Baseline (healthz/UI 200,
+`/llm/v1/models` ohne Schlüssel 401, Monitor-`changes` 0/0/0). Keine
+Produktionsdienste, -schlüssel, -Ports, -Tunnel oder -Routinen geändert;
+autossh blieb aktiv; Gewell unverändert.
+
+- **Offen (Betreiberentscheidung):** Port-Angleichung WG-Tunnel-Ziel 8888 vs.
+  Gateway 9100 (aus 14b/15a übernommen); Härtung der LAN-Erreichbarkeit von
+  8886 (ufw auf gpu25 — nur wirksam gegen nicht masqueradete Quellen, siehe
+  9.2); dauerhafte Adapter-Betreuung erst mit der Migrationsaufgabe.

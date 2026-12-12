@@ -32,19 +32,26 @@ Trust boundary (task 14a, hardened in task 15a R45):
   independent factor. On protected endpoints a missing, ambiguous or invalid
   principal is rejected. The internal headers, the shared secret and the
   client's own credentials are NEVER forwarded to the upstream and never
-  logged.
+  logged. Task 15b R50: a non-loopback bind must run with a shared secret —
+  a missing or empty secret aborts the start instead of falling back to the
+  source-IP-only mode (loopback mock tests may still omit it).
 
-Resource discipline (task 15a R46):
-  ThreadingHTTPServer with daemon threads and a cap on concurrently processed
-  requests (--max-connections; excess requests get 503), bounded upstream and
-  request timeouts, a request body size cap, and the upstream connection is
-  closed after every request so nothing leaks.
+Resource discipline (task 15a R46, task 15b R51):
+  ThreadingHTTPServer with daemon threads, a cap on concurrently processed
+  requests (--max-connections; excess requests get 503) and — since one thread
+  is spawned per connection, which the per-request cap does not bound — a cap
+  on concurrent connection threads enforced before a thread is spawned
+  (overflow connections are shed with a 503). Bounded upstream and request
+  timeouts (the request timeout is armed before header parsing), a request body
+  size cap, and the upstream connection is closed after every request so
+  nothing leaks.
 """
 
 import argparse
 import hmac
 import http.client
 import http.server
+import ipaddress
 import json
 import os
 import re
@@ -250,6 +257,21 @@ class Props:
 # system-prompt injection (carried over from the production proxy)
 # ---------------------------------------------------------------------------
 
+def _is_loopback_host(host):
+    """True only when the bind address is unambiguously loopback.
+
+    Task 15b R50: everything that is not a literal loopback address or
+    'localhost' (including 0.0.0.0, LAN addresses and hostnames) counts as
+    non-loopback and therefore requires a shared gateway secret.
+    """
+    if not host:
+        return False
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return host.strip().lower() == "localhost"
+
+
 def load_gateway_secret(path):
     """Read the shared gateway secret from a protected file (task 15a R45).
 
@@ -396,6 +418,17 @@ def make_handler(options, upstream, props, system_prompt_text, gateway_secret=""
         def log_message(self, fmt, *args):
             # request lines only; never headers, bodies or credentials
             sys.stderr.write("%s %s\n" % (time.strftime("%H:%M:%S"), fmt % args))
+
+        def setup(self):
+            # R51 (task 15b): arm the connection timeout before the request
+            # line and headers are parsed, so a slow or incomplete request
+            # cannot pin a thread indefinitely; the per-request settimeout in
+            # _route() only took effect after header parsing had already run.
+            super().setup()
+            try:
+                self.connection.settimeout(options.request_timeout)
+            except OSError:
+                pass
 
         # ---------- helpers ----------
 
@@ -720,16 +753,74 @@ def parse_args(argv=None):
 class AdapterServer(http.server.ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    # R51 (task 15b): ThreadingHTTPServer spawns one thread per connection and
+    # the per-request semaphore (R46) does not bound thread creation — many
+    # idle keep-alive connections would each pin a thread. Cap concurrent
+    # connections before a thread is spawned and shed the overflow without one.
+    max_connections = 16
+    _conn_count = 0
+    _conn_lock = threading.Lock()
+
+    def process_request(self, request, client_address):
+        with AdapterServer._conn_lock:
+            if AdapterServer._conn_count >= self.max_connections:
+                self._shed_connection(request)
+                return
+            AdapterServer._conn_count += 1
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            with AdapterServer._conn_lock:
+                AdapterServer._conn_count -= 1
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            with AdapterServer._conn_lock:
+                AdapterServer._conn_count -= 1
+
+    def _shed_connection(self, request):
+        """Reject an overflow connection without spawning a thread. Best-effort
+        minimal 503 (the small response is kernel-buffered, so the accept loop
+        does not stall), then close."""
+        # same message the per-request cap (R46) uses, so both layers of the
+        # --max-connections limit answer identically
+        body = error_body("too many concurrent connections", "server_overloaded", "server_error")
+        try:
+            request.settimeout(1.0)
+            request.sendall(
+                b"HTTP/1.1 503 Service Unavailable\r\n"
+                b"content-type: application/json\r\n"
+                b"content-length: " + str(len(body)).encode("ascii") + b"\r\n"
+                b"connection: close\r\n\r\n" + body)
+        except OSError:
+            pass
+        finally:
+            try:
+                request.close()
+            except OSError:
+                pass
 
 
 def main(argv=None):
     options = parse_args(argv)
     gateway_secret = load_gateway_secret(options.gateway_secret_file)
+    # R50 (task 15b): a non-loopback bind is reachable beyond the local
+    # machine, so the shared-secret second factor is mandatory. A missing or
+    # empty secret aborts the start instead of silently downgrading to the
+    # source-IP-only mode; loopback mock tests may still run without one.
+    if not _is_loopback_host(options.listen_host) and not gateway_secret:
+        sys.exit("refusing to start: --listen-host %r is not loopback; a "
+                 "non-empty --gateway-secret-file is required for non-loopback "
+                 "binds (task 15b R50)" % options.listen_host)
     upstream = Upstream(options.upstream_host, options.upstream_port, options.upstream_timeout)
     props = Props(upstream, options)
     system_prompt_text = load_system_prompt(options.system_prompt)
     handler = make_handler(options, upstream, props, system_prompt_text, gateway_secret)
     server = AdapterServer((options.listen_host, options.listen_port), handler)
+    server.max_connections = max(1, options.max_connections)
 
     def shutdown(_signum, _frame):
         log("signal received, shutting down")

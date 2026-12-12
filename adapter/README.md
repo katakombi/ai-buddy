@@ -171,6 +171,46 @@ Das Gateway setzt interne Autorisierungs-Header:
 - **Keine Secrets:** Der Adapter logged nur Request-Zeilen, Principal, Status und
   Dauer — nie Header, Bodies oder Keys.
 
+### 5.1 Unverschlüsselte Gateway-Adapter-Strecke (R52, Task 15b)
+
+In der Staging-Konfiguration läuft die Strecke vom Gateway (Flint 2, Quelle
+`192.168.0.76`) zum Adapter (gpu25, `192.168.0.37:8886`) als **unverschlüsseltes
+HTTP über das LAN**. Daraus ergeben sich Risiken:
+
+- **Sniffing des Shared Secrets:** Ein Angreifer auf der Strecke kann den
+  `X-AI-Buddy-Gateway-Auth`-Header mitlesen und sich damit gegenüber dem Adapter
+  als Gateway ausgeben.
+- **Manipulation interner Header:** Principal/Privileges könnten von einem
+  Angreifer auf der Strecke gefälscht oder verändert werden.
+- **Wechselwirkung mit der Masquerade:** Da Flint 2s WAN LAN→WAN-Traffic auf
+  `192.168.0.76` masqueradet (siehe `staging-gateway-adapter.md` §9.2), erscheint
+  ein Angreifer im Flint-2-LAN dem Adapter als vertrauenswürdige Gateway-Quelle —
+  in Kombination mit einem mitgelesenen Secret ermöglicht das vollständige Identität. Angreifer direkt
+  in `192.168.0.0/24` behalten ihre eigene Quell-IP und werden von der IP-Prüfung
+  auch mit Secret abgewiesen.
+
+**Aktuelle Gegenmaßnahmen:** Shared Secret (R45) als eigentliche Garantie,
+Quell-IP-Prüfung als erste Schicht, Adapter bindet nur an die LAN-IP (nicht
+`0.0.0.0`), keine WAN-Portfreigabe, Secret wird nie geloggt und nie weitergegeben.
+
+**Mögliche spätere Absicherungen (in Task 15b nicht umgesetzt):**
+
+1. **TLS zwischen Gateway und Adapter** (keine neue VPN-Infrastruktur):
+   Der Adapter erhält TLS-Terminierung (`ssl`-Modul, Zertifikat + Key), die
+   `ReverseProxy`-Konfiguration des Gateways zielt auf `https://`. Das verschlüsselt
+   die Strecke und verhindert das Abhören des Secrets — die am wenigsten aufwändige Option.
+2. **WireGuard für die Gateway-Adapter-Strecke:** Verschlüsselt und authentifiziert
+   die Strecke auf der Netzwerkebene. Erfordert jedoch ein neues WG-Segment
+   (Flint 2 ↔ gpu25) — **neue VPN-Infrastruktur** mit Betreiberfreigabe, ausdrücklich
+   nicht Bestandteil von Task 15b.
+3. **Netzwerk-Isolation / Host-Firewall:** Eine `ufw`-Regel auf gpu25, die `8886`
+   auf Quelle `192.168.0.76` beschränkt, blockiert sie direkte LAN-Angreifer (eigene
+   Quell-IP), aber **nicht** über Flint 2 gerouteten Traffic (Masquerade macht ihn
+   zu `192.168.0.76`). Nur eine teilweise Absicherung; erfordert Betreiberfreigabe.
+
+Task 15b setzt keine dieser Optionen um (keine neue VPN-Infrastruktur, keine
+Firewall-Änderung auf gpu25); sie bleiben Entscheidungen der Migrationsaufgabe.
+
 ---
 
 ## 6. Unterschiede zwischen produktivem Proxy und Repository
@@ -299,9 +339,9 @@ Zustandswechsel) und gewell-KV-Überwachung. Danach Prozess beendet.
 |---|---|
 | **R45** Vertrauensgrenze | Quell-IP-Prüfung bleibt, ist aber nicht alleinige Garantie; zusätzlich Shared Secret (`--gateway-secret-file`, Header `X-AI-Buddy-Gateway-Auth`, konstanter Zeitvergleich). Secret nur in geschützten Dateien (Adapter 0600, Gateway 0640 root:nogroup), nie geloggt, nie weitergegeben. Gateway-Seite: Routenfeld `upstream_secret_file` (siehe `gateway/config.go`). |
 | **R46** Ressourcenlimit | `--max-connections` (Standard 16): Semaphore pro Request; überzählige Requests erhalten 503 `server_overloaded`. `/healthz` bleibt auch bei vollen Slots answerbar (kein False-Down unter Last). |
-| **R47** KV-Retry | `budget_error()` matcht nur noch explizit identifizierte Kapazitätsfehler (gewell „exceed the configured GPU KV capacity“ und der Standard „maximum context length“); der generische Teilstring „budget“ wurde entfernt, damit unrelated Errors nie rettet werden. |
+| **R47** KV-Retry | `budget_error()` matcht nur noch explizit identifizierte Kapazitätsfehler (gewell „exceed the configured GPU KV capacity“ und der Standard „maximum context length“); der generische Teilstring „budget“ wurde entfernt, damit fremdartige Fehler nie einen erneuten Versuch auslösen. |
 | **R48** Kontextspezifik | Die Herleitungskonstanten (`GLOBAL_BYTES_PER_TOKEN` usw.) sind bewusst **modellspezifisch** (gemma4-31b-g32 mit fp8-KV auf gewell); für andere Modelle/Engines gibt es `--ctx` (explizit) statt einer generischen Modellabstraktion. Dokumentiert in den Code-Kommentaren. |
-| **R49** JSON-Typ-Validierung | `inject_system_prompt()` prüft `isinstance(payload, dict)`, bevor `messages` accessed wird; Nicht-Objekt-Bodies (Liste, String, Zahl) werden unverändert durchgereicht statt zu crashen. |
+| **R49** JSON-Typ-Validierung | `inject_system_prompt()` prüft `isinstance(payload, dict)`, bevor auf `messages` zugegriffen wird; Nicht-Objekt-Bodies (Liste, String, Zahl) werden unverändert durchgereicht statt zu crashen. |
 
 Zusätzlich (Auftrag 15a, Testpunkt „Mid-Stream-Stall“): Ein Upstream, der
 mitten im Stream verstummt, wird durch den Upstream-Timeout beendet — der
@@ -309,3 +349,11 @@ Adapter protokolliert „upstream stream timeout“, schließt die
 Client-Verbindung sauber (`close_connection`) und gibt die Upstream-
 Verbindung frei; der Client sieht eine abgeschnittene Antwort statt eines
 Hängers.
+
+## 12. Task 15b: Härtung (R50–R52)
+
+| Befund | Umsetzung |
+|---|---|
+| **R50** Secret-Pflicht bei Nicht-Loopback | Bindet der Adapter an eine Nicht-Loopback-Adresse (alles außer `127.0.0.1`, `::1` und `localhost`), ist das gemeinsame Gateway-Secret (`--gateway-secret-file`) Pflicht; startet er ohne Secret auf einer Nicht-Loopback-Adresse, bricht der Start ab. Loopback-Mock-Tests bleiben secret-frei möglich (Helfer `_is_loopback_host`). |
+| **R51** Thread-Begrenzung | `--max-connections` begrenzt nun auch die Thread-Erzeugung: `ThreadingHTTPServer` erzeugt sonst einen Thread pro TCP-Verbindung (auch Leerlauf-Verbindungen belegten durchgehend einen Thread). Ein `process_request`-Override mit Verbindungszähler schiebt Überlauf vor dem Thread-Start ab (503, danach schließen); der bisherige Semaphore (R46) begrenzt nur laufende Requests. Der Request-Timeout wird zusätzlich schon in `setup()` (vor dem Header-Parsen) scharfgestellt, damit langsame oder unvollständige Requests begrenzt werden, ohne leerlaufende SSE-Streams zu beeinträchtigen. |
+| **R52** Unverschlüsselte Strecke | Das Risiko der unverschlüsselten Gateway-Adapter-Strecke ist in Abschnitt 5.1 dokumentiert; in Task 15b wurde keine zusätzliche VPN-Infrastruktur umgesetzt. |

@@ -962,5 +962,145 @@ class ExplicitCtxTests(unittest.TestCase):
         self.assertEqual(data["default_generation_settings"]["n_ctx"], 4096)
 
 
+# ---------------------------------------------------------------------------
+# task 15b R50/R51: loopback secret requirement and connection-thread cap
+# ---------------------------------------------------------------------------
+
+class LoopbackSecretRequirementTests(unittest.TestCase):
+    """R50 (task 15b): a non-loopback bind requires a shared gateway secret.
+
+    Loopback mock tests may still run without a secret; anything reachable
+    beyond the local machine must present the secret second factor or refuse
+    to start.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.mock = MockUpstream()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.mock.stop()
+
+    def test_is_loopback_host_classification(self):
+        self.assertTrue(ia._is_loopback_host("127.0.0.1"))
+        self.assertTrue(ia._is_loopback_host("::1"))
+        self.assertTrue(ia._is_loopback_host("localhost"))
+        self.assertFalse(ia._is_loopback_host("0.0.0.0"))
+        self.assertFalse(ia._is_loopback_host("192.168.0.37"))
+        self.assertFalse(ia._is_loopback_host("10.77.0.2"))
+        self.assertFalse(ia._is_loopback_host(""))
+        self.assertFalse(ia._is_loopback_host("gateway.example.com"))
+
+    def test_non_loopback_without_secret_aborts_startup(self):
+        # the later --listen-host wins over the helper's loopback default; with
+        # no secret file the adapter must refuse to start (R50)
+        with self.assertRaises(RuntimeError) as ctx:
+            AdapterProcess(self.mock.port, free_port(),
+                           extra_args=["--listen-host", "0.0.0.0"])
+        self.assertIn("non-loopback", str(ctx.exception))
+
+    def test_non_loopback_with_secret_starts(self):
+        fd, secret_path = tempfile.mkstemp(prefix="gw-r50-")
+        with os.fdopen(fd, "w") as handle:
+            handle.write("r50-test-secret\n")
+        try:
+            adapter = AdapterProcess(self.mock.port, free_port(),
+                                     extra_args=["--listen-host", "0.0.0.0",
+                                                 "--gateway-secret-file", secret_path])
+            try:
+                status, _, _ = chat_request(adapter.port, path="/healthz", method="GET")
+                self.assertEqual(status, 200)
+            finally:
+                adapter.stop()
+        finally:
+            os.unlink(secret_path)
+
+
+class ConnectionThreadLimitTests(unittest.TestCase):
+    """R51 (task 15b): the connection cap bounds spawned threads, not just
+    in-flight requests.
+
+    Idle keep-alive connections hold no request slot, so the per-request
+    semaphore alone cannot stop thread exhaustion; the connection-level cap
+    sheds overflow before a thread is spawned.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.mock = MockUpstream()
+        cls.adapter = AdapterProcess(cls.mock.port, free_port(),
+                                     extra_args=["--max-connections", "2"])
+        cls.adapter_port = cls.adapter.port
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.adapter.stop()
+        cls.mock.stop()
+
+    def test_idle_connections_beyond_cap_are_shed(self):
+        held = []
+        try:
+            # fill the cap and confirm each connection is accepted (a healthz
+            # round trip proves the thread exists; keep-alive keeps it open)
+            for _ in range(2):
+                c = socket.create_connection(("127.0.0.1", self.adapter_port), timeout=5)
+                c.sendall(b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n")
+                c.settimeout(5)
+                resp = b""
+                while b"\r\n\r\n" not in resp:
+                    chunk = c.recv(4096)
+                    if not chunk:
+                        break
+                    resp += chunk
+                self.assertIn(b"200", resp)
+                held.append(c)
+            # the cap is reached: the next connection must be shed with a 503
+            # (never silently accepted with a thread)
+            overflow = socket.create_connection(("127.0.0.1", self.adapter_port), timeout=5)
+            overflow.settimeout(3)
+            data = b""
+            try:
+                data = overflow.recv(4096)
+            except OSError:
+                pass
+            overflow.close()
+            self.assertIn(b"503", data, "overflow connection was not shed: %r" % data)
+        finally:
+            for c in held:
+                try:
+                    c.close()
+                except OSError:
+                    pass
+
+    def test_slow_incomplete_request_is_bounded(self):
+        # a short --request-timeout adapter; send header bytes that never
+        # terminate and verify the connection is closed around the timeout
+        # instead of pinning a thread forever
+        adapter = AdapterProcess(self.mock.port, free_port(),
+                                 extra_args=["--request-timeout", "2"])
+        try:
+            start = time.time()
+            s = socket.create_connection(("127.0.0.1", adapter.port), timeout=10)
+            s.sendall(b"GET /llm/v1/models HTTP/1.1\r\nHost: x\r\n")  # no blank line
+            s.settimeout(10)
+            data = b""
+            try:
+                while True:
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+            except OSError:
+                pass
+            elapsed = time.time() - start
+            s.close()
+            self.assertGreaterEqual(elapsed, 1.5)
+            self.assertLess(elapsed, 8)
+            self.assertNotIn(b"HTTP/1.1 200", data)
+        finally:
+            adapter.stop()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

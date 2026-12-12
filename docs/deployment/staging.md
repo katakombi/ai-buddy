@@ -37,7 +37,7 @@ Produktion `ai.kombrink.page` weiterhin 200.
 ## 2. Port-Inventur (alle drei Systeme, gemessen 2026-12-12)
 
 ### diphda (Uberspace)
-- User-Listener: **8887** (Staging-Backend, neu), 3000 (gitea), 18888 (wireproxy-TCP-Tunnel)
+- User-Listener: **8887** (Staging-Backend), 3000 (gitea), 18888 + **18889** (wireproxy-TCP-Tunnels; 18889 → Flint-2-Gateway 9100, Task 15b)
 - Extern geöffnet (`uberspace port list`): nur **45600** (WireGuard/UDP für wireproxy)
 - Web-Backends: **8888** (ai, Produktion), **8887** (ai-dev, Staging), 3000 (code),
   8988/8188/8080 (tote Legacy-Einträge)
@@ -49,7 +49,7 @@ Produktion `ai.kombrink.page` weiterhin 200.
 
 ### Flint 2 (Router)
 - 22 (dropbear), 53 (dnsmasq), 80/443 (nginx), 8080/8443 (uhttpd)
-- **9100**: Staging-Gateway aus Task 15a (`192.168.8.1:9100`) — Dienst gestoppt, kein Autostart
+- **9100**: Staging-Gateway (Task 15a/15b) — Bind `10.77.0.2:9100` (nur über den WireGuard-Tunnel erreichbar), Dienst gestoppt, kein Autostart
 
 ---
 
@@ -58,10 +58,10 @@ Produktion `ai.kombrink.page` weiterhin 200.
 | Komponente | Produktion | Staging | Status |
 |---|---|---|---|
 | Uberspace HTTP-Backend | bestehend (`ai.kombrink.page → 8888`) | **8887** (`ai-dev.kombrink.page`) | 8887 aktiv seit 2026-12-12 |
-| Flint 2 Gateway | nicht vorhanden | **9100** | Staging-Instanz installiert (Task 15a): `192.168.8.1:9100`, Dienst gestoppt, kein Autostart |
+| Flint 2 Gateway | nicht vorhanden | **9100** | Staging-Instanz (Task 15a/15b): `10.77.0.2:9100` (WG-Bind), Dienst gestoppt, kein Autostart |
 | KI-VM Inferenz-Adapter | bestehender Proxy (`gpu25:8888`) | **8886** | Mehrhost-Kette validiert (Task 15a): `192.168.0.37:8886`, vertrauenswürdiges Gateway `192.168.0.76`; Prozess beendet, kein Autostart |
 | Gewell | 8889 (loopback) | später gemeinsam genutzt | unverändert |
-| Transport | autossh (gpu25 → diphda) | später WireGuard | WG Flint 2 ↔ diphda existiert bereits (siehe baseline §4.3) |
+| Transport | autossh (gpu25 → diphda) | WireGuard (Task 15b) | WG-Tunnel + additiver Weiterleitung `18889 → 10.77.0.2:9100` aktiv (Task 15b) |
 
 ---
 
@@ -76,8 +76,16 @@ Produktion `ai.kombrink.page` weiterhin 200.
 | PID-Datei | `~/tmp/ai-buddy-staging.pid` |
 | Service-Name | `ai-buddy-staging` (Cron-Watchdog) |
 | Build-Artefakte | keine (reines Python, kein Build-Schritt) |
+| LLM-Forwarding-Flag | `~/etc/ai-buddy-staging/llm-forward.enabled` (Task 15b): vorhanden = `/llm/*` wird weitergeleitet, fehlt = 503 |
+| wireproxy-Tunnel (verwendet) | `127.0.0.1:18889` → `10.77.0.2:9100` (Flint-2-Gateway), Task 15b additiv |
 
-### gpu25 — Staging-Workspace (Task 14a/15a validiert, kein dauerhafter Dienst)
+### gpu25 — Staging-Workspace (Task 14a/15a/15b validiert, kein dauerhafter Dienst)
+
+**Status (Task 15b, 2026-12-12):** Der Adapter wurde mit den R50/R51-Härtungen
+versehen und in der WireGuard-Staging-Kette Client → Uberspace-Edge →
+Staging-Backend → wireproxy → Flint-2-Gateway → Adapter → Upstream validiert
+(Mock-E2E über die öffentliche HTTPS-Adresse sowie ein begrenzter Gewell-Livetest;
+Produktionsmonitor ohne Zustandswechsel). Danach gestoppt, kein Autostart.
 
 **Status (Task 15a, 2026-12-12):** Der Inferenzadapter wurde auf gpu25 als
 Benutzer `holu` unter `~/ai-buddy-staging/` an der LAN-Adresse
@@ -105,7 +113,7 @@ loopback auf gpu25 (Mock-Tests + kurze Gewell-Anfragen).
 | Port | 8886 (Bind-Adresse in Task 15a auf LAN-IP festgelegt; öffentliche Freigabe erfolgt bewusst nicht) |
 | Berührverbot | `~/ai-buddy/`, `~/hyoai/`, `~/gewell-main/`, `~/venvs/parakeet`, produktive systemd-Units, `~/backups/` |
 
-### Flint 2 — Staging-Instanz installiert (Task 15a, Dienst gestoppt)
+### Flint 2 — Staging-Instanz installiert (Task 15a/15b, Dienst gestoppt)
 
 **Status (Task 15a, 2026-12-12):** Das ARM64-Gateway (Repo-Develop-Branch,
 inkl. R34–R36: nobody/nogroup-Service-Identität, atomarer Binary-Austausch,
@@ -115,6 +123,14 @@ separater Staging-Key-Store (`keys-staging.json`) und separater Ressourcen-Pool
 gpu25) mit Shared-Secret-Datei (`upstream_secret_file`). Der Dienst wurde nach
 den Tests gestoppt; **kein Autostart** (keine RC-Links). Artefakte und
 geschützte Konfigurationen bleiben für den nächsten Auftrag bestehen.
+
+**Status (Task 15b, 2026-12-12):** Für die WireGuard-Staging-Integration bindet
+das Gateway ausschließlich `10.77.0.2:9100` (WireGuard-Adresse, erreichbar nur
+über den Tunnel diphda → Flint 2). Diphda leitet `/llm/*` über einen additiv
+angelegten wireproxy-Tunnel (`127.0.0.1:18889` → `10.77.0.2:9100`) weiter; die
+Firewall-Regel `Allow-Uberspace-Gateway-9100` (src `10.77.0.1/32` → dst
+`10.77.0.2/32`, tcp 9100) wurde additiv ergänzt (Betreiberfreigabe; beides darf
+bestehen bleiben). Der Dienst wurde nach den Tests wieder gestoppt.
 
 **Wichtiger Netzwerk-Befund (Task 15a):** Die WAN-Zone von Flint 2 setzt
 `masq '1'` — jede LAN→WAN-Weiterleitung wird auf die Router-IP `192.168.0.76`
@@ -133,9 +149,9 @@ Betreiberfreigabe und ist nicht Teil von Task 15a.
 | Staging-Key-Store | `/etc/ai-buddy-gateway/keys-staging.json` (640 root:nogroup, Wegwerf-Keys für Task 15a) |
 | Shared Secret (R45) | `/etc/ai-buddy-gateway/gateway-auth.txt` (640 root:nogroup; identischer Wert wie auf gpu25) |
 | Service-Name | `ai-buddy-gateway` (procd, nobody/nogroup) — gestoppt, **nicht** enablet |
-| Port | 9100 (`192.168.8.1`, nur LAN; WAN-Input DROP, keine Portfreigabe) |
+| Port | 9100 (`10.77.0.2`, nur WireGuard-Tunnel; WAN-Input DROP, keine Portfreigabe) |
 | Logs | logd/syslog (JSON-Logs des Gateways) |
-| Hinweis | Der bestehende WG-TCP-Tunnel (wireproxy) zielt auf `10.77.0.2:8888` — das künftige Gateway lauscht auf 9100; die Angleichung (Tunnel-Ziel oder Gateway-Port) ist Entscheidung der Migrationsaufgabe, hier nur dokumentiert. |
+| Hinweis | Task 15b hat einen zweiten wireproxy-Tunnel (`18889` → `10.77.0.2:9100`) für das Staging-Gateway ergänzt; der bestehende Tunnel `18888` → `10.77.0.2:8888` bleibt unverändert (ungenutzt). Die generische Angleichung 8888/9100 bleibt Entscheidung der Migrationsaufgabe. |
 
 ---
 
