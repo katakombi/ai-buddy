@@ -499,6 +499,38 @@ class IntegrationTests(unittest.TestCase):
                                     principal="test-user")
         self.assertEqual(status, 404)
 
+    def test_unknown_path_post_with_body_does_not_desync(self):
+        # Regression task 15d: HyoAI's large-file map-reduce probes
+        # POST /llm/tokenize with a JSON body, which this adapter does not
+        # implement. The 404 must drain that body before answering, otherwise
+        # the bytes stay in the socket and a follow-up request on the reused
+        # keep-alive connection is misread and answered with a
+        # 'Bad request syntax' 400 -- the staging large-upload failure.
+        sock = socket.create_connection(("127.0.0.1", self.adapter_port), timeout=10)
+        sock.settimeout(5)
+        try:
+            body = json.dumps({"content": "x" * 4096, "add_special": False}).encode()
+            first = (b"POST /llm/tokenize HTTP/1.1\r\nHost: localhost\r\n"
+                     b"Content-Type: application/json\r\n"
+                     b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+            second = (b"GET /llm/v1/models HTTP/1.1\r\nHost: localhost\r\n"
+                      b"X-AI-Buddy-Principal: test-user\r\n\r\n")
+            sock.sendall(first + second)  # pipeline both onto one connection
+            data = b""
+            try:
+                while len(data) < 500000:
+                    chunk = sock.recv(65536)
+                    if not chunk:
+                        break
+                    data += chunk
+            except OSError:  # timeout or reset once the server closes
+                pass
+            # the unknown-path 404 must never corrupt the follow-up request
+            # into a 'Bad request syntax' 400 (undrained-body keep-alive desync)
+            self.assertNotIn(b"Bad request syntax", data)
+        finally:
+            sock.close()
+
     # --- chat completions ---
 
     def test_chat_normal(self):

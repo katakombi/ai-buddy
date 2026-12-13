@@ -449,6 +449,33 @@ def make_handler(options, upstream, props, system_prompt_text, gateway_secret=""
                 except (BrokenPipeError, ConnectionResetError):
                     pass
 
+        def _reject(self, status, body, ctype=ERROR_JSON, extra=None):
+            """Answer an error for a request that may carry a body. A bounded
+            body is drained first and the connection is then closed, so unread
+            request bytes can never be misread as the start of the next request
+            on a reused keep-alive socket. Without this an early error -- the
+            404 to HyoAI's POST /tokenize probe, for example -- left its body in
+            the socket and desynced the following /v1/chat/completions request
+            into a 'Bad request syntax' 400 (task 15d)."""
+            try:
+                length_int = int(self.headers.get("content-length") or 0)
+            except ValueError:
+                length_int = 0
+            if 0 < length_int <= max_body:
+                try:
+                    remaining = length_int
+                    while remaining > 0:
+                        chunk = self.rfile.read(min(65536, remaining))
+                        if not chunk:
+                            break
+                        remaining -= len(chunk)
+                except OSError:
+                    pass
+            self.close_connection = True
+            headers = {"connection": "close"}
+            headers.update(extra or {})
+            self._respond(status, body, ctype, extra=headers)
+
         def _read_body(self):
             """Read the request body, enforcing the size cap. Returns None and
             sends 413 when the body is too large."""
@@ -458,7 +485,7 @@ def make_handler(options, upstream, props, system_prompt_text, gateway_secret=""
             except ValueError:
                 length_int = 0
             if length_int > max_body:
-                self._respond(413, error_body("request body too large", "request_too_large"))
+                self._reject(413, error_body("request body too large", "request_too_large"))
                 return None
             return self.rfile.read(length_int) if length_int else None
 
@@ -497,8 +524,8 @@ def make_handler(options, upstream, props, system_prompt_text, gateway_secret=""
                 return
 
             if not conn_sem.acquire(blocking=False):
-                self._respond(503, error_body("too many concurrent connections", "server_overloaded",
-                                              "server_error"))
+                self._reject(503, error_body("too many concurrent connections", "server_overloaded",
+                                             "server_error"))
                 log("rejected %s %s from %s: connection limit reached" % (self.command, rest, self._client_ip()))
                 return
             try:
@@ -508,7 +535,7 @@ def make_handler(options, upstream, props, system_prompt_text, gateway_secret=""
 
         def _dispatch(self, rest):
             if rest.rstrip("/") not in ("/props", "/v1/models", "/v1/chat/completions", "/v1/completions"):
-                self._respond(404, error_body("not found", "invalid_request_error"))
+                self._reject(404, error_body("not found", "invalid_request_error"))
                 return
 
             # protected endpoint: require valid internal authorization
@@ -519,8 +546,8 @@ def make_handler(options, upstream, props, system_prompt_text, gateway_secret=""
                 # a valid principal without the required privilege is forbidden
                 # (403); anything else lacks valid authorization (401)
                 status = 403 if decision.reason.startswith("missing privilege") else 401
-                self._respond(status, error_body("unauthorized: %s" % decision.reason, "invalid_api_key"),
-                              extra={"www-authenticate": 'Bearer realm="ai-buddy-adapter"'})
+                self._reject(status, error_body("unauthorized: %s" % decision.reason, "invalid_api_key"),
+                             extra={"www-authenticate": 'Bearer realm="ai-buddy-adapter"'})
                 log("rejected %s %s from %s: %s" % (self.command, rest, self._client_ip(), decision.reason))
                 return
 
