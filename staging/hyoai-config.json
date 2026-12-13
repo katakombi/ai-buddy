@@ -116,6 +116,7 @@
     "skin": "warm",
     "lang": "de",
     "theme": "system",
+    "enforce": false,
     "chatWidth": "xlarge",
     "tools": {
       "policies": {
