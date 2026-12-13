@@ -325,6 +325,18 @@ class UnitTests(unittest.TestCase):
         self.assertEqual(cap, 2048)
         self.assertEqual(json.loads(body)["max_tokens"], 2048)
 
+    def test_normalize_max_tokens_replaces_invalid_values(self):
+        # task 15d.2 B03: zero, null, strings, negatives and non-integer
+        # numbers are not valid output limits and must be replaced with the
+        # configured default, never forwarded to the engine
+        for invalid in (b'{"max_tokens": 0}', b'{"max_tokens": null}',
+                        b'{"max_tokens": "2048"}', b'{"max_tokens": -5}',
+                        b'{"max_tokens": 2048.5}'):
+            with self.subTest(body=invalid):
+                body, cap = ia.normalize_max_tokens(invalid, 4096)
+                self.assertEqual(cap, 4096)
+                self.assertEqual(json.loads(body)["max_tokens"], 4096)
+
     def test_budget_error_detection(self):
         # task 15a R47: only explicitly identified KV/context errors match
         self.assertTrue(ia.budget_error(b"... exceed the configured GPU KV capacity ..."))
@@ -749,6 +761,123 @@ class SystemPromptTests(unittest.TestCase):
         chat_request(self.port, principal="test-user")
         caps = [c for c in self.mock.state.received_max_tokens if c is not None]
         self.assertNotIn(2048, caps)
+
+
+# ---------------------------------------------------------------------------
+# task 15d.2 B03: output token budget at the production-parity cap (4096)
+# ---------------------------------------------------------------------------
+
+class OutputBudgetTests(unittest.TestCase):
+    """The staging adapter runs with --max-tokens 4096, matching the
+    production proxy (start-hyoai.sh launches it with HYOA_MAX_TOKENS:-4096).
+    The former staging value 2048 truncated long answers exactly at 2048
+    tokens while production allowed up to 4096. These tests pin the budgeting
+    behaviour around the configured cap: injection of missing limits, client
+    overrides, invalid values, the KV-budget retry ladder and parallel
+    requests under shared KV pressure."""
+
+    CAP = 4096
+
+    @classmethod
+    def setUpClass(cls):
+        cls.mock = MockUpstream()
+        cls.port = free_port()
+        cls.adapter = AdapterProcess(cls.mock.port, cls.port,
+                                     extra_args=["--max-tokens", str(cls.CAP)])
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.adapter.stop()
+        cls.mock.stop()
+
+    def setUp(self):
+        s = self.mock.state
+        with s.lock:
+            s.received_headers = []
+            s.received_max_tokens = []
+            s.client_gone = 0
+            s.delay = 0.0
+            s.reject_above_max_tokens = 0
+            s.error_status = 0
+            s.stream_events = 3
+            s.stream_interval = 0.2
+
+    def caps(self):
+        with self.mock.state.lock:
+            return [c for c in self.mock.state.received_max_tokens if c is not None]
+
+    def test_missing_max_tokens_gets_configured_cap(self):
+        # HyoAI omits max_tokens unless the user filled the field; the
+        # adapter must inject the configured cap (production parity: 4096)
+        status, _, _ = chat_request(self.port, principal="test-user")
+        self.assertEqual(status, 200)
+        self.assertEqual(self.caps(), [self.CAP])
+
+    def test_explicit_cap_below_default_respected(self):
+        body = {"model": "gemma-4-31b-g32", "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 512}
+        status, _, _ = chat_request(self.port, principal="test-user", body=body)
+        self.assertEqual(status, 200)
+        self.assertEqual(self.caps(), [512])
+
+    def test_explicit_cap_above_default_respected(self):
+        # a valid explicit client limit above the configured cap is kept
+        # as-is; the injection only fills in missing limits
+        body = {"model": "gemma-4-31b-g32", "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 8192}
+        status, _, _ = chat_request(self.port, principal="test-user", body=body)
+        self.assertEqual(status, 200)
+        self.assertEqual(self.caps(), [8192])
+
+    def test_invalid_caps_replaced_with_configured_cap(self):
+        for invalid in (0, None, -1, "2048"):
+            with self.subTest(max_tokens=invalid):
+                with self.mock.state.lock:
+                    self.mock.state.received_max_tokens.clear()
+                body = {"model": "gemma-4-31b-g32",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "max_tokens": invalid}
+                status, _, _ = chat_request(self.port, principal="test-user", body=body)
+                self.assertEqual(status, 200)
+                self.assertEqual(self.caps(), [self.CAP])
+
+    def test_kv_budget_ladder_from_configured_cap(self):
+        # the mock refuses caps above 2000 with a KV-budget error: the
+        # injected 4096 is refused, the ladder retries with 4096//4 = 1024
+        # and succeeds -- dynamic budgeting without a context overflow
+        self.mock.state.reject_above_max_tokens = 2000
+        status, _, _ = chat_request(self.port, principal="test-user")
+        self.assertEqual(status, 200)
+        self.assertEqual(self.caps(), [self.CAP, self.CAP // 4])
+
+    def test_budget_exhausted_final_refusal_passed_through(self):
+        # every rung of the ladder is refused: after the bounded ladder
+        # (cap, cap//4, 256) the last refusal is passed through to the client;
+        # there must be no unbounded retry storm
+        self.mock.state.reject_above_max_tokens = 1
+        status, _, body = chat_request(self.port, principal="test-user")
+        self.assertEqual(status, 400)
+        self.assertIn(b"KV capacity", body)
+        self.assertEqual(self.caps(), [self.CAP, self.CAP // 4, 256])
+
+    def test_parallel_requests_under_shared_kv_pressure(self):
+        # two concurrent requests without max_tokens share the same budget
+        # logic: both inject 4096, both are refused above 3000 (the shared KV
+        # pool cannot serve both at full cap), both retry with 1024 and
+        # succeed -- the shared-context-budget case of the existing design
+        self.mock.state.reject_above_max_tokens = 3000
+        results = []
+
+        def run():
+            results.append(chat_request(self.port, principal="test-user")[0])
+
+        threads = [threading.Thread(target=run) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        self.assertEqual(sorted(results), [200, 200])
+        self.assertEqual(sorted(self.caps()), [1024, 1024, self.CAP, self.CAP])
 
 
 # ---------------------------------------------------------------------------

@@ -10,6 +10,14 @@
 # (hyoai-proxy.service, gewell.service, parakeet.service, strata.service) and
 # must never replace or touch them.
 #
+# Output budget (task 15d.2 B03): --max-tokens is the cap the adapter injects
+# when a request carries no valid max_tokens (HyoAI omits the field unless the
+# user filled it). It must stay at 4096 to match the production proxy, which
+# start-hyoai.sh launches with HYOA_MAX_TOKENS:-4096. The former 2048 truncated
+# long staging answers exactly at 2048 tokens (finish_reason: length) while
+# production allowed up to 4096. KV-budget overflow is handled by the adapter's
+# retry ladder (cap -> cap//4 -> 256), not by a smaller default.
+#
 # Deploy with:
 #   mkdir -p ~/.config/systemd/user
 #   scp adapter/deploy/ai-buddy-adapter.service <host>:~/.config/systemd/user/
@@ -28,7 +36,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=%h/ai-buddy-staging/app
-ExecStart=/usr/bin/python3 %h/ai-buddy-staging/app/inference_adapter.py --listen-host 192.168.0.37 --listen-port 8886 --upstream-host 127.0.0.1 --upstream-port 8889 --trusted-gateway 192.168.0.76 --gateway-secret-file %h/ai-buddy-staging/config/gateway-auth.txt --required-privilege service.llm --max-connections 8 --max-tokens 2048
+ExecStart=/usr/bin/python3 %h/ai-buddy-staging/app/inference_adapter.py --listen-host 192.168.0.37 --listen-port 8886 --upstream-host 127.0.0.1 --upstream-port 8889 --trusted-gateway 192.168.0.76 --gateway-secret-file %h/ai-buddy-staging/config/gateway-auth.txt --required-privilege service.llm --max-connections 8 --max-tokens 4096
 Restart=always
 RestartSec=5
 # Bounded resource consumption (task 15c): cap memory and the thread/process
