@@ -63,6 +63,53 @@ Verweise; bestehende Inhalte wurden (falls später vorhanden) nie entfernt.
     Betreibers. Steht eine Aufgabe im Konflikt mit der Produktionsicherheit,
     ist die Arbeit zu unterbrechen und der Konflikt zu dokumentieren.
 
+## Vertrauliche Konfigurationen — verbindliche Schutzregeln (R80a)
+
+Projektweit und dauerhaft gültig. Ergänzt die Produktionsschutz-Regel 3 und
+gilt über Produktion und Staging gleichermaßen — auch für temporäre
+Diagnose- und Rotationsarbeiten an Infrastruktur.
+
+1. **Keine Secrets in Outputs:** Private Schlüssel, API-Keys, Passwörter und
+   Gateway-Secrets werden nie in Tool-Outputs, Logs, Abschlussberichte oder
+   Repository-Dateien ausgegeben oder committet.
+2. **Keine unbereinigten Config-Ausgaben:** Potenziell vertrauliche
+   Konfigurationsdateien werden niemals roh ausgegeben (kein `cat`, kein
+   `uci show`, kein `type` auf schlüsselhaltige Dateien).
+3. **Gezielte Abfragen:** Es werden ausschließlich die benötigten, nicht
+   vertraulichen Konfigurationswerte gezielt abgefragt (z. B.
+   `uci get network.<if>.address`, die `wg show`-Zusammenfassung mit
+   öffentlichen Schlüsseln) — nie die komplette Sektion oder Datei.
+4. **Bereinigung vor Ausgabe:** Vertrauliche Werte werden bereinigt, bevor
+   sie ausgegeben werden — nicht nachträglich über Filterung bereits
+   geleakter Outputs.
+5. **Keine Secrets in Kommandozeilenargumenten:** Wo sicherere
+   Übergabemechanismen verfügbar sind (Datei mit 0600, Stdin, `uci batch`
+   aus Datei, Umgebungsvariable), werden Schlüssel nicht als
+   argv-Argumente übergeben.
+6. **Kein Shell-Tracing:** Bei vertraulichen Operationen ist
+   `set -x`/`bash -x` deaktiviert; Traces können Secrets im Klartext
+   logging.
+7. **Hostlokale Backups:** Backups mit vertraulichen Inhalten liegen
+   ausschließlich hostlokal mit restriktiven Rechten (Verzeichnis 0700,
+   Datei 0600, eigener Host) — niemals in Git oder auf fremden Systemen.
+8. **Offenlegung melden:** Bei versehentlicher Offenlegung ist der Betreiber
+   sofort zu informieren und eine kontrollierte Rotation vorzubereiten; der
+   exponierte Schlüssel ist als kompromittiert zu behandeln.
+
+### Besonders kritische Befehle (niemals unbereinigt ausgeben)
+
+- `uci show network` / `uci export network` (drucken private WireGuard-
+  Schlüssel im Klartext)
+- `wg showconf` (druckt den privaten Schlüssel des Interfaces)
+- `wg show all dump` (binäres Dump mit privaten Schlüsseln)
+- Vollständige WireGuard-Konfigurationsdateien
+- Gateway-Key-Dateien
+- systemd-Konfigurationen mit eingebetteten Secrets
+
+Für diese Befehle gilt: sie nie direkt ausführen und ihren Output ungefiltert
+in Tool-Outputs, Logs oder Berichte übernehmen. Stattessen gezielt die
+nicht vertraulichen Einzelwerte abfragen (Regel 3).
+
 ## Weiterführende Dokumente
 
 - `docs/deployment/production-baseline.md` — Produktionsbaseline (Inventur,
