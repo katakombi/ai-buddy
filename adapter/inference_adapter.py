@@ -62,6 +62,11 @@ import threading
 import time
 import urllib.parse
 
+import kv_budget  # dynamic KV-based output budgeting (task 15d.2a)
+from kv_budget import (METRIC_CAPACITY as CAPACITY_METRIC,  # noqa: F401
+                       GLOBAL_BYTES_PER_TOKEN, GLOBAL_PAGE_TOKENS,
+                       LOCAL_RING_BYTES)
+
 # ---------------------------------------------------------------------------
 # constants
 # ---------------------------------------------------------------------------
@@ -80,18 +85,16 @@ INTERNAL_PREFIX = "x-ai-buddy-"
 # (unauthenticated, loopback) upstream either.
 STRIP_UPSTREAM_HEADERS = {"authorization", "x-api-key", "cookie"}
 
-# gewell KV-capacity derivation (task 15a R48): the constants below are
-# MODEL-SPECIFIC. They were derived for gemma4-31b-g32 with fp8 KV on gewell
-# (verified against the gewell startup event): kv 2048 MiB -> 64,512 tokens,
-# 4096 MiB -> 146,432 tokens per request. The per-request sliding-window ring
-# is reserved out of the same pool, so the usable horizon is
-# (pool - ring) / bytes_per_token, floored to whole 256-token global pages.
-# A different model, KV quantization or engine needs its own constants or an
-# explicit --ctx value; there is deliberately no generic model abstraction.
-LOCAL_RING_BYTES = 50 * 16 * 1024 * 2 * 272   # 425 MiB per execution (fp8)
-GLOBAL_BYTES_PER_TOKEN = 26_240               # 10 full layers, 4 heads, fp8 rows
-GLOBAL_PAGE_TOKENS = 256
-CAPACITY_METRIC = "gewell:kv_cache_capacity_bytes"
+# gewell KV-capacity derivation (task 15a R48, consolidated in task 15d.2a):
+# the constants now live in kv_budget.py and are MODEL-SPECIFIC. They were
+# derived for gemma4-31b-g32 with fp8 KV on gewell (verified against the
+# gewell startup event): kv 2048 MiB -> 64,512 tokens, 4096 MiB -> 146,432
+# tokens per request. The per-request sliding-window ring is reserved out of
+# the same pool, so the usable horizon is (pool - ring) / bytes_per_token,
+# floored to whole 256-token global pages. A different model, KV quantization
+# or engine needs its own constants or an explicit --ctx value; there is
+# deliberately no generic model abstraction. The names above are re-exported
+# so existing callers and tests keep working.
 
 ERROR_JSON = "application/json; charset=utf-8"
 
@@ -147,6 +150,17 @@ def budget_error(resp_body):
             or b"maximum context length" in resp_body)
 
 
+# Controlled 400 messages for dynamic budget decisions (task 15d.2a): the
+# heuristic never lets a null, negative or unlimited cap reach gewell, and a
+# decision without a positive budget is answered here instead of being sent.
+BUDGET_ERROR_MESSAGES = {
+    "kv-pool-exhausted": "the KV cache pool is exhausted; retry shortly",
+    "kv-budget-insufficient": "no output budget remains for this request; "
+                              "the available KV capacity is too tight",
+    "prompt-too-large": "the prompt alone exceeds the available context budget",
+}
+
+
 # ---------------------------------------------------------------------------
 # upstream connection
 # ---------------------------------------------------------------------------
@@ -159,15 +173,18 @@ class Upstream:
         self.port = port
         self.timeout = timeout
 
-    def exchange(self, method, rest, headers, body):
+    def exchange(self, method, rest, headers, body, timeout=None):
         """Open one upstream request; returns (conn, response).
 
         The caller must close conn. A bounded socket timeout applies to the
         connect, the response headers and every body read, so a stuck upstream
         cannot pin a worker thread forever; normal SSE token streams emit far
-        more often than the timeout and are never cut off.
+        more often than the timeout and are never cut off. `timeout` overrides
+        the instance timeout for this single exchange (used by the bounded
+        /metrics fetches of the budget cache, task 15d.2a R64).
         """
-        conn = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
+        conn = http.client.HTTPConnection(self.host, self.port,
+                                          timeout=self.timeout if timeout is None else timeout)
         conn.putrequest(method, rest, skip_host=False)
         for name, value in headers.items():
             if name.lower() in HOP_BY_HOP or name.lower() == "host":
@@ -201,10 +218,7 @@ def derive_context_tokens(upstream):
         return None
     if not capacity:
         return None
-    usable = capacity - LOCAL_RING_BYTES
-    if usable <= 0:
-        return 0
-    return (usable // GLOBAL_BYTES_PER_TOKEN) // GLOBAL_PAGE_TOKENS * GLOBAL_PAGE_TOKENS
+    return kv_budget.horizon_from_capacity(capacity)
 
 
 # ---------------------------------------------------------------------------
@@ -412,6 +426,25 @@ def make_handler(options, upstream, props, system_prompt_text, gateway_secret=""
     # SSE stream) holds exactly one.
     conn_sem = threading.BoundedSemaphore(max(1, options.max_connections))
 
+    # Dynamic KV budgeting (task 15d.2a): exactly one cache, bound to this
+    # upstream (R66); in static mode no cache is created at all.
+    budget_cache = None
+    if options.budget_mode != "static":
+        metrics_read_limit = 1024 * 1024   # bound the exposition size (R64)
+
+        def _fetch_metrics():
+            conn, resp = upstream.exchange("GET", "/metrics", {"accept": "text/plain"}, None,
+                                           timeout=options.budget_metrics_timeout)
+            try:
+                return resp.read(metrics_read_limit).decode("utf-8", "replace")
+            finally:
+                conn.close()
+
+        budget_cache = kv_budget.CapacityCache(
+            _fetch_metrics, ttl=options.budget_ttl,
+            max_age=options.budget_max_age,
+            wait_timeout=options.budget_wait_timeout)
+
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -589,14 +622,38 @@ def make_handler(options, upstream, props, system_prompt_text, gateway_secret=""
                 self._respond(404, error_body("not found", "invalid_request_error"))
                 return
 
-            injected_cap = 0
-            if is_completions and options.max_tokens:
-                body, injected_cap = normalize_max_tokens(body, options.max_tokens)
-
+            # system prompt injection FIRST, so a dynamic budget decision
+            # estimates the finalized payload that is actually sent (R65)
             system_action = "none"
             if "/chat/completions" in rest and system_prompt_text:
                 body, system_action = inject_system_prompt(body, system_prompt_text,
                                                            options.system_prompt_if_absent)
+
+            injected_cap = 0
+            if is_completions:
+                if budget_cache is not None:
+                    # dynamic KV-based budgeting (task 15d.2a): the module
+                    # decides on the finalized body and never lets a null,
+                    # negative or unlimited cap reach the upstream
+                    body, budget_decision = kv_budget.decide_budget(
+                        body, options.budget_mode,
+                        ceiling=options.budget_ceiling,
+                        margin=options.budget_margin,
+                        fallback=options.budget_fallback,
+                        preferred_min=options.budget_preferred_min,
+                        snapshot=budget_cache.snapshot(),
+                        known_horizon=budget_cache.last_known_horizon())
+                    log("budget %s" % budget_decision.log_fields())
+                    if budget_decision.action == "error":
+                        self._respond(400, error_body(
+                            BUDGET_ERROR_MESSAGES.get(budget_decision.reason,
+                                                      "output budget unavailable"),
+                            "invalid_request_error"), extra={})
+                        return
+                    injected_cap = budget_decision.effective
+                elif options.max_tokens:
+                    # legacy static injection (the pre-15d.2a behaviour)
+                    body, injected_cap = normalize_max_tokens(body, options.max_tokens)
 
             try:
                 conn, resp = self._upstream_try(rest, body, injected_cap)
@@ -670,7 +727,12 @@ def make_handler(options, upstream, props, system_prompt_text, gateway_secret=""
             retry the same request with a smaller cap (the prefix cache makes the
             second prefill cheap). A 400 the client asked for is passed through."""
             current = body
-            caps = [injected_cap] + ([max(injected_cap // 4, 256), 256] if injected_cap else [])
+            # bounded ladder, strictly decreasing: a retry may never raise a
+            # cap the dynamic decision or the client already reduced
+            caps = [injected_cap]
+            for candidate in (max(injected_cap // 4, 256), 256):
+                if candidate < caps[-1]:
+                    caps.append(candidate)
             conn = resp = None
             for index, cap in enumerate(caps):
                 if index:
@@ -749,7 +811,32 @@ def parse_args(argv=None):
     parser.add_argument("--max-connections", type=int, default=16,
                         help="maximum number of concurrently processed requests; excess requests get 503")
     parser.add_argument("--max-tokens", type=int, default=2048,
-                        help="output cap injected when the request has none (0: never inject)")
+                        help="output cap injected when the request has none (0: never inject); "
+                             "static mode only -- dynamic modes use the --budget-* options")
+    parser.add_argument("--budget-mode", choices=("static", "fill", "cap"),
+                        default="static",
+                        help="static: legacy --max-tokens injection; fill/cap: dynamic "
+                             "KV-based budgeting via kv_budget (fill replaces missing or "
+                             "invalid limits, cap additionally lowers client limits that "
+                             "cannot fit the estimated budget)")
+    parser.add_argument("--budget-ceiling", type=int, default=-1,
+                        help="positive: cap every effective output budget; -1: no additional "
+                             "static ceiling (the KV budget still applies)")
+    parser.add_argument("--budget-margin", type=int, default=1024,
+                        help="safety margin subtracted from the available KV room")
+    parser.add_argument("--budget-fallback", type=int, default=4096,
+                        help="static budget used when live metrics are unavailable or too old")
+    parser.add_argument("--budget-preferred-min", type=int, default=4096,
+                        help="diagnostic-only preferred minimum; reported but never enforced")
+    parser.add_argument("--budget-ttl", type=float, default=2.0,
+                        help="cache TTL for the metric snapshots used in budget decisions")
+    parser.add_argument("--budget-max-age", type=float, default=10.0,
+                        help="snapshots older than this are never used for decisions")
+    parser.add_argument("--budget-metrics-timeout", type=float, default=2.0,
+                        help="short, separate socket timeout for /metrics fetches")
+    parser.add_argument("--budget-wait-timeout", type=float, default=2.0,
+                        help="bounded wait for a running metric fetch instead of a "
+                             "redundant parallel query")
     parser.add_argument("--ctx", type=int, default=0,
                         help="context tokens to report in /props (0: derive from the upstream /metrics)")
     parser.add_argument("--ctx-fallback", type=int, default=65536,

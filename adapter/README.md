@@ -83,6 +83,11 @@ Bildgenerierung, keine Tool-Orchestrierung.
   in gewell`s `/metrics` gelesen; Fallback `--ctx-fallback` (65536) oder
   festes `--ctx`. Live auf gpu25 ermittelt: **105216** Tokens.
 
+Seit Task 15d.2a läuft der Staging-Adapter im **dynamischen Modus**
+(`--budget-mode cap`): Die statische Cap-Injection bleibt als Modus
+`static` erhalten, die dynamische KV-basierte Budgetierung ist
+Abschnitt 13 gewidmet.
+
 ---
 
 ## 4. Konfiguration und Endpunkte
@@ -357,3 +362,148 @@ Hängers.
 | **R50** Secret-Pflicht bei Nicht-Loopback | Bindet der Adapter an eine Nicht-Loopback-Adresse (alles außer `127.0.0.1`, `::1` und `localhost`), ist das gemeinsame Gateway-Secret (`--gateway-secret-file`) Pflicht; startet er ohne Secret auf einer Nicht-Loopback-Adresse, bricht der Start ab. Loopback-Mock-Tests bleiben secret-frei möglich (Helfer `_is_loopback_host`). |
 | **R51** Thread-Begrenzung | `--max-connections` begrenzt nun auch die Thread-Erzeugung: `ThreadingHTTPServer` erzeugt sonst einen Thread pro TCP-Verbindung (auch Leerlauf-Verbindungen belegten durchgehend einen Thread). Ein `process_request`-Override mit Verbindungszähler schiebt Überlauf vor dem Thread-Start ab (503, danach schließen); der bisherige Semaphore (R46) begrenzt nur laufende Requests. Der Request-Timeout wird zusätzlich schon in `setup()` (vor dem Header-Parsen) scharfgestellt, damit langsame oder unvollständige Requests begrenzt werden, ohne leerlaufende SSE-Streams zu beeinträchtigen. |
 | **R52** Unverschlüsselte Strecke | Das Risiko der unverschlüsselten Gateway-Adapter-Strecke ist in Abschnitt 5.1 dokumentiert; in Task 15b wurde keine zusätzliche VPN-Infrastruktur umgesetzt. |
+
+## 13. Task 15d.2a: Dynamische KV-basierte Output-Budgetierung
+
+### 13.1 Motivation und Modul-Schnittstelle
+
+Abschnitt 3 beschrieb die bewährte statische Cap-Injection. Task 15d.2a
+ersetzt sie im Staging durch eine **dynamische Budgetierung am tatsächlich
+freien KV-Pool** — als eigenständiges Modul `adapter/kv_budget.py`
+(nur Standardbibliothek, keine HTTP-/Gateway-/Auth-Abhängigkeiten,
+unverändert in den ZKRD-Fork portierbar):
+
+| Komponente | Verantwortung |
+|---|---|
+| `KvSnapshot` | Unveränderlicher Momentaufnahme der KV-Metriken (monotones `taken_at`, `metrics_present`-Flag) |
+| `parse_metrics(text)` | Parst die /metrics-Exposition (GPU-Tier-Filter, labelled und bare Gauges); fehlende Metriken bleiben von echten Nullen unterscheidbar |
+| `horizon_from_capacity(bytes)` | Kontext-Horizont: `(Pool - Ring) // 26240`, auf 256er-Seiten abgerundet (3 210 326 016 B → 105 216, gewell's eigenes `n_ctx`) |
+| `CapacityCache(fetcher, ttl, max_age, wait_timeout)` | Threadsicherer Single-Flight-Cache, genau eine Instanz pro Upstream (R66); keine globale veränderliche Instanz |
+| `estimate_prompt_tokens(payload)` | Prompt-Schätzung auf dem **finalisierten** Payload (nach Systemprompt-Injection, R65); verändert den Request nie |
+| `decide_budget(body, mode, ...)` | Reine, deterministische Budgetentscheidung → `(body, BudgetDecision)` |
+| `BudgetDecision` | Strukturiertes Ergebnis: effektiver Cap, Action, Grund, alle Diagnosewerte — inhaltsfrei für das Logging |
+
+### 13.2 Budgetformel
+
+```text
+share = free_tokens // (running + 1)          konservativer fairer Anteil
+room  = min(horizon, share)
+cap   = room - prompt_tokens - margin
+cap   = min(cap, ceiling)                    nur wenn ceiling > 0
+```
+
+Modi: `fill` (ersetzt fehlende/ungültige Limits dynamisch; gültige
+Client-Limits bleiben vorbehaltlich eines positiven Deckels erhalten) und
+`cap` (senkt zusätzlich Client-Limits, die nicht ins Budget passen —
+niemals angehoben). `-1` (HyoAIs „unlimited“) und ein fehlendes `max_tokens`
+bedeuten automatische Budgetierung; Boolean, `0`, Negative, Strings und
+Fließkommazahlen gelten kontrolliert als automatisch. Ein positiver
+serverseitiger Deckel (`--budget-ceiling`) begrenzt jedes effektive
+Budget; `ceiling <= 0` bedeutet **keinen** zusätzlichen statischen Deckel,
+nicht unbegrenzten KV-Speicher. Eine Budgetentscheidung ist nie null,
+negativ oder unlimitiert: sie ist entweder `>= 1` oder ein kontrollierter
+Fehler (HTTP 400 mit Grund `kv-pool-exhausted`,
+`kv-budget-insufficient` oder `prompt-too-large`).
+
+### 13.3 Schätzparameter (Schätzungen, keine Garantien)
+
+4 Zeichen pro Text-Token, 12 Tokens Framing pro Nachricht, 1120 Tokens pro
+Bild, 1024 Tokens Sicherheitsmarge (`--budget-margin`). Base64-Bilddaten
+werden nie als Text gezählt; Tool-Definitionen, `tool_choice`,
+Assistant-`tool_calls` und Tool-Ergebnisse zählen über ihre
+JSON-Serialisierung. Calibriert 2026-12-04 im ZKRD-Fork (~1.0 Token pro
+Wort plus Framing); bei ungewöhnlichen Tokenizern oder starkem Unicode
+kann die echte Prompt-Größe in beide Richtungen abweichen — die begrenzte
+Retry-Leiter und gewell's eigene Admission-Prüfung bleiben das Netz.
+
+### 13.4 Konfigurationsparameter (Adapter-CLI)
+
+| Parameter | Default | Bedeutung |
+|---|---|---|
+| `--budget-mode` | `static` | `static`: legacy `--max-tokens`-Injection; `fill`/`cap`: dynamisch |
+| `--budget-ceiling` | `-1` | Positiv: begrenzt jedes effektive Budget; `-1`: kein statischer Deckel |
+| `--budget-margin` | `1024` | Sicherheitsmarge vom verfügbaren KV-Room |
+| `--budget-fallback` | `4096` | Statisches Budget, wenn Metriken fehlen oder zu alt sind |
+| `--budget-preferred-min` | `4096` | Nur diagnostisch, nie erzwungen (R62) |
+| `--budget-ttl` | `2.0` | Cache-TTL für Budgetentscheidungen |
+| `--budget-max-age` | `10.0` | Ältere Snapshots werden nie für Entscheidungen genutzt (R64) |
+| `--budget-metrics-timeout` | `2.0` | Kurzer, separater Timeout für /metrics-Abrufe (R64) |
+| `--budget-wait-timeout` | `2.0` | Begrenzte Wartezeit auf eine laufende Metrik-Abfrage (R66) |
+
+`--max-tokens` wirkt nur noch im Modus `static` (dynamische Modi
+ignorieren es); der Staging-Unit-Wert 4096 bleibt als Rückfallschema
+stehen.
+
+### 13.5 Enginespezifische Konstanten
+
+`LOCAL_RING_BYTES` (425 MiB), `GLOBAL_BYTES_PER_TOKEN` (26 240) und
+`GLOBAL_PAGE_TOKENS` (256) sind **modellspezifisch** (gemma4-31b-g32,
+fp8-KV, 24-GiB-Karte) und jetzt an einer Stelle konsolidiert:
+`kv_budget.py` (der Adapter re-exportiert die Namen für bestehende
+Aufrufer/Tests). Ein anderes Modell, eine andere KV-Quantisierung oder
+Engine braucht eigene Werte oder ein explizites `--ctx`. Gewell-Logdateien
+werden zur Laufzeit **nicht** ausgewertet.
+
+### 13.6 Fallback-Verhalten (R61/R64)
+
+- Metriken fehlen, der Abruf scheitert oder der Snapshot ist älter als
+  `--budget-max-age` → konservativer statischer Fallback
+  `--budget-fallback` (4096), respektiert einen bekannten Kontext-Horizont
+  und explizite kleinere Client-Limits.
+- **Tatsächlich erschöpfter Pool (0 freie Tokens) ist kein Metrik-Ausfall**:
+  kontrollierter 400 (`kv-pool-exhausted`), niemals ein Rückfall auf den
+  gesamten Kontext-Horizont (R61).
+- Verbleibt kein positives Budget → kontrollierter 400
+  (`kv-budget-insufficient` bzw. `prompt-too-large`, je nachdem ob der
+  Prompt allein den Horizont sprengt), niemals ein künstliches Anheben auf
+  4096 (R62).
+- Eine teils lesbare Exposition (Kapazität ohne freie Bytes) gilt als
+  fehlgeschlagener Refresh — „fehlend“ ist nicht „null“.
+
+### 13.7 Bekannte Grenzen bei Parallelität (R63)
+
+Der Divisor `running + 1` ist eine konservative Schätzung: gewell's
+Admission reserviert bei Request-Beginn bereits den Worst Case
+(`prompt + max_tokens`) laufender Anfragen, die Aufteilung zählt damit
+absichtlich doppelt. Messungen im ZKRD-Fork zeigten, dass gleichzeitig
+eintreffende Anfragen häufig denselben `running=0`-Snapshot sehen — die
+Heuristik bleibt eine Schätzung, keine atomare Speicherreservierung.
+Gegenmittel: kurzer TTL, Single-Flight-Cache, begrenzte Wartezeit und
+die **erhaltene begrenzte Retry-Leiter** (jetzt strikt fallend: ein
+Retry hebt ein bereits reduziertes Cap nie wieder an). Verbleibende Race
+Conditions werden dokumentiert; es gibt keine adapterseitige
+KV-Reservierungsverwaltung, keine Request-Queue und keine über die
+Inferenzdauer gehaltenen Locks.
+
+### 13.8 Deployment und Rollback (Staging)
+
+Das Deployment betrifft **drei Artefakte**:
+
+1. `adapter/kv_budget.py` **und** `adapter/inference_adapter.py` →
+   gpu25 `~/ai-buddy-staging/app/` (beide Dateien gemeinsam, das Modul
+   wird importiert)
+2. `adapter/deploy/ai-buddy-adapter.service` →
+   gpu25 `~/.config/systemd/user/` (`daemon-reload` + Restart)
+3. `staging/hyoai-config.json` → diphda `~/ai-buddy-staging/`
+   (`sampling.maxTokens: -1`; Hot-Reload über den mtime-Cache, kein
+   Backend-Restart)
+
+Rollback: Backups einspielen (`inference_adapter.py.pre-budget-*`,
+Unit-Backup `ai-buddy-adapter.service.pre-budget-*`,
+`hyoai-config.json.pre-budget-*` auf diphda) und den Adapter neu starten;
+`kv_budget.py` ist additionsorientiert — das Löschen alone bricht den
+Import, also immer die Adapter-Datei mit zurückspielen. Solange die Unit
+keinen `--budget-mode`-Parameter trägt, läuft der Adapter im Modus
+`static` (altes Verhalten).
+
+### 13.9 Vorgehen zur Übernahme in den ZKRD-Proxy
+
+`kv_budget.py` hat keine AI-Buddy-spezifischen Abhängigkeiten
+(Authentifizierung, Gateway, HTTP-Handler, Deployment): Die Datei
+unverändert nach `patches/gewell-llm/` kopieren und dort die bisherigen
+`runtime_capacity`/`normalize_max_tokens`-Aufrufe durch `CapacityCache`
++ `decide_budget` ersetzen (Fetcher-Schließung über das jeweilige
+Upstream-Exchange, `--budget-mode cap`). Die Konstanten und
+Schätzparameter sind dieselben gemessenen Werte; nur falls der ZKRD-Stack
+ein anderes Modell oder KV-Format fährt, sind sie anzupassen. Die
+bestehende Retry-Leiter des ZKRD-Proxys bleibt erhalten.

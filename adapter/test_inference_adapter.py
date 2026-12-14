@@ -65,6 +65,9 @@ class MockState:
         self.stream_interval = 0.2      # seconds between SSE events
         self.stall_after_events = 0     # 0 = off; else stall mid-stream after N events
         self.stall_seconds = 8.0        # how long the mid-stream stall lasts
+        self.metrics_free_bytes = None  # None = do not emit; else KV free bytes
+        self.metrics_running = 0        # vllm:num_requests_running value
+        self.metrics_delay = 0.0        # seconds to sleep before the /metrics answer
 
 
 class MockHandler(http.server.BaseHTTPRequestHandler):
@@ -94,10 +97,18 @@ class MockHandler(http.server.BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(body)
             elif self.path == "/metrics":
-                body = (
-                    '# HELP gewell kv cache\n# TYPE gewell:kv_cache_capacity_bytes gauge\n'
-                    'gewell:kv_cache_capacity_bytes{tier="gpu",slot="0"} %d\n' % KV_CAPACITY_2048_MIB
-                ).encode()
+                if self.state.metrics_delay:
+                    time.sleep(self.state.metrics_delay)
+                with self.state.lock:
+                    free = self.state.metrics_free_bytes
+                    running = self.state.metrics_running
+                lines = ['# HELP gewell kv cache\n# TYPE gewell:kv_cache_capacity_bytes gauge',
+                         'gewell:kv_cache_capacity_bytes{tier="gpu",slot="0"} %d'
+                         % KV_CAPACITY_2048_MIB]
+                if free is not None:
+                    lines.append('gewell:kv_cache_free_bytes{tier="gpu"} %d' % free)
+                lines.append('vllm:num_requests_running %d' % running)
+                body = "\n".join(lines).encode()
                 self.send_response(200)
                 self.send_header("content-type", "text/plain")
                 self.send_header("content-length", str(len(body)))
@@ -878,6 +889,137 @@ class OutputBudgetTests(unittest.TestCase):
             thread.join(timeout=30)
         self.assertEqual(sorted(results), [200, 200])
         self.assertEqual(sorted(self.caps()), [1024, 1024, self.CAP, self.CAP])
+
+
+# ---------------------------------------------------------------------------
+# task 15d.2a: dynamic KV-based output budgeting over HTTP
+# ---------------------------------------------------------------------------
+
+class IntegrationBudgetTests(unittest.TestCase):
+    """Budget decisions end-to-end through the adapter with a mock upstream.
+
+    The mock serves a fixed KV capacity (2048 MiB -> horizon 64_768 tokens);
+    the free pool and the running gauge are set per test. The adapters run in
+    cap/fill mode with a very short metrics TTL so each test sees its own
+    metrics; the default prompt of chat_request costs 12 estimated tokens.
+    """
+
+    HORIZON = ((KV_CAPACITY_2048_MIB - ia.LOCAL_RING_BYTES)
+               // ia.GLOBAL_BYTES_PER_TOKEN // ia.GLOBAL_PAGE_TOKENS
+               * ia.GLOBAL_PAGE_TOKENS)          # 64_768
+
+    @classmethod
+    def setUpClass(cls):
+        cls.mock = MockUpstream()
+        cls.port = free_port()
+        budget_args = ["--budget-ttl", "0.01", "--budget-max-age", "0.02",
+                       "--budget-metrics-timeout", "0.5", "--budget-wait-timeout", "0.5"]
+        cls.adapter = AdapterProcess(cls.mock.port, cls.port,
+                                     extra_args=["--budget-mode", "cap"] + budget_args)
+        cls.fill_port = free_port()
+        cls.fill_adapter = AdapterProcess(cls.mock.port, cls.fill_port,
+                                          extra_args=["--budget-mode", "fill"] + budget_args)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.fill_adapter.stop()
+        cls.adapter.stop()
+        cls.mock.stop()
+
+    def setUp(self):
+        s = self.mock.state
+        with s.lock:
+            s.received_headers = []
+            s.received_max_tokens = []
+            s.client_gone = 0
+            s.delay = 0.0
+            s.reject_above_max_tokens = 0
+            s.error_status = 0
+            s.stream_events = 3
+            s.stream_interval = 0.2
+            s.metrics_free_bytes = 50_000 * ia.GLOBAL_BYTES_PER_TOKEN
+            s.metrics_running = 0
+            s.metrics_delay = 0.0
+        time.sleep(0.03)   # let any cached snapshot from a previous test expire
+
+    def caps(self):
+        with self.mock.state.lock:
+            return [c for c in self.mock.state.received_max_tokens if c is not None]
+
+    def test_missing_limit_dynamically_filled(self):
+        # free 50_000 tokens, running 0 -> room 50_000 -> cap 50_000-12-1024
+        status, _, _ = chat_request(self.port)
+        self.assertEqual(status, 200)
+        self.assertEqual(self.caps(), [50_000 - 12 - 1024])
+
+    def test_large_client_limit_capped(self):
+        body = {"model": "gemma-4-31b-g32",
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 200_000}
+        status, _, _ = chat_request(self.port, body=body)
+        self.assertEqual(status, 200)
+        self.assertEqual(self.caps(), [50_000 - 12 - 1024])
+
+    def test_small_client_limit_never_raised(self):
+        body = {"model": "gemma-4-31b-g32",
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 512}
+        status, _, _ = chat_request(self.port, body=body)
+        self.assertEqual(status, 200)
+        self.assertEqual(self.caps(), [512])
+
+    def test_exhausted_pool_controlled_error(self):
+        # free 0 is a real state (R61): controlled 400, no request reaches gewell
+        with self.mock.state.lock:
+            self.mock.state.metrics_free_bytes = 0
+        time.sleep(0.03)
+        status, _, payload = chat_request(self.port)
+        self.assertEqual(status, 400)
+        self.assertIn(b"exhausted", payload)
+        self.assertEqual(self.caps(), [])
+
+    def test_retry_ladder_never_raises_small_cap(self):
+        # budget cap 200: the mock refuses anything above 150 with a KV-budget
+        # error; the ladder must not raise 200 to 256 -- the refusal is passed
+        # through with the single cap 200
+        with self.mock.state.lock:
+            self.mock.state.metrics_free_bytes = 1236 * ia.GLOBAL_BYTES_PER_TOKEN
+            self.mock.state.reject_above_max_tokens = 150
+        time.sleep(0.03)
+        status, _, _ = chat_request(self.port)
+        self.assertEqual(status, 400)
+        self.assertEqual(self.caps(), [200])
+
+    def test_metrics_timeout_falls_back_to_static(self):
+        # a slow /metrics exceeds the separate metrics timeout -> no snapshot
+        # -> conservative static fallback of 4096
+        with self.mock.state.lock:
+            self.mock.state.metrics_delay = 2.0
+        status, _, _ = chat_request(self.port)
+        self.assertEqual(status, 200)
+        self.assertEqual(self.caps(), [4096])
+
+    def test_parallel_requests_budget_consistently(self):
+        results = []
+
+        def run():
+            results.append(chat_request(self.port)[0])
+
+        threads = [threading.Thread(target=run) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=15)
+        self.assertEqual(sorted(results), [200, 200])
+        self.assertEqual(self.caps(), [50_000 - 12 - 1024, 50_000 - 12 - 1024])
+
+    def test_fill_mode_keeps_client_limit(self):
+        body = {"model": "gemma-4-31b-g32",
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 512}
+        status, _, _ = chat_request(self.fill_port, body=body)
+        self.assertEqual(status, 200)
+        self.assertEqual(self.caps(), [512])
 
 
 # ---------------------------------------------------------------------------

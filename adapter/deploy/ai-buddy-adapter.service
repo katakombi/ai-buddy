@@ -10,13 +10,19 @@
 # (hyoai-proxy.service, gewell.service, parakeet.service, strata.service) and
 # must never replace or touch them.
 #
-# Output budget (task 15d.2 B03): --max-tokens is the cap the adapter injects
-# when a request carries no valid max_tokens (HyoAI omits the field unless the
-# user filled it). It must stay at 4096 to match the production proxy, which
-# start-hyoai.sh launches with HYOA_MAX_TOKENS:-4096. The former 2048 truncated
-# long staging answers exactly at 2048 tokens (finish_reason: length) while
-# production allowed up to 4096. KV-budget overflow is handled by the adapter's
-# retry ladder (cap -> cap//4 -> 256), not by a smaller default.
+# Output budget (task 15d.2 B03, dynamic since task 15d.2a): the adapter runs
+# in dynamic KV-based budgeting mode (--budget-mode cap). Missing, -1 or
+# invalid max_tokens are replaced with a cap derived from the live KV pool
+# (share = free_tokens // (running+1); cap = min(horizon, share) - prompt~ -
+# margin, margin 1024), and valid client limits are lowered when they cannot
+# fit (never raised). --budget-ceiling -1 means no additional static ceiling;
+# --budget-fallback 4096 is the static budget used when live metrics are
+# unavailable or too old (matching the production proxy's HYOA_MAX_TOKENS).
+# The strictly decreasing retry ladder (cap -> cap//4 -> 256) stays the safety
+# net for the remaining races. --max-tokens 4096 only applies in static mode
+# (the legacy B03 behaviour); keep it at 4096 to match production should the
+# mode ever be switched back. See adapter/README.md section 13 for the full
+# budget documentation.
 #
 # Deploy with:
 #   mkdir -p ~/.config/systemd/user
@@ -36,7 +42,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=%h/ai-buddy-staging/app
-ExecStart=/usr/bin/python3 %h/ai-buddy-staging/app/inference_adapter.py --listen-host 192.168.0.37 --listen-port 8886 --upstream-host 127.0.0.1 --upstream-port 8889 --trusted-gateway 192.168.0.76 --gateway-secret-file %h/ai-buddy-staging/config/gateway-auth.txt --required-privilege service.llm --max-connections 8 --max-tokens 4096
+ExecStart=/usr/bin/python3 %h/ai-buddy-staging/app/inference_adapter.py --listen-host 192.168.0.37 --listen-port 8886 --upstream-host 127.0.0.1 --upstream-port 8889 --trusted-gateway 192.168.0.76 --gateway-secret-file %h/ai-buddy-staging/config/gateway-auth.txt --required-privilege service.llm --max-connections 8 --max-tokens 4096 --budget-mode cap --budget-ceiling -1 --budget-margin 1024 --budget-fallback 4096
 Restart=always
 RestartSec=5
 # Bounded resource consumption (task 15c): cap memory and the thread/process

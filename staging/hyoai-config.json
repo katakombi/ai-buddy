@@ -127,7 +127,8 @@
       "temperature": 0.6,
       "topP": 0.95,
       "topK": 40,
-      "minP": 0.0
+      "minP": 0.0,
+      "maxTokens": -1
     },
     "penalties": {
       "repeatPenalty": 1.0,
