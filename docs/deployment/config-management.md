@@ -82,14 +82,22 @@ anforderungen von Task 15d.6 an:
 
 1. **Generieren + validieren lokal** — bei ungültigem JSON oder fehlgeschlagener
    Validierung wird **vor** jedem Fernschreiben abgebrochen (die Zieldatei
-   bleibt unangetastet).
+   bleibt unangetastet). Die Validierung ist umgebungsaware (R86): absolute
+   Modell- und Service-Endpunkte müssen den Host der Zielumgebung tragen
+   (exakter Hostname-Vergleich, keine Substring-Prüfung); relative Endpunkte
+   wie `/llm` und `/mcp` sind same-origin und damit umgebungsneutral.
 2. **Explizite Zielumgebung** — `--env staging|production`; ungültige Umgebungen
    werden abgelehnt.
-3. **Backup** der bisherigen Zieldatei (`<pfad>.bak-<zeitstempel>`, Dateirechte
-   bleiben via `cp -p` erhalten).
+3. **Backup** der bisherigen Zieldatei (`<pfad>.bak-<zeitstempel>-<Suffix>`,
+   Dateirechte bleiben via `cp -p` erhalten); das Backup muss vor jedem Tausch
+   erfolgreich abgeschlossen sein (R87). Der Suffix stellt die Eindeutigkeit bei
+   schnellen aufeinanderfolgenden Deployments sicher (R90).
 4. **Atomarer Austausch** — Upload in eine temporäre Datei im selben Verzeichnis
-   (gleiche Dateisystem), `chmod --reference` übernimmt die bisherige Dateirechte,
-   `mv` tauscht atomar.
+   (gleiche Dateisystem); `chmod --reference` übernimmt die bisherige
+   Dateirechte und ist zwingende Voraussetzung für den Tausch — bei jedem
+   Fehler bleibt die Zieldatei unverändert und die temporäre Datei wird
+   entfernt (R87). Die Zieldatei muss vorher existieren: ein fehlendes Ziel
+   ist ein kontrollierter Abbruch, kein blindes Anlegen (R87).
 5. **Kein Neustart** — Gateway, Adapter, Gewell und Webserver bleiben laufen;
    die Server lesen die Konfiguration über einen mtime-Cache bei der nächsten
    Anfrage erneut ein.
@@ -158,23 +166,38 @@ python3 scripts/config-deploy.py deploy --env production --yes
 
 Ablauf vor jedem Deployment: Änderung an `config/config.json` (Basis) oder
 `config/<env>.overrides.json` vornehmen, dann `validate`, dann `deploy`.
+`validate` prüft dabei auch die Endpunkte gegen die Zielumgebung (R86).
 
 ## 8. Rollback (konkrete Befehle)
 
 ```bash
-# Stellt die neueste Sicherung der Zieldatei wieder her
+# Stellt die neueste gültige Sicherung der Zieldatei wieder her
 python3 scripts/config-deploy.py rollback --env staging
-python3 scripts/config-deploy.py rollback --env production
+
+# Produktion — ebenfalls nur mit ausdrücklicher Bestätigung (R90)
+python3 scripts/config-deploy.py rollback --env production --yes
 ```
 
-Das Rollback wählt die neueste `<pfad>.bak-<zeitstempel>`-Datei auf dem Ziel
-und spielt sie atomar ein. Backups werden nicht automatisch gelöscht; bei
-Bedarf ältere Stände manuell prüfen oder entfernen.
+Auswahl und Wiederherstellung (R90):
+
+- Die Sicherungsauswahl erfolgt anhand des im Namen eingebetteten
+  **Erstellungszeitstempels**, nie anhand der Datei-mtime (`cp -p` erhält den
+  mtime der Originaldatei und wäre damit irreführend). Bestehende Backups im
+  historischen Format `<pfad>.bak-<zeitstempel>` bleiben auswählbar.
+- Kandidaten werden vor der Wiederherstellung **validiert** (strikt parsebares
+  JSON-Objekt mit App-Name und Modellliste); temporäre (`*.new-*`, `*.tmp-*`)
+  und unvollständige Backups werden nicht ausgewählt.
+- Die aktuelle Konfiguration wird vor dem Rollback als eigenes Backup
+  gesichert, sodass sie nie unwiederbringlich verloren geht.
+- Die Wiederherstellung ist atomar (temporäre Datei + `mv`); die Dateirechte
+  bleiben via `cp -p` erhalten.
+- Backups werden nicht automatisch gelöscht; bei Bedarf ältere Stände manuell
+  prüfen oder entfernen.
 
 ## 9. Tests
 
-`scripts/test_config_deploy.py` (22 Tests, isoliert, mit Mocks für Fernaufrufe)
-deckt ab: Generierung für beide Umgebungen, semantische Übereinstimmung mit der
+`scripts/test_config_deploy.py` (**71 Tests**, isoliert) deckt ab:
+Generierung für beide Umgebungen, semantische Übereinstimmung mit der
 ausgelieferten Staging-Konfiguration (Fixtur
 `scripts/test_fixtures/staging-effective-expected.json`), Reproduzierbarkeit,
 Unversehrtheit der Basis, Override-Wirkung, Ablehnung ungültiger JSON-Dateien
@@ -182,3 +205,65 @@ und ungültiger Umgebungen, Validierungsfehler (fehlender App-Name, leere
 Modellliste, falscher `defaultModel`, Secret-Feld mit Wert) sowie die
 Deployment-Sicherheitsgates (kein Fernschreiben bei Validierungsfehler,
 Produktion erfordert `--yes`) und das Rollback-Verhalten.
+
+Zusätzlich deckt die Suite die Härtung aus Task 15d.6a ab (R86–R90):
+umgebungsaware Endpunktvalidierung (vertauschte und irreführende Hostnamen,
+gemeinsam genutzte externe Endpunkte, Service-Endpunkte), striktes JSON
+(doppelte Schlüssel, `NaN`/`Infinity`, nicht endliche Zahlen, Objekt-Checks,
+`_remove`-Validierung), gequotete Fernpfad-Argumente (Leerzeichen,
+Apostrophen, Metazeichen, führende Bindestriche) sowie Backup-Auswahl per
+Zeitstempel, eindeutige Backup-Namen, Kandidaten-Validierung, Pre-Save und
+atomares Rollback. Die Deploy-/Rollback-Tests laufen in einer isolierten
+Sandbox mit echtem bash und einem Fake-SCP, sodass das tatsächliche
+Fehlerverhalten von `cp`/`chmod`/`mv` geprüft wird — nicht nur generierte
+Kommandostrings.
+
+## 10. Härtung des Deployment-Werkzeugs (Task 15d.6a, R86–R90)
+
+Das unabhängige Review nach Task 15d.6 ergab fünf Restbefunde am
+Deployment-Werkzeug — alle gegen den Code verifiziert und behoben:
+
+- **R86 — Umgebungsspezifische Endpunktvalidierung:** Die effektive
+  Konfiguration wird gegen die explizit gewählte Zielumgebung validiert.
+  Erlaubte Hosts leiten sich vom Deployment-Konzept ab: Staging
+  `ai-dev.kombrink.page`, Produktion `ai.kombrink.page` — exakter
+  Hostname-Vergleich, keine Substring-Prüfung (irreführende Host wie
+  `ai.kombrink.page.evil.example` werden abgelehnt). Relative Endpunkte
+  (`/llm`, `/mcp`) sind same-origin und umgebungsneutral; bewusst gemeinsam
+  genutzte externe Endpunkte bleiben über `SHARED_ENDPOINT_HOSTS` erlaubt.
+  Auch Service-Endpunkte (`mcp.servers[].url`) werden geprüft. Verteilte
+  Endpunkte (z. B. der Produktions-Host in der Staging-Konfiguration) werden
+  abgelehnt — die Validierung läuft vor jedem Fernschreibvorgang.
+- **R87 — Garantierter Erhalt der Dateirechte:** `chmod --reference` muss vor
+  dem atomaren Tausch erfolgreich sein (Fehlermeldungen werden nicht
+  unterdrückt); bei jedem Fehler bleibt die Zieldatei unverändert und die
+  temporäre Datei wird entfernt. Das Backup schließt vor dem Tausch ab. Ein
+  fehlendes Ziel ist ein kontrollierter Abbruch (kein blindes Anlegen).
+  Eigentümer und Gruppe ändern sich nicht (Upload und Tausch laufen als
+  derselbe Remote-Benutzer).
+- **R88 — Strikte JSON- und Override-Validierung:** Doppelte Objektschlüssel
+  (auf allen Verschachtelungsebenen), `NaN`/`Infinity`/`-Infinity` und nicht
+  endliche Zahlenwerte (z. B. `1e400`, das zu Infinity parst) werden
+  abgelehnt; Basis- und Override-Datei müssen JSON-Objekte sein; `_remove`
+  muss eine Liste nichtleerer, dot-separierter Pfad-Zeichenketten sein und ist
+  nur an der dokumentierten Top-Level-Position erlaubt; nicht existierende
+  Remove-Pfade bleiben ein dokumentierter No-op; `_remove`-Metadaten erscheinen
+  nie in der effektiven Konfiguration; die JSON-Ausgabe nutzt
+  `allow_nan=False`. Die Merge-Semantik (Objekte rekursiv, Arrays/Skalare
+  vollständig ersetzen, Remove nach dem Merge) bleibt unverändert.
+- **R89 — Sichere Remote-Pfadbehandlung:** Alle dynamischen Argumente in
+  Remote-Shell-Kommandos werden mit `shlex.quote` gequotet. Remote-Pfade mit
+  führendem Bindestrich (Options-Injection), `:` (SCP-Ambiguität) oder einem
+  Newline werden ausdrücklich abgelehnt; Leerzeichen, Apostrophen und
+  Shell-Metazeichen werden korrekt behandelt. Bestehende Standardpfade
+  bleiben unverändert.
+- **R90 — Zuverlässiger und abgesicherter Rollback:** Backups tragen den Namen
+  `<pfad>.bak-<zeitstempel>-<Suffix>`; der Suffix verhindert Kollisionen bei
+  schnellen aufeinanderfolgenden Deployments, das historische Format
+  `<pfad>.bak-<zeitstempel>` bleibt auswählbar. Die Auswahl erfolgt anhand des
+  im Namen eingebetteten Erstellungszeitstempels (nie per Datei-mtime, da
+  `cp -p` den mtime der Originaldatei erhält). Kandidaten werden vor der
+  Wiederherstellung validiert; die aktuelle Konfiguration wird vor dem Rollback
+  als eigenes Backup gesichert; die Wiederherstellung ist atomar und erhält die
+  Dateirechte. Der Produktions-Rollback erfordert wie das Produktions-Deployment
+  ein explizites `--yes`.

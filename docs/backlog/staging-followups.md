@@ -152,7 +152,7 @@ Schlüsselrotation: `docs/deployment/staging.md` § 9. Die folgende Bewertung
   Buffering-, Kompressions- oder SSE-Pacing-Änderungen (Auftragsbindung
   Task 15d.4 Abschnitt 6).
 
-## 6. Befund-Status (B01–B04, R52, R54–R82)
+## 6. Befund-Status (B01–B04, R52, R54–R90)
 
 | Befund | Status |
 |---|---|
@@ -175,6 +175,11 @@ Schlüsselrotation: `docs/deployment/staging.md` § 9. Die folgende Bewertung
 | R80b (kompromittierter Uberspace-Tunnel-Schlüssel) | **behoben** (Task 15d.5c): neues Schlüsselpaar auf Flint 2 erzeugt, diphdas wireproxy-Peer-Key ersetzt, enges Aktivierungsfenster (~45 s Staging-Unterbrechung, freigegeben); alter öffentlicher Schlüssel ist kein Peer mehr; keine Schlüsselwerte in dieser Doku (`docs/deployment/staging.md` § 9.12) |
 | R81 (Interface-Isolation gpu25) | **behoben** (Task 15d.5c): nftables-Tabelle `aibuddy_isolation` lässt TCP 8886 nur über `aibuddy-backend` von `10.78.0.1` zu (plus Loopback-Ausnahme); persistente System-Unit `aibuddy-isolation.service` mit Marker-File; Adapter-Startgate fail-closed (kein schutzloser Start); Zugriffsschutz-Tests bestanden (`docs/deployment/staging.md` § 9.11) |
 | R82 (kleine Korrekturen) | **behoben** (Task 15d.5c): exakter `10.78.0.10/24`-Vergleich im ExecStartPre-Gate; veraltete Port-Inventur-Fakten (Gateway/Adapter: laufend, Autostart, Upstream `10.78.0.10:8886`) in `docs/deployment/staging.md` §§ 2–3 korrigiert; 71-Mbit/s-Aussage ohne unbelegte Limitierungs-Annahme dokumentiert; Flaky-Test `test_slow_body_does_not_delay_error_response` bestätigt als in Task 15d.5a bereits behoben |
+| R86 (umgebungsspezifische Endpunktvalidierung) | **behoben** (Task 15d.6a): effektive Konfiguration wird gegen die gewählte Zielumgebung validiert — absolute Modell-/Service-Endpunkte müssen den Umgebungs-Host tragen (`ai-dev.kombrink.page` / `ai.kombrink.page`, exakter Hostname-Vergleich); relative Endpunkte sind same-origin und umgebungsneutral; gemeinsam genutzte externe Endpunkte bleiben über `SHARED_ENDPOINT_HOSTS` erlaubt (`docs/deployment/config-management.md` § 10) |
+| R87 (garantierter Erhalt der Dateirechte) | **behoben** (Task 15d.6a): `chmod --reference` ist zwingende Voraussetzung für den atomaren Tausch (ungedämpfte Fehlermeldung); bei Fehler bleibt die Zieldatei unverändert und die temporäre Datei wird entfernt; Backup schließt vor dem Tausch ab; fehlendes Ziel = kontrollierter Abbruch, kein blindes Anlegen (`docs/deployment/config-management.md` § 10) |
+| R88 (strikte JSON- und Override-Validierung) | **behoben** (Task 15d.6a): doppelte Objektschlüssel, `NaN`/`Infinity`/nicht endliche Zahlenwerte abgelehnt; Basis-/Override-Objekt-Check; `_remove` validiert (Liste nichtleerer Pfade, nur Top-Level); `_remove` erscheint nie in der effektiven Konfiguration; Ausgabe mit `allow_nan=False` (`docs/deployment/config-management.md` § 10) |
+| R89 (sichere Remote-Pfadbehandlung) | **behoben** (Task 15d.6a): alle dynamischen Remote-Shell-Argumente per `shlex.quote` gequotet; führender Bindestrich/`:`/Newline ausdrücklich abgelehnt; Leerzeichen/Apostrophen/Metazeichen korrekt behandelt; isolierte Tests mit echtem bash (`docs/deployment/config-management.md` § 10) |
+| R90 (zuverlässiger und abgesicherter Rollback) | **behoben** (Task 15d.6a): Backup-Namen `<pfad>.bak-<zeitstempel>-<Suffix>` (kollisionsfrei; historisches Format bleibt auswählbar); Auswahl per im Namen eingebettetem Erstellungszeitstempel (nicht per mtime); Kandidaten-Validierung; Pre-Save der aktuellen Konfiguration; atomare Wiederherstellung mit erhaltenen Rechten; Produktions-Rollback erfordert `--yes` (`docs/deployment/config-management.md` § 10) |
 
 ## 7. Weiterhin offene Backlog-Punkte (bewusst nicht umgesetzt)
 
