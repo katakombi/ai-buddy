@@ -179,8 +179,10 @@ Schlüsselrotation: `docs/deployment/staging.md` § 9. Die folgende Bewertung
 ## 7. Weiterhin offene Backlog-Punkte (bewusst nicht umgesetzt)
 
 - **B02:** Slot-Metadaten (vom Gateway/Adapter gemeldete Slot-Belegung).
-- **R57:** Konsolidierung der Konfigurationsinjektion nach Rückbau des alten
-  Produktionsproxys.
+- **R57:** Konsolidierung der Konfigurationsinjektion — **erledigt in Task 15d.6**:
+  `config/config.json` ist die einzige manuell gepflegte Basis, Umgebungsspezifika
+  liegen in `config/<env>.overrides.json`, Generierung/Deployment/Rollback laufen
+  über `scripts/config-deploy.py` (Details: `docs/deployment/config-management.md`).
 - **P01:** Prefill-/Decode-Interferenz bei parallelen Anfragen.
 - **SSH-Tunnel-Härtung:** siehe `ssh-tunnel-hardening.md` (Dokumentation
   nur, autossh-Tunnel unverändert; Deprecation mit Task 16b).

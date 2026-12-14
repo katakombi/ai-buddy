@@ -488,9 +488,11 @@ Das Deployment betrifft **drei Artefakte**:
    wird importiert)
 2. `adapter/deploy/ai-buddy-adapter.service` →
    gpu25 `~/.config/systemd/user/` (`daemon-reload` + Restart)
-3. `staging/hyoai-config.json` → diphda `~/ai-buddy-staging/`
+3. Staging-Konfiguration → diphda `~/ai-buddy-staging/hyoai-config.json`
    (`sampling.maxTokens: -1`; Hot-Reload über den mtime-Cache, kein
-   Backend-Restart)
+   Backend-Restart) — seit Task 15d.6 wird diese Datei aus `config/config.json` +
+   `config/staging.overrides.json` per `scripts/config-deploy.py` erzeugt und nicht
+   mehr manuell gepflegt
 
 Rollback: Backups einspielen (`inference_adapter.py.pre-budget-*`,
 Unit-Backup `ai-buddy-adapter.service.pre-budget-*`,

@@ -1,0 +1,66 @@
+{
+  "_remove": [
+    "mcp"
+  ],
+  "suggestions": {
+    "de": [
+      {
+        "label": "Schreiben",
+        "icon": "pen-line",
+        "items": [
+          {
+            "title": "Text zusammenfassen",
+            "prompt": "Fasse den folgenden Text in fünf Stichpunkten zusammen:"
+          },
+          {
+            "title": "Antwort formulieren",
+            "prompt": "Formuliere eine freundliche, knappe Antwort auf die folgende Nachricht:"
+          }
+        ]
+      },
+      {
+        "label": "Technik",
+        "icon": "code",
+        "items": [
+          {
+            "title": "Fehlermeldung erklären",
+            "send": false,
+            "prompt": "Erkläre die folgende Fehlermeldung und schlage eine Lösung vor:"
+          },
+          {
+            "title": "Datum und Uhrzeit",
+            "prompt": "Nenne mir das aktuelle Datum mit Wochentag und Uhrzeit."
+          }
+        ]
+      }
+    ],
+    "en": [
+      {
+        "label": "Writing",
+        "icon": "pen-line",
+        "items": [
+          {
+            "title": "Summarize a text",
+            "prompt": "Summarize the following text in five bullet points:"
+          }
+        ]
+      },
+      {
+        "label": "Technical",
+        "icon": "code",
+        "items": [
+          {
+            "title": "Explain an error",
+            "send": false,
+            "prompt": "Explain the following error message and suggest a fix:"
+          }
+        ]
+      }
+    ]
+  },
+  "uiDefaults": {
+    "sampling": {
+      "maxTokens": -1
+    }
+  }
+}

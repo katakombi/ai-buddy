@@ -633,10 +633,13 @@ Webserver nötig):
 - **Cache:** `/_next/static/*` (hashierte Assets) `public max-age=31536000
   immutable`; HTML und `config.json` `no-store`. Pfad-Traversal-Schutz via
   `normpath`, trailingSlash-Fallback auf `<route>/index.html`.
-- **Konfiguration:** `staging/hyoai-config.json` (Produktions-Konfiguration ohne
-  den mcp-/images-Abschnitt, angepasster systemPrompt, seedVersion 2,
-  `tools.enabledByDefault` true, uiDefaults warm/de/xlarge). Keine Schlüssel in
-  statischen Dateien/HTML/JS/Git/Logs.
+- **Konfiguration:** wird aus `config/config.json` (Basis) plus
+  `config/staging.overrides.json` (ohne mcp-/images-Abschnitt, reduzierte
+  Vorschlagslisten, `sampling.maxTokens: -1`) generiert und per
+  `scripts/config-deploy.py deploy --env staging` auf diphda gelegt (seedVersion 3,
+  `tools.enabledByDefault` true, uiDefaults warm/de/xlarge); die frühere manuelle
+  Volldatei `staging/hyoai-config.json` ist entfernt (Task 15d.6). Keine Schlüssel
+  in statischen Dateien/HTML/JS/Git/Logs.
 - **WebUI-Passwort:** Abrufstelle des Betreibers auf diphda
   (`~/etc/ai-buddy-staging/webui-auth`, 0600). Für die Smartphone-Abnahme zeitweise
   ein kurzes Passwort gesetzt (Backup des langen Passworts `.pre-shorttest`); nach
