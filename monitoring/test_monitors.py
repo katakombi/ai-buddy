@@ -8,7 +8,7 @@ Covers:
        endpoints: same-origin redirect keeps the credential, cross-port
        redirect strips it)
   R54  authenticated WebUI check of the staging monitor against a local mock
-       endpoint (200 + HyoAI marker, 401 on wrong password, config error
+       endpoint (200 + AI-Buddy marker, 401 on wrong password, config error
        without the auth file, body_error without the marker) and the guarantee
        that the password never reaches log or state files
 
@@ -40,7 +40,7 @@ def _load_module(name, filename):
 staging = _load_module("staging_monitor_under_test", "staging-monitor.py")
 prod = _load_module("prod_monitor_under_test", "prod-monitor.py")
 
-HYOAI_MARKER_BODY = (b"<html><head><title>HYOAI - Host Your Own AI</title></head>"
+AI_BUDDY_MARKER_BODY = (b"<html><head><title>AI-Buddy</title></head>"
                      b"<body>webui</body></html>")
 
 
@@ -57,7 +57,7 @@ class _MockHandler(BaseHTTPRequestHandler):
 
     redirect_location = None
     expected_basic = None
-    webui_body = HYOAI_MARKER_BODY
+    webui_body = AI_BUDDY_MARKER_BODY
     webui_status = 200
 
     def log_message(self, fmt, *args):

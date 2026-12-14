@@ -11,7 +11,7 @@ against the staging origin and records results as structured data.
   webui     every 60 s   GET /, expect 401 + a Basic challenge
                          (the HyoAI WebUI is served but stays protected)
   webui_auth every 60 s  GET / with the stored Basic credentials (R54):
-                         expect 200 + the stable <title>HYOAI marker, so a
+                         expect 200 + the stable <title>AI-Buddy marker, so a
                          broken or missing WebUI behind a working auth gate
                          cannot stay unnoticed. The password is read from
                          the same protected file the backend uses and is
@@ -396,16 +396,16 @@ class Monitor:
         # R54: the unauthenticated webui check only proves the gate answers
         # 401; a broken or empty WebUI behind a working gate would stay
         # unnoticed. This check authenticates with the stored password and
-        # verifies that the real HyoAI page is delivered (200 + the stable
-        # <title>HYOAI marker). It never triggers an inference request.
+        # verifies that the real AI-Buddy page is delivered (200 + the stable
+        # <title>AI-Buddy marker). It never triggers an inference request.
         if not webui_auth:
             return "fail", {"reason": "config_error", "detail": "no webui auth file",
                             "status_code": None, "latency_ms": None}
         status, body, detail = self._request("GET", "/", basic=("monitor", webui_auth))
         if status == 200:
-            if b"<title>HYOAI" in body:
+            if b"<title>AI-Buddy" in body:
                 return "ok", detail
-            detail.update({"reason": "body_error", "detail": "no HyoAI <title> marker"})
+            detail.update({"reason": "body_error", "detail": "no AI-Buddy <title> marker"})
             return "fail", detail
         detail.setdefault("reason", "http_status")
         detail["detail"] = "expected 200 (authenticated WebUI)"
