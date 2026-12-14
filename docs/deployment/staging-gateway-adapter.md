@@ -594,6 +594,18 @@ blieb unberührt.
 - **Validiert (Neustart-Test):** `kill -9` → systemd startet neu (PID-Wechsel,
   `NRestarts` zählt), Port 8886 lauscht wieder.
 
+**Aktualisierungen nach Task 15c (dieser Abschnitt dokumentiert den 15c-Zustand):**
+
+- *Task 15d.2a/15d.2b:* dynamische KV-Budgetierung (`--budget-mode cap`,
+  `--max-tokens 4096` nur als statischer Fallback) — siehe `adapter/README.md`
+  Abschnitt 13.
+- *Task 15d.5b (R52):* Der Adapter bindet nicht mehr an `192.168.0.37:8886`,
+  sondern ausschließlich an die Backend-WireGuard-Adresse `10.78.0.10:8886`
+  (`--trusted-gateway 10.78.0.1`); Gateway-Upstream der Staging-Route ist
+  `http://10.78.0.10:8886`. Die direkte LAN-Erreichbarkeit ist aufgelöst.
+  Maßgebliche Gesamtdokumentation inkl. Adressplan, Firewall-Modell, Peer-
+  Verwaltung und Rollback: `docs/deployment/staging.md` § 9.
+
 ### 11.5 Statische HyoAI-Auslieferung auf Uberspace
 
 Das Staging-Backend (`staging/serve-staging.py`) liefert den gemeinsamen

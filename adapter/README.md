@@ -176,45 +176,35 @@ Das Gateway setzt interne Autorisierungs-Header:
 - **Keine Secrets:** Der Adapter logged nur Request-Zeilen, Principal, Status und
   Dauer — nie Header, Bodies oder Keys.
 
-### 5.1 Unverschlüsselte Gateway-Adapter-Strecke (R52, Task 15b)
+### 5.1 Unverschlüsselte Gateway-Adapter-Strecke (R52) — behoben in Task 15d.5b
 
-In der Staging-Konfiguration läuft die Strecke vom Gateway (Flint 2, Quelle
-`192.168.0.76`) zum Adapter (gpu25, `192.168.0.37:8886`) als **unverschlüsseltes
-HTTP über das LAN**. Daraus ergeben sich Risiken:
+**Historie (Task 15b/15c):** Die Strecke vom Gateway (Flint 2) zum Adapter
+(gpu25, `192.168.0.37:8886`) lief als **unverschlüsseltes HTTP über das LAN**.
+Risiken: Mitschneiden des `X-AI-Buddy-Gateway-Auth`-Secrets und Fälschen
+interner Header; da Flint 2 WAN LAN→WAN-Traffic auf `192.168.0.76` masqueradet
+(siehe `staging-gateway-adapter.md` §9.2), erschien ein Angreifer im Flint-2-LAN
+zusätzlich als vertrauenswürdige Quell-IP — in Kombination mit einem mitgelesenen
+Secret vollständige Identität.
 
-- **Sniffing des Shared Secrets:** Ein Angreifer auf der Strecke kann den
-  `X-AI-Buddy-Gateway-Auth`-Header mitlesen und sich damit gegenüber dem Adapter
-  als Gateway ausgeben.
-- **Manipulation interner Header:** Principal/Privileges könnten von einem
-  Angreifer auf der Strecke gefälscht oder verändert werden.
-- **Wechselwirkung mit der Masquerade:** Da Flint 2s WAN LAN→WAN-Traffic auf
-  `192.168.0.76` masqueradet (siehe `staging-gateway-adapter.md` §9.2), erscheint
-  ein Angreifer im Flint-2-LAN dem Adapter als vertrauenswürdige Gateway-Quelle —
-  in Kombination mit einem mitgelesenen Secret ermöglicht das vollständige Identität. Angreifer direkt
-  in `192.168.0.0/24` behalten ihre eigene Quell-IP und werden von der IP-Prüfung
-  auch mit Secret abgewiesen.
+**Aktueller Stand (Task 15d.5b, 2026-12-14 — R52 behoben):** Die Strecke läuft
+jetzt über das **WireGuard-Backend-Netz** (`10.78.0.0/24`, Hub Flint 2):
 
-**Aktuelle Gegenmaßnahmen:** Shared Secret (R45) als eigentliche Garantie,
-Quell-IP-Prüfung als erste Schicht, Adapter bindet nur an die LAN-IP (nicht
-`0.0.0.0`), keine WAN-Portfreigabe, Secret wird nie geloggt und nie weitergegeben.
+- Der Adapter bindet ausschließlich an die Backend- WireGuard-Adresse
+  `10.78.0.10:8886` und vertraut nur der Hub-Quelle `10.78.0.1`
+  (`--trusted-gateway 10.78.0.1`). Keine Bindung an die physische LAN-Adresse,
+  kein Fallback auf unverschlüsseltes LAN-HTTP: fehlt das WireGuard-Interface,
+  verweigert die `ExecStartPre`-Bedingung den Start (das Unit startet nicht
+  ungeschützt auf einer anderen Adresse).
+- Das Gateway-Upstream der Staging-Route ist `http://10.78.0.10:8886`
+  (Verschlüsselung auf Netzwerkebene; das HTTP-Schema bleibt intern korrekt).
+- Der Adapter ist über `192.168.0.37:8886` **nicht mehr** erreichbar;
+  reguläre LAN-/WLAN-Clients und Uberspace-Peers haben keinen direktiven
+  Zugang zum Adapter (verifiziert, siehe `docs/deployment/staging.md` § 9).
+- Das Shared Secret (R45) bleibt als zusätzliche Sicherheitsebene verpflichtend
+  (Quell-IP-Prüfung + Secret + verschlüsseltes Transportsegment).
 
-**Mögliche spätere Absicherungen (in Task 15b nicht umgesetzt):**
-
-1. **TLS zwischen Gateway und Adapter** (keine neue VPN-Infrastruktur):
-   Der Adapter erhält TLS-Terminierung (`ssl`-Modul, Zertifikat + Key), die
-   `ReverseProxy`-Konfiguration des Gateways zielt auf `https://`. Das verschlüsselt
-   die Strecke und verhindert das Abhören des Secrets — die am wenigsten aufwändige Option.
-2. **WireGuard für die Gateway-Adapter-Strecke:** Verschlüsselt und authentifiziert
-   die Strecke auf der Netzwerkebene. Erfordert jedoch ein neues WG-Segment
-   (Flint 2 ↔ gpu25) — **neue VPN-Infrastruktur** mit Betreiberfreigabe, ausdrücklich
-   nicht Bestandteil von Task 15b.
-3. **Netzwerk-Isolation / Host-Firewall:** Eine `ufw`-Regel auf gpu25, die `8886`
-   auf Quelle `192.168.0.76` beschränkt, blockiert sie direkte LAN-Angreifer (eigene
-   Quell-IP), aber **nicht** über Flint 2 gerouteten Traffic (Masquerade macht ihn
-   zu `192.168.0.76`). Nur eine teilweise Absicherung; erfordert Betreiberfreigabe.
-
-Task 15b setzt keine dieser Optionen um (keine neue VPN-Infrastruktur, keine
-Firewall-Änderung auf gpu25); sie bleiben Entscheidungen der Migrationsaufgabe.
+Vollständige Architektur, Adressplan, Firewall-Modell, Peer-Verwaltung und
+Betriebsanleitung: `docs/deployment/staging.md` § 9.
 
 ---
 

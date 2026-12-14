@@ -50,11 +50,16 @@ Produktion `ai.kombrink.page` weiterhin 200.
 ### gpu25 (KI-VM)
 - 22 (ssh), **5092** (parakeet), **8777** (assetfurnace — fremdes Projekt),
   **8888** (hyoai-serve, Produktion), **8889** (gewell, nur loopback), **8890** (strata)
-- **8886**: Staging-Adapter aus Task 15a (`192.168.0.37:8886`) — Prozess beendet, Port frei, kein Autostart
+- **8886**: Staging-Adapter (Task 15d.5b, 2026-12-14): bindet ausschließlich an
+  die Backend-WireGuard-Adresse `10.78.0.10:8886` (siehe § 9); die frühere
+  LAN-Bindung `192.168.0.37:8886` ist aufgelöst, Port im LAN nicht mehr erreichbar
 
 ### Flint 2 (Router)
 - 22 (dropbear), 53 (dnsmasq), 80/443 (nginx), 8080/8443 (uhttpd)
 - **9100**: Staging-Gateway (Task 15a/15b) — Bind `10.77.0.2:9100` (nur über den WireGuard-Tunnel erreichbar), Dienst gestoppt, kein Autostart
+- **51821/udp**: Backend-WireGuard-Listener (Task 15d.5b, siehe § 9) — nur für
+  den gpu25-Peer freigegeben (Firewall-Regel `Allow-Backend-WG`, Quelle
+  `192.168.0.37/32` fixiert); keine WAN-Portfreigabe, für das Internet nicht erreichbar
 
 ---
 
@@ -255,3 +260,256 @@ Die frühere Annahme „Gewell puffert die gesamte SSE-Antwort“ ist durch die
 Messungen aus Task 15d.3 korrigiert (inkrementelles Streaming nachgewiesen);
 B04 ist nicht mehr reproduzierbar (persönliche Abnahme erfolgreich, Ursache
 ungeklärt) — Details in `docs/backlog/staging-followups.md`.
+
+---
+
+## 9. Backend-Netzwerk: verschlüsselte Gateway-Adapter-Strecke (Task 15d.5b, R52)
+
+Seit 2026-12-14 läuft die Strecke Flint-2-Gateway → gpu25-Inferenzadapter
+nicht mehr über unverschlüsseltes LAN-HTTP (R52), sondern über ein dediziertes,
+dauerhaft erweiterbares **WireGuard-Backend-Netz** (Hub-and-Spoke). Betreiber-
+freigabe lag für dieses Netz ausdrücklich vor.
+
+### 9.1 Architektur (Hub-and-Spoke)
+
+```text
+Uberspace (diphda)
+    |
+    | WireGuard "uberspace" (bestehend, unverändert: 10.77.0.0/24)
+    |
+Flint 2  (Hub)
+    |  Go-Gateway (10.77.0.2:9100, unverändert)
+    |
+    | WireGuard-Backend-Netz "aibuddy_backend" (neu, 10.78.0.0/24, UDP 51821)
+    |
+    +-- gpu25 (10.78.0.10)          Inference-Adapter (8886) + Gewell (8889, loopback)
+    +-- 10.78.0.11 …               zukünftige Backend-VMs (nicht belegt, nicht an Dienste gekoppelt)
+```
+
+- Flint 2 ist zentraler Hub; jedes Backend hat ein **eigenes Schlüsselpaar**
+  und kennt ausschließlich den Hub (`AllowedIPs` auf die Hub-IP beschränkt).
+- **Keine** direkte Kommunikation zwischen Backend-Peers (Firewall-Forward REJECT
+  + `/32`-AllowedIPs + kein Forwarding-Eintrag für die Zone).
+- Keine zusätzlichen Userspace-Proxys, keine neuen Daemons, keine Anwendungs-
+  dependencies (native Kernel-WireGuard auf beiden Seiten).
+- Das bestehende Uberspace-WireGuard-Netz (10.77.0.0/24) bleibt unverändert.
+
+### 9.2 Adressplan
+
+| Adresse | Rolle |
+|---|---|
+| `10.78.0.0/24` | Backend-Netz (kein Überlapp mit 192.168.0.0/24, 192.168.8.0/24, 10.77.0.0/24) |
+| `10.78.0.1`   | Flint 2 (Hub/Gateway) |
+| `10.78.0.10`  | gpu25 (erster Backend-Peer: Adapter 8886) |
+| `10.78.0.11+` | reserviert für künftige Backends — **nicht** an Dienste koppeln, solange die VM nicht existiert |
+
+Adressierung koppelt an **Backend-VMs**, nicht an einzelne Dienste: mehrere
+Dienste auf derselben VM nutzen dieselbe Backend-IP mit unterschiedlichen Ports.
+Keine Default-Route über das Backend-Netz (beide Seiten: nur `AllowedIPs`-Routen
+bzw. verbundene Subnetzrouten).
+
+### 9.3 Beispielkonfigurationen (bereinigt — keine echten Schlüssel/Secrets)
+
+**Flint 2 (UCI, `/etc/config/network` + `/etc/config/firewall`):**
+
+```text
+# /etc/config/network — eigenes Interface, eigener Schluessel, eigener Port
+config interface 'aibuddy_backend'
+        option proto 'wireguard'
+        option private_key '<HUB-PRIVATE-KEY — nur auf dem Router, 0600>'
+        option addresses '10.78.0.1/24'
+        option mtu '1420'
+        option listen_port '51821'
+
+config wireguard_aibuddy_backend
+        option public_key '<PEER-PUBLIC-KEY>'
+        option allowed_ips '10.78.0.10/32'
+        option route_allowed_ips '1'
+        # kein endpoint_host/endpoint_port: der Hub lernt den Peer-Endpoint
+        # beim ersten Handshake; kein persistent_keepalive (kein NAT noetig)
+
+# /etc/config/firewall — eigene Zone, Default-Deny
+config zone
+        option name 'aibuddy'
+        option network 'aibuddy_backend'
+        option input 'REJECT'
+        option output 'ACCEPT'
+        option forward 'REJECT'
+        option masq '0'
+
+# Nur die benoetigten Verbindungen erlauben:
+config rule
+        option name 'Allow-Backend-WG'
+        option src 'wan'
+        option proto 'udp'
+        option src_ip '192.168.0.37'      # genau der erste Peer, /32-fixiert
+        option dest_port '51821'
+        option target 'ACCEPT'
+
+config rule
+        option name 'Allow-Backend-ICMP'  # Diagnose-Ping in die Zone (kein Admin-Dienst)
+        option src 'aibuddy'
+        option proto 'icmp'
+        option src_ip '10.78.0.0/24'
+        option target 'ACCEPT'
+```
+
+Hinweise: fw3-Zonennamen dürfen höchstens 11 Zeichen haben (`aibuddy`, nicht
+`aibuddy_backend`); die UCI-Sektion darf länger heißen. Es gibt **keine**
+Portfreigabe (Redirect) für 51821 und **kein** Masquerading im Backend-Netz.
+
+**Backend-VM (gpu25, `/etc/wireguard/aibuddy-backend.conf`, 0600 root):**
+
+```ini
+# AI-Buddy backend WireGuard peer. Hub: Flint 2 (10.78.0.1).
+# No default route: AllowedIPs is limited to the hub address only.
+[Interface]
+PrivateKey = <VM-PRIVATE-KEY — nur lokal erzeugt, 0600>
+Address = 10.78.0.10/24
+
+[Peer]
+PublicKey = <HUB-PUBLIC-KEY>
+Endpoint = 192.168.0.76:51821
+AllowedIPs = 10.78.0.1/32
+```
+
+Aktivierung: `wg-quick up aibuddy-backend` + `systemctl enable
+wg-quick@aibuddy-backend` (Boot-Autostart). Die physische LAN-Adresse und die
+Default-Route der VM bleiben unverändert (ens18).
+
+### 9.4 Firewall- und Vertrauensmodell
+
+- **Zone `aibuddy` (Flint 2):** input REJECT (keine Router-Admin-Dienste über
+  das Backend-Netz; SSH/HTTP/HTTPS von Peers verifiziert blockiert), output
+  ACCEPT (der Hub initiiert die Gateway→Adapter-Verbindungen), forward REJECT
+  (kein Forwarding zwischen Peers und in andere Zonen), kein Masquerade.
+- **Peer-Isolation** (Drei-Fach-Schutz): (1) Forward REJECT in der Zone,
+  (2) `AllowedIPs` jedes Peers auf /32 (der Hub routet nur zur Ziel-IP),
+  (3) kein Forwarding-Eintrag für die Zone — zusätzlich kann ein Peer über
+  seine auf die Hub-IP beschränkten `AllowedIPs` andere Peers nicht adressieren.
+- **Uberspace-Peers** erreichen die KI-Backends **nicht** unter Umgehung des
+  Go-Gateways: Forward aus der `uberspace`-Zone ist DROP, es gibt keinen
+  Forwarding-Eintrag uberspace→aibuddy, und auf Uberspace-Seite existiert
+  keine Route zu `10.78.0.0/24` (verifiziert: nicht erreichbar ohne Gateway).
+- **Kein WAN-Zugang:** keine Portfreigabe für 51821; die Eingangs-Regel `Allow-Backend-
+  WG` ist auf die Quell-IP des ersten Peers fixiert; WAN-Input bleibt DROP.
+- **Vertrauensgrenze App-Ebene unverändert:** Gateway-Secret (R45) +
+  Principal/Privileges bleiben verpflichtend — das Backend-Netz ist eine
+  zusätzliche Schicht (Transportverschlüsselung + echte Peer-Identität statt
+  masqueradeter LAN-IP), ersetzt aber keine App-Authentifizierung.
+- **gpu25-Host-Firewall:** bewusst **nicht** aktiviert (ufw bleibt inaktiv —
+  keine pauschale Aktivierung, die bestehende Dienste beeinträchtigen könnte);
+  Isolation entsteht über die Zone auf Flint 2 + Binden des Adapters nur an die
+  Backend-IP.
+
+### 9.5 Boot- und Service-Abhängigkeiten
+
+- **Flint 2:** Interface + Zone + Rules sind UCI-persistent (netifd/fw3
+  aktivieren sie beim Boot automatisch, wie alle anderen Interfaces).
+- **gpu25:** `wg-quick@aibuddy-backend` ist als System-Dienst enabled
+  (multi-user.target).
+- **Adapter (User-Unit):** kann nicht nach der System-Unit `wg-quick@…`
+  ordnen; stattdessen wartet eine befristete `ExecStartPre`-Bedingung (max.
+  30 s) auf die Backend-IP. Fehlt sie, **verweigert** der Adapter den Start —
+  ein ungeschützter Start auf einer anderen Adresse ist ausgeschlossen
+  (`Restart=always` versucht es alle 5 s erneut, bis die IP da ist).
+- **Gateway:** nutzt ausschließlich die konfigurierte Backend-IP; ist die VM
+  nicht verfügbar, schlägt der Backend-Zugriff kontrolliert fehl (Upstream-
+  Fehler an den Client) — **kein** automatischer Rückfall auf unverschlüsselte
+  LAN-Verbindungen (nur ein Upstream konfiguriert, keine Fallback-Route).
+- **WoL/VM-Lebenszyklus:** kompatibel — wenn die VM offline ist, ist der Tunnel
+  down (kontrollierter Fehler); beim Boot startet `wg-quick@` automatisch und
+  der Adapter wartet auf die IP. Die WoL-Infrastruktur selbst wurde nicht
+  verändert.
+
+### 9.6 Weiteren Backend-Peer hinzufügen
+
+1. Auf der neuen VM: eigenes Schlüsselpaar erzeugen
+   (`wg genkey` / `wg pubkey`), `PrivateKey` in `0600`-Datei, `Address =
+   10.78.0.<n>/24` (freie Adresse aus 9.2), `[Peer]` = Hub-Public-Key,
+   `Endpoint = 192.168.0.76:51821`, `AllowedIPs = 10.78.0.1/32`.
+2. `wg-quick up <interface>` + `systemctl enable wg-quick@<interface>`.
+3. Auf Flint 2: neuen `wireguard_aibuddy_backend`-Peer-Sektor mit
+   `public_key` + `allowed_ips '10.78.0.<n>/32'` + `route_allowed_ips '1'`
+   anlegen, `uci commit`, `ifup aibuddy_backend` (bzw. `service network
+   reload`).
+4. Falls der Peer **vom WAN aus** initiiert (nicht der Fall im Heim-LAN):
+   zusätzliche `Allow-Backend-WG`-Regel mit dessen Quell-IP — sonst entfällt
+   dieser Schritt (der Hub initiiert Verbindungen zum Peer über den bekannten
+   Endpoint).
+5. Verifikation: `wg show aibuddy_backend` (Handshake), Ping, Dienst-Test.
+
+### 9.7 Backend-Peer entfernen
+
+1. Auf Flint 2: Peer-Sektor löschen (`uci delete network.<iface>_peer_<n>`),
+   `uci commit`, `service network reload` — der Hub sendet dann nichts mehr an
+   den Peer; bestehende Flows laufen aus.
+2. Firewall-Regel `Allow-Backend-WG` bei Bedarf auf die verbleibenden Peers
+   begrenzen (aktuell: gpu25 `/32`).
+3. Auf der VM: `wg-quick down` + `systemctl disable wg-quick@<interface>`,
+   `/etc/wireguard/<interface>.conf` entfernen (Schlüssel vernichten oder
+   sicher archivieren).
+4. IP aus dem Adressplan frei geben (9.2 aktualisieren).
+
+### 9.8 Schlüsselrotation
+
+1. Neues Schlüsselpaar auf der VM erzeugen (9.6 Schritt 1).
+2. Flint 2: `public_key` des Peer-Sektors durch den neuen Public Key ersetzen,
+   `uci commit`, `service network reload`.
+3. VM: neue `PrivateKey` in die `0600`-Conf schreiben, `wg-quick down/up`.
+4. Hub-Keys rotieren (seltener): neuen Private Key auf Flint 2 erzeugen, UCI
+   `private_key` ersetzen, `ifdown/ifup aibuddy_backend`, **danach auf allen
+   Peers** den neuen Hub-Public Key eintragen und `wg-quick down/up`.
+5. Verifikation: Handshake auf beiden Seiten, Funktionstest des Diensts.
+   Private Schlüssel verlassen nie ihren Host und landen nie im Repo.
+
+### 9.9 Diagnose und Rollback
+
+**Diagnose:**
+- `wg show aibuddy_backend` (Flint 2) / `sudo wg show aibuddy-backend` (gpu25):
+  `latest handshake` muss frisch sein, `transfer` muss steigen.
+- Ping: Hub→Peer und Peer→Hub (ICMP ist für die Zone freigegeben).
+- Adapter: `journalctl --user -u ai-buddy-adapter.service` (Start-Weigerung bei
+  fehlender WG-IP steht im Journal), `ss -tlnp | grep 8886` (nur 10.78.0.10).
+- Kette: `curl` gegen `https://ai-dev.kombrink.page/llm/...` mit Staging-Key.
+
+**Rollback (nur Staging; Produktion bleibt unberührt):**
+1. Gateway-Upstream zurückstellen: `sed -i
+   "s|http://10.78.0.10:8886|http://192.168.0.37:8886|"
+   /etc/ai-buddy-gateway/config.json` (oder Backup
+   `/root/backups-aibuddy-20261214/gateway-config.json.pre-r52` zurückspielen),
+   `service ai-buddy-gateway restart`.
+2. Adapter-Unit zurückstellen: Backup
+   `~/.config/systemd/user/ai-buddy-adapter.service.pre-r52-20261214`
+   (Bind `192.168.0.37:8886`, `--trusted-gateway 192.168.0.76`, ohne
+   ExecStartPre-Gate) restoring, `systemctl --user daemon-reload`, Restart.
+3. Betroffene Staging-Dienste kontrolliert neu starten (Gateway + Adapter).
+4. Neues Backend-Interface und ausschließlich dessen zusätzliche Firewall-
+   Regeln deaktivieren: `ifdown aibuddy_backend`, Zonen-/Regel-Sektionen
+   entfernen (`uci delete`), `uci commit`, Firewall-Reload. **Kein**
+   Zurückspielen globaler Netzwerk-/Firewall-Konfigurationen.
+5. Produktion und Staging erneut überprüfen (Monitor + Smoke-Chat).
+
+### 9.10 Verifikation (Task 15d.5b, 2026-12-14)
+
+- Handshake beidseitig, bidirektionale Erreichbarkeit (Ping 0 % Loss),
+  korrekte Routingtabellen, **keine** Default-Route über das Backend-Netz.
+- Zugriffsschutz: ohne Secret → 401 `gateway secret missing`; falsches Secret →
+  401 `gateway secret invalid`; gültiges Secret + Principal + Privilege → 200.
+- `192.168.0.37:8886` nicht mehr erreichbar (LAN/WLAN-Client verifiziert);
+  Uberspace ohne Gateway nicht erreichbar; Router-Admin-Dienste (22/80/443)
+  für Peers blockiert; Peer-Isolation regelbasiert bestätigt.
+- Bestehender Uberspace-Tunnel und alle SSH-/Management-Verbindungen intakt;
+  Produktionsmonitor durchgehend ok.
+- Staging-E2E über die öffentliche Kette: WebUI (authentifiziert 200),
+  /models, /props (n_ctx 105216), Chat, SSE, dynamisches KV-Budget
+  (`x-adapter-max-tokens` injiziert), parallele Requests, Cancellation
+  (Adapter loggt `client cancelled`, Folge-Request 200).
+- Performance: RTT Hub↔Peer ≈ 8–10 ms (0 % Loss), 50 MiB TCP-Test ≈ 71 Mbit/s
+  (Limit: Test-Listener, nicht WG), Router-CPU-Last 0.00, realer SSE-Chat ohne
+ messbare Zusatzlatenz. Keine MTU/TCP-Optimierungen nötig (kein Messbefund
+  dafür).
+
+**R52 ist damit als behoben dokumentiert** ( verschlüsselte Strecke +
+Ausschluss des direkten LAN-Zugriffs verifiziert); der Backlog-Eintrag in
+`docs/backlog/staging-followups.md` § 2 ist entsprechend aktualisiert.

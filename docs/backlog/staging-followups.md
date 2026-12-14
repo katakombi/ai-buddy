@@ -25,10 +25,18 @@ Ergebnisse aus Task 15d.3 (B04-Diagnose) und Task 15d.4 (Review-Befunde).
 
 ## 2. LAN-Verschlüsselung Gateway ↔ Adapter
 
-- **Ist-Zustand:** Die Strecke Flint-2-Gateway → gpu25-Adapter
-  (`192.168.0.37:8886`) läuft als unverschlüsseltes HTTP über das LAN. Der
-  Shared Secret (R45) authentifiziert die Anfrage, ist aber auf dem LAN mitlesbar.
-  Aktuelle Gegenmaßnahmen: Shared Secret, Quell-IP-Prüfung
+**Status (2026-12-14, Task 15d.5b): BEHOBEN.** Die Strecke läuft seit dem
+WireGuard-Backend-Netz (`10.78.0.0/24`, Hub Flint 2) verschlüsselt; der Adapter
+bindet ausschließlich an `10.78.0.10:8886` (vertrauenswürdiges Gateway
+`10.78.0.1`), die direkte LAN-Erreichbarkeit (`192.168.0.37:8886`) ist
+aufgelöst und verifiziert. Betrieb, Adressplan, Peer-Verwaltung und
+Schlüsselrotation: `docs/deployment/staging.md` § 9. Die folgende Bewertung
+(dokumentiert den Zustand vor der Behebung) bleibt als Historie erhalten.
+
+- **Ist-Zustand (vor Task 15d.5b):** Die Strecke Flint-2-Gateway → gpu25-Adapter
+  (`192.168.0.37:8886`) lief als unverschlüsseltes HTTP über das LAN. Der
+  Shared Secret (R45) authentifiziert die Anfrage, war aber auf dem LAN
+  mitlesbar. Aktuelle Gegenmaßnahmen: Shared Secret, Quell-IP-Prüfung
   (`--trusted-gateway 192.168.0.76`), LAN-only-Bind, keine WAN-Freigabe.
 - **Möglich (später):** TLS am Adapter (selbstcontained, empfohlen), WireGuard für
   die Strecke (Betreiberfreigabe nötig, bewusst nicht in Task 15b), ufw-Isolation
@@ -74,14 +82,16 @@ Ergebnisse aus Task 15d.3 (B04-Diagnose) und Task 15d.4 (Review-Befunde).
      bestehenden diphda-Tunnel, stellt die Quell-IP-Vertrauen über die WG-Peer-
      Identität wieder her). Aufwand mittel; großer Sicherheitsgewinn; TLS mit
      Zertifikatsrotation, WireGuard mit seltener Key-Rotation.
-  Empfehlung (nicht umgesetzt): Option 3 mit WireGuard als musterfreundlichste
-  Variante; Entscheidung beim Betreiber.
-- **Migrationsauswirkung:** Für Task 16a (Produktionsumschaltung auf die
-  Gateway/Adapter-Architektur) würde derselbe unverschlüsselte Pfad für
-  Produktionsdaten gelten. **R52 ist damit ein möglicher Migrationsblocker für
-  Task 16a** — es wird hier ausdrücklich gekennzeichnet und eine gesonderte
-  Betreiberentscheidung abgewartet. Keine Firewall-, VLAN-, WireGuard-, TLS-,
-  Routing- oder Infrastrukturänderung vorgenommen.
+  Empfehlung: Option 3 mit WireGuard als musterfreundlichste Variante —
+  **umgesetzt in Task 15d.5b** (Betreiberfreigabe liegt vor); Verifikation,
+  Betriebsanleitung und Rollback in `docs/deployment/staging.md` § 9.
+- **Migrationsauswirkung (Aufhebung):** Der mögliche Migrationsblocker für
+  Task 16a ist durch das Backend-Netz entfallen — verschlüsselte Strecke und
+  Ausschluss des direkten LAN-Zugriffs sind verifiziert. Bei der
+  Produktionsumschaltung (Task 16a) kann das Backend-Netz für
+  Produktions-Backends wiederverwendet werden (weitere Peers nach § 9.6);
+  die Produktionsumschaltung selbst bleibt eine gesonderte Betreiber-
+  entscheidung.
 
 ## 3. Vertrauenswürdige Client-IP-Weiterleitung von Uberspace
 
