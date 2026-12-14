@@ -692,3 +692,19 @@ nur die vorher gesendete Fehlerantwort; `R79FramingTests` deckt 15 Framing-
 Fälle ab (jeweils mit tatsächlichem Status, Verbindungsende und ausbleibender
 Upstream-Weiterleitung). Pre-Fix-Nachweis bei 351c1fe: 11 von 17
 neuen/aktualisierten Tests schlagen vor den Korrekturen fehl.
+
+## 16. Task 15d.5c: Firewall-Interface-Isolation (R81)
+
+TCP 8886 ist auf gpu25 zusätzlich firewall-seitig isoliert (Defense in
+Depth): die nftables-Tabelle `aibuddy_isolation` (System-Unit
+`aibuddy-isolation.service`, persistente Boot-Aktivierung) lässt Requests
+auf den Adapter nur über das Backend-WireGuard-Interface
+`aibuddy-backend` von der Gateway-Adresse `10.78.0.1` zu; Loopback bleibt
+für lokale Health-Checks erlaubt. Das `ExecStartPre`-Gate der Adapter-Unit
+wartet zuzüglich auf den Isolation-Marker `/run/aibuddy-isolation.active`
+(exakter `10.78.0.10/24`-Vergleich, R82): fehlt der Marker, startet der
+Adapter nicht (Fail-Closed, kein schutzloser Betrieb). Die
+Applikations-Prüfungen (Gateway-Secret, vertrauenswürdige Quell-IP) bleiben
+unverändert bestehen. Zugriffsschutz-Tests, Rollback und der Task-16b-Plan
+für die spätere Produktionshärtung: `docs/deployment/staging.md` §§ 9.11
+und 10.

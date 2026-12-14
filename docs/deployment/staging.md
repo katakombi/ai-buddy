@@ -52,11 +52,14 @@ Produktion `ai.kombrink.page` weiterhin 200.
   **8888** (hyoai-serve, Produktion), **8889** (gewell, nur loopback), **8890** (strata)
 - **8886**: Staging-Adapter (Task 15d.5b, 2026-12-14): bindet ausschließlich an
   die Backend-WireGuard-Adresse `10.78.0.10:8886` (siehe § 9); die frühere
-  LAN-Bindung `192.168.0.37:8886` ist aufgelöst, Port im LAN nicht mehr erreichbar
+  LAN-Bindung `192.168.0.37:8886` ist aufgelöst, Port im LAN nicht mehr
+  erreichbar. Zusätzlich firewall-seitig isoliert (Task 15d.5c, R81): TCP 8886
+  ist nur über `aibuddy-backend` von `10.78.0.1` erreichbar (nft-Tabelle
+  `aibuddy_isolation`, System-Unit `aibuddy-isolation.service`, siehe § 9.11)
 
 ### Flint 2 (Router)
 - 22 (dropbear), 53 (dnsmasq), 80/443 (nginx), 8080/8443 (uhttpd)
-- **9100**: Staging-Gateway (Task 15a/15b) — Bind `10.77.0.2:9100` (nur über den WireGuard-Tunnel erreichbar), Dienst gestoppt, kein Autostart
+- **9100**: Staging-Gateway (Task 15a/15b) — Bind `10.77.0.2:9100` (nur über den Uberspace-WireGuard-Tunnel `uberspace` erreichbar), Dienst aktiv, Autostart aktiviert (`/etc/rc.d/S99ai-buddy-gateway`); Upstream `/llm` → `http://10.78.0.10:8886` (Backend-Netz, Task 15d.5b)
 - **51821/udp**: Backend-WireGuard-Listener (Task 15d.5b, siehe § 9) — nur für
   den gpu25-Peer freigegeben (Firewall-Regel `Allow-Backend-WG`, Quelle
   `192.168.0.37/32` fixiert); keine WAN-Portfreigabe, für das Internet nicht erreichbar
@@ -68,8 +71,8 @@ Produktion `ai.kombrink.page` weiterhin 200.
 | Komponente | Produktion | Staging | Status |
 |---|---|---|---|
 | Uberspace HTTP-Backend | bestehend (`ai.kombrink.page → 8888`) | **8887** (`ai-dev.kombrink.page`) | 8887 aktiv seit 2026-12-12 |
-| Flint 2 Gateway | nicht vorhanden | **9100** | Staging-Instanz (Task 15a/15b): `10.77.0.2:9100` (WG-Bind), Dienst gestoppt, kein Autostart |
-| KI-VM Inferenz-Adapter | bestehender Proxy (`gpu25:8888`) | **8886** | Mehrhost-Kette validiert (Task 15a): `192.168.0.37:8886`, vertrauenswürdiges Gateway `192.168.0.76`; Prozess beendet, kein Autostart |
+| Flint 2 Gateway | nicht vorhanden | **9100** | Staging-Instanz aktiv (Task 15a/15b): `10.77.0.2:9100` (WG-Bind), Dienst läuft, Autostart aktiviert; Upstream `http://10.78.0.10:8886` (Task 15d.5b) |
+| KI-VM Inferenz-Adapter | bestehender Proxy (`gpu25:8888`) | **8886** | Aktiv als User-Unit mit Autostart (Lingering): `10.78.0.10:8886`, vertrauenswürdiges Gateway `10.78.0.1`; firewall-seitig isoliert (Task 15d.5b/15d.5c, siehe § 9) |
 | Gewell | 8889 (loopback) | später gemeinsam genutzt | unverändert |
 | Transport | autossh (gpu25 → diphda) | WireGuard (Task 15b) | WG-Tunnel + additiver Weiterleitung `18889 → 10.77.0.2:9100` aktiv (Task 15b) |
 
@@ -506,10 +509,134 @@ Default-Route der VM bleiben unverändert (ens18).
   (`x-adapter-max-tokens` injiziert), parallele Requests, Cancellation
   (Adapter loggt `client cancelled`, Folge-Request 200).
 - Performance: RTT Hub↔Peer ≈ 8–10 ms (0 % Loss), 50 MiB TCP-Test ≈ 71 Mbit/s
-  (Limit: Test-Listener, nicht WG), Router-CPU-Last 0.00, realer SSE-Chat ohne
- messbare Zusatzlatenz. Keine MTU/TCP-Optimierungen nötig (kein Messbefund
-  dafür).
+  (Setup: temporärer Test-Listener auf einer nicht-öffentlichen Adresse,
+  Übertragung über das Backend-Netz; die Engstelle wurde nicht isoliert — ob
+  Listener, WG-Verschlüsselung oder Pfad begrenzt, ist offen), Router-CPU-Last
+  0.00, realer SSE-Chat ohne messbare Zusatzlatenz. Keine MTU/TCP-
+  Optimierungen nötig (kein Messbefund dafür).
 
-**R52 ist damit als behoben dokumentiert** ( verschlüsselte Strecke +
+**R52 ist damit als behoben dokumentiert** (verschlüsselte Strecke +
 Ausschluss des direkten LAN-Zugriffs verifiziert); der Backlog-Eintrag in
 `docs/backlog/staging-followups.md` § 2 ist entsprechend aktualisiert.
+
+### 9.11 Interface-Isolation des Adapters (Task 15d.5c, R81, 2026-12-14)
+
+Die Bind-Adresse allein (10.78.0.10) garantiert nicht, dass Pakete
+ausschließlich über das Backend-Interface angenommen werden. TCP 8886 ist
+deshalb zusätzlich firewall-seitig isoliert (Defense in Depth; das
+Gateway-Secret und die Quell-IP-Prüfung bleiben weiterhin wirksam).
+
+**Umsetzung (minimal, gezielt, kein globales Default-Deny):**
+
+- nftables-Tabelle `inet aibuddy_isolation` (`/etc/aibuddy-isolation.nft`),
+  Hook `input` mit Priorität `filter - 10`, drei Regeln:
+  1. `iifname "lo" accept` — lokale Health-Checks und Administration auf
+     gpu25 bleiben möglich (Loopback ist inhärent vertrauenswürdig);
+  2. `tcp dport 8886 iifname != "aibuddy-backend" drop` — Pakete auf 8886,
+     die über ein anderes Interface (z. B. ens18) eintreffen, werden verworfen;
+  3. `tcp dport 8886 ip saddr != 10.78.0.1 drop` — über das Backend-Interface
+     ist nur das Gateway-Hub erlaubt.
+  Alle anderen Ports und Dienste bleiben unberührt; das Ruleset enthält
+  sonst keine Einträge (gpu25 hatte vorher keine aktive Host-Firewall, ufw
+  bleibt inactive).
+- System-Unit `aibuddy-isolation.service` (oneshot, `RemainAfterExit=yes`),
+  angewendet über `/usr/local/sbin/aibuddy-isolation-apply` (idempotent —
+  ausschließlich die dedizierte Tabelle wird neu erstellt). **Boot-Persistenz:**
+  enabled (Symlink `multi-user.target.wants`); nur konfigurationsgeprüft
+  (kein Reboot, wie beauftragt). WoL bleibt kompatibel (UDP-Broadcast, kein
+  TCP-8886-Traffic).
+- **Fail-Closed-Startgate:** Die Unit legt nach erfolgreicher Regel-Aktivierung
+  den Marker `/run/aibuddy-isolation.active` an. Das `ExecStartPre` des
+  Adapters (User-Unit — kann das nft-Ruleset ohne root nicht lesen) wartet
+  bis zu 30 s auf die exakte Adresse `10.78.0.10/24` UND den Marker; fehlt
+  einer der beiden Werte, startet der Adapter nicht (kein schutzloser Start),
+  `Restart=always` versucht es erneut. Live verifiziert: mit gestoppter
+  Isolation-Unit (Marker entfernt) scheitert der Startversuch nach ~31 s,
+  Listener-Zahl auf 8886 = 0; nach Wiederherstellung active + healthz 200.
+
+**Zugriffsschutz-Tests (2026-12-14):**
+
+- Gateway-Pfad (Flint 2 → 10.78.0.10:8886 über `aibuddy-backend`): gültiges
+  Secret → 200; ohne Header → 401 `gateway secret missing`; falsches Secret →
+  401 — die Prüfungen auf Applikationsebene sind unverändert.
+- Öffentliche Kette (diphda → ai-dev.kombrink.page): ohne Key → 401, mit Key
+  → 200; Staging-Monitor 5/5 ok, Produktions-Monitor 3/3 ok.
+- Direkter physischer Zugriff: `192.168.0.37:8886` bleibt unerreichbar
+  (Bindung und Firewall). Der direkte Zugriff auf die WG-Zieladresse über ein
+  nicht-Backend-Interface ist mit einem kontrollierten Test bewiesen
+  (Netzwerk-Namespace mit expliziter Route nach 10.78.0.10, tcpdump am
+  veth-Interface: drei SYNs treffen ein, null SYN-ACKs — Verlust im
+  Input-Pfad; alle Testressourcen danach vollständig entfernt).
+- Intranet-Testendpunkte vor/nach identisch (von Latitude 192.168.8.217):
+  22 (SSH) offen, 8888 (Produktionsproxy) 200, 8890 (strata) 200,
+  5092 (parakeet) 404, 8777 (assetfurnace) 401 — nichts neu exponiert,
+  nichts geschlossen.
+
+**Rollback (gezielt):** `systemctl disable --now aibuddy-isolation.service`
+entfernt Tabelle und Marker (`ExecStop` der Unit; andere Regeln bleiben
+unberührt — es gibt keine). Da der Adapter ohne Marker nicht (neu) startet,
+läuft er nach einem Rule-Entfernen nur noch weiter, wenn er bereits aktiv
+war; für einen vollständigen Stopp zusätzlich
+`systemctl --user stop ai-buddy-adapter.service`. Dateien:
+`/etc/aibuddy-isolation.nft`, `/usr/local/sbin/aibuddy-isolation-apply`,
+`/etc/systemd/system/aibuddy-isolation.service` (alle entfernbar).
+
+### 9.12 Schlüsselrotation des Uberspace-Tunnels (Task 15d.5c, R80b, 2026-12-14)
+
+Der private Schlüssel der bestehenden Uberspace-WireGuard-Schnittstelle auf
+Flint 2 war bei einer Bestandsaufnahme in einer Tool-Ausgabe durchgesickert
+(der Schlüssel gilt damit als kompromittiert) und wurde rotiert. Der private
+Schlüssel des Backend-Netzes war bereits in Task 15d.5b rotiert und wurde
+hier nicht erneut angefasst.
+
+- **Vorgehen:** neues Schlüsselpaar host-lokal auf Flint 2 erzeugt; der neue
+  öffentliche Schlüssel wurde in der `[Peer]`-Sektion von diphdas
+  `wireproxy.conf` ersetzt; Aktivierung in einem engem Fenster
+  (`ifdown`/`ifup uberspace` auf Flint 2, danach manueller wireproxy-Neustart
+  auf diphda — wireproxy hat keinen Watchdog). Adresse, MTU, Routing,
+  Port-Mapping (45600) und Keepalive blieben unverändert; das Backend-Netz
+  und der Produktions-autossh-Tunnel wurden nicht angefasst.
+- **Verifikation:** neuer Handshake beidseitig, Transfer fließt,
+  Staging-Kette vollständig funktionsfähig (Monitor 5/5), Backend-Netz und
+  Produktion unverändert, SSH/Management intakt.
+- **Unterbrechung:** die Staging-Transport-Schicht war rund 45 Sekunden
+  unterbrochen (21:23:52–21:24:36 UTC+1); das war für die Rotation
+  freigegeben und akzeptabel.
+- **Alte Schlüssel:** der kompromittierte alte private Schlüssel ist aus allen
+  aktiven Konfigurationen entfernt; das Rotations-Backup (inklusive der
+  redundanten Kopie des neuen privaten Schlüssels) wurde am Ende des Auftrags
+  gelöscht, und auch der ältere Netzwerk-Backup-Abzug aus Task 15d.5b trägt
+  den alten Schlüssel nicht mehr (Wert durch `REDACTED-COMPROMISED` ersetzt).
+  Der alte öffentliche Schlüssel (`aF0Xk8A5…`) ist kein gültiger Peer mehr;
+  der neue öffentliche Schlüssel steht nur in den Konfigurationen beider
+  Seiten (hier nicht abgedruckt — prüfbar per `wg show` auf Flint 2 bzw.
+  diphdas `wireproxy.conf`).
+
+## 10. Übergangsarchitektur und geplante Härtung nach der Produktionsmigration (Task 16b — Planung, nicht implementiert)
+
+**Aktueller Zustand (Übergangsarchitektur):** Der neue Produktionspfad läuft
+bereits vollständig über das Go-Gateway und das verschlüsselte Backend-Netz
+(10.78.0.0/24) mit der Interface-Isolation für Port 8886 (R81, § 9.11).
+Bestehender administrativer Intranet-Testzugriff auf gpu25 (SSH, 8888, 8890,
+5092, 8777) wird bewusst beibehalten, bis die Migration abgeschlossen ist;
+der alte Produktionsproxy (gpu25:8888 über autossh/diphda) bleibt unverändert.
+
+**Geplante Maßnahmen für Task 16b (nach erfolgreichem Produktions-Switch) —
+hier nur dokumentiert, in Task 15d.5c nicht umgesetzt:**
+
+1. Alten Produktionsproxy und nicht mehr benötigte Tunnel (autossh) entfernen,
+   sobald der Produktionspfad vollständig über Gateway + Backend-Netz läuft.
+2. Direkte Produktions-Inferenz-Endpunkte inventarisieren und schließen;
+   Produktions-Inferenz-Engines auf Loopback oder explizit benötigte
+   geschützte Interfaces binden.
+3. Für administrativen Zugriff SSH-Port-Forwarding bevorzugen (keine
+   dauerhaft lauschenden LAN-Listener für Administration).
+4. Restriktive Produktions-Firewall aufsetzen (Muster der gezielten Regeln
+   aus § 9.11 als Vorlage; ein globales Default-Deny nur bei expliziter
+   Entscheidung).
+5. Entwicklungszugriff auf eine separate Dev-Maschine/VM verlegen.
+
+Die finale Produktionshärtung muss abgeschlossen sein, bevor AI-Buddy für
+externe Nutzer geöffnet wird. Nicht Bestandteil von Task 15d.5c: kein
+Produktions-Switch, keine Änderungen am Produktionsproxy, autossh-Tunnel,
+gewell/strata-Konfigurationen, Proxmox oder WoL-Infrastruktur.

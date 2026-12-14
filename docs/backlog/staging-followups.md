@@ -152,14 +152,14 @@ Schlüsselrotation: `docs/deployment/staging.md` § 9. Die folgende Bewertung
   Buffering-, Kompressions- oder SSE-Pacing-Änderungen (Auftragsbindung
   Task 15d.4 Abschnitt 6).
 
-## 6. Befund-Status (B01–B04, R52, R54–R79)
+## 6. Befund-Status (B01–B04, R52, R54–R82)
 
 | Befund | Status |
 |---|---|
 | B01 (Keep-Alive-Desync bei frühen Adapter-Fehlern, u. a. POST /tokenize) | **behoben** (Commit e01b8b2, Task 15d); R58/R59/R60 (Task 15d.4) härten die Fehlerpfade zusätzlich ab |
 | B03 (Staging-Ausgabe deckelte bei 2048 Tokens) | **behoben** — dynamische KV-Budgetierung aktiv (595e8e0 Service-Parameter, 3837d82 Modul, 2991df6 Review-Korrekturen, 15d.4 R74–R77) |
 | B04 (periodische Streaming-Unterbrechungen) | **nicht mehr reproduzierbar**, persönliche Abnahme erfolgreich, Ursache ungeklärt (Abschnitt 5) |
-| R54 (authentifizierter WebUI-Monitor) | **behoben** (Task 15d.4): Check `webui_auth` (200 + `<title>HYOAI`-Merkmal) neben dem 401-Check; Passwort nur aus der 0600-Datei, nie im Log/Repo/Args |
+| R54 (authentifizierter WebUI-Monitor) | **behoben** (Task 15d.4): Check `webui_auth` (200 + `<title>`-Merkmal) neben dem 401-Check; Passwort nur aus der 0600-Datei, nie im Log/Repo/Args. Merkmal in Task 15d.5c vom `<title>HYOAI`- auf `<title>AI-Buddy`-Marker aktualisiert (Regression durch den Title-Wechsel, Commit 4d7b854) |
 | R55 (Credential-Leak bei Redirects) | **behoben** (Task 15d.4): origin-sichere Redirect-Handler (Schema/Host/effektiver Port) in beiden Monitoren; Staging live, Produktions-Monitor-Code vorbereitet und getestet, Deployment/Neustart ohne gesonderte Freigabe nicht |
 | R58 (blockierendes Body-Drain) | **behoben** (Task 15d.4): Fehlerantwort zuerst, Drain begrenzt (65536 Bytes / 1,0 s), Verbindung immer schließen |
 | R59 (schwacher B01-Regressionstest) | **behoben** (Task 15d.4): Test prüft jetzt Status, Fehler-Body, Connection: close, exakt eine Antwort und Folge-Request auf neuer Verbindung |
@@ -171,6 +171,10 @@ Schlüsselrotation: `docs/deployment/staging.md` § 9. Die folgende Bewertung
 | R52 (LAN-Vertrauensgrenze) | **behoben** (Task 15d.5b): WireGuard-Backend-Netz 10.78.0.0/24 (Hub Flint 2, Peer gpu25); Adapter bindet ausschließlich 10.78.0.10:8886, direkte LAN-Erreichbarkeit aufgelöst und verifiziert (Abschnitt 2, `docs/deployment/staging.md` § 9) |
 | R78 (Drain ohne echte Gesamt-Deadline) | **behoben** (Task 15d.5a): `_drain_request_bounded` liest jetzt per `read1()` mit vor jeder Runde aus der monotonen Deadline neu berechneten Socket-Timeouts; langsam tropfende Clients können die 1,0-s-Gesamtdeadline nicht mehr überschreiten (`adapter/README.md` Abschnitt 15) |
 | R79 (unklare Content-Length-Validierung) | **behoben** (Task 15d.5a): zentrale, eindeutige Framing-Validierung vor jeder Verarbeitung — negative/wertende/leere/nichtnumerische/kommagetrennte/mehrfache Content-Length-Header und Transfer-Encoding (auch in Kombination) werden mit 400 abgelehnt (kein Drain, Verbindung close, keine Weiterleitung); extrem große Zahlen kontrolliert als oversized (413) ohne unbeschränkte Integer-Konvertierung; gültige Größen über dem Limit weiterhin 413 (`adapter/README.md` Abschnitt 15) |
+| R80a (vertrauliche Konfigurationen) | **behoben** (Task 15d.5c): verbindliche Schutzregeln in `AGENTS.md` (keine privaten Schlüssel/API-Keys/Passwörter/Gateway-Secrets in Tool-Ausgaben, Logs, Reports oder Repo-Dateien; kritische Befehle namentlich gelistet) — Commit 17429d6 |
+| R80b (kompromittierter Uberspace-Tunnel-Schlüssel) | **behoben** (Task 15d.5c): neues Schlüsselpaar auf Flint 2 erzeugt, diphdas wireproxy-Peer-Key ersetzt, enges Aktivierungsfenster (~45 s Staging-Unterbrechung, freigegeben); alter öffentlicher Schlüssel ist kein Peer mehr; keine Schlüsselwerte in dieser Doku (`docs/deployment/staging.md` § 9.12) |
+| R81 (Interface-Isolation gpu25) | **behoben** (Task 15d.5c): nftables-Tabelle `aibuddy_isolation` lässt TCP 8886 nur über `aibuddy-backend` von `10.78.0.1` zu (plus Loopback-Ausnahme); persistente System-Unit `aibuddy-isolation.service` mit Marker-File; Adapter-Startgate fail-closed (kein schutzloser Start); Zugriffsschutz-Tests bestanden (`docs/deployment/staging.md` § 9.11) |
+| R82 (kleine Korrekturen) | **behoben** (Task 15d.5c): exakter `10.78.0.10/24`-Vergleich im ExecStartPre-Gate; veraltete Port-Inventur-Fakten (Gateway/Adapter: laufend, Autostart, Upstream `10.78.0.10:8886`) in `docs/deployment/staging.md` §§ 2–3 korrigiert; 71-Mbit/s-Aussage ohne unbelegte Limitierungs-Annahme dokumentiert; Flaky-Test `test_slow_body_does_not_delay_error_response` bestätigt als in Task 15d.5a bereits behoben |
 
 ## 7. Weiterhin offene Backlog-Punkte (bewusst nicht umgesetzt)
 

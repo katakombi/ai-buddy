@@ -605,6 +605,12 @@ blieb unberührt.
   `http://10.78.0.10:8886`. Die direkte LAN-Erreichbarkeit ist aufgelöst.
   Maßgebliche Gesamtdokumentation inkl. Adressplan, Firewall-Modell, Peer-
   Verwaltung und Rollback: `docs/deployment/staging.md` § 9.
+- *Task 15d.5c (R81):* TCP 8886 ist zusätzlich firewall-seitig isoliert
+  (nftables-Tabelle `aibuddy_isolation`, System-Unit
+  `aibuddy-isolation.service`): nur über `aibuddy-backend` von `10.78.0.1`;
+  das Startgate des Adapters verlangt den Isolation-Marker
+  `/run/aibuddy-isolation.active` (Fail-Closed: kein schutzloser Start).
+  Details: `docs/deployment/staging.md` § 9.11.
 
 ### 11.5 Statische HyoAI-Auslieferung auf Uberspace
 

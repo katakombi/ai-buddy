@@ -11,6 +11,14 @@
 # is down the ExecStartPre gate fails and the unit does not start (Restart=always
 # retries until the WireGuard IP is available).
 #
+# Interface isolation (task 15d.5c, R81): TCP 8886 is additionally firewalled
+# to the WireGuard backend only (system unit aibuddy-isolation.service, nft
+# table aibuddy_isolation). The start gate below also waits for the marker
+# file /run/aibuddy-isolation.active that this unit creates after successful
+# rule activation, so the adapter never starts unprotected if the firewall
+# failed (fail-closed). The exact 10.78.0.10/24 comparison keeps the gate
+# precise (task 15d.5c, R82).
+#
 # This is a STAGING unit. It is fully separate from the production services
 # (hyoai-proxy.service, gewell.service, parakeet.service, strata.service) and
 # must never replace or touch them.
@@ -47,12 +55,13 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=%h/ai-buddy-staging/app
-# R52 start gate: the user unit cannot order after the system-level
-# wg-quick@aibuddy-backend unit, so wait (bounded) for the WireGuard backend
-# IP instead. If the IP never appears the pre-start fails and the adapter does
-# NOT start on any other address (no unencrypted fallback); Restart=always
-# retries until the interface is up.
-ExecStartPre=/bin/sh -c 'for i in $(seq 1 30); do ip -4 addr show dev aibuddy-backend 2>/dev/null | grep -q 10.78.0.10 && exit 0; sleep 1; done; echo "WireGuard backend IP 10.78.0.10 not available after 30s - refusing to start" >&2; exit 1'
+# R52/R81 start gate: the user unit cannot order after the system-level
+# wg-quick@aibuddy-backend unit nor after aibuddy-isolation.service, so wait
+# (bounded, 30 s) for the exact WireGuard backend address 10.78.0.10/24 AND
+# for the isolation-rules marker. If either never appears the pre-start fails
+# and the adapter does NOT start (no unencrypted fallback, no unprotected
+# start); Restart=always retries until both are present.
+ExecStartPre=/bin/sh -c 'for i in $(seq 1 30); do ip -4 addr show dev aibuddy-backend 2>/dev/null | grep -q "10.78.0.10/24" && [ -e /run/aibuddy-isolation.active ] && exit 0; sleep 1; done; echo "WireGuard backend 10.78.0.10/24 or isolation marker /run/aibuddy-isolation.active not ready after 30s - refusing to start" >&2; exit 1'
 ExecStart=/usr/bin/python3 %h/ai-buddy-staging/app/inference_adapter.py --listen-host 10.78.0.10 --listen-port 8886 --upstream-host 127.0.0.1 --upstream-port 8889 --trusted-gateway 10.78.0.1 --gateway-secret-file %h/ai-buddy-staging/config/gateway-auth.txt --required-privilege service.llm --max-connections 8 --max-tokens 4096 --budget-mode cap --budget-ceiling -1 --budget-margin 1024 --budget-fallback 4096
 Restart=always
 RestartSec=5
