@@ -8,14 +8,10 @@ against the staging origin and records results as structured data.
 
   healthz   every 30 s   GET /healthz, expect 200 + {"status":"ok"}
                          (the staging backend itself is up)
-  webui     every 60 s   GET /, expect 401 + a Basic challenge
-                         (the HyoAI WebUI is served but stays protected)
-  webui_auth every 60 s  GET / with the stored Basic credentials (R54):
-                         expect 200 + the stable <title>AI-Buddy marker, so a
-                         broken or missing WebUI behind a working auth gate
-                         cannot stay unnoticed. The password is read from
-                         the same protected file the backend uses and is
-                         never logged; no inference request is made.
+  webui     every 60 s   GET /, expect 200 + the stable <title>AI-Buddy
+                         marker (the HyoAI WebUI is served publicly,
+                         comparable to the production WebUI; no inference
+                         request is made)
   llm       every 60 s   GET /llm/v1/models with the staging key, expect
                          200 + a models list. This exercises the FULL chain:
                          backend -> wireproxy -> Flint 2 gateway -> gpu25
@@ -25,8 +21,6 @@ against the staging origin and records results as structured data.
 
 Differences to the production monitor (task 15c):
   - target is the staging origin, not production
-  - the WebUI is Basic-protected, so the webui check expects 401 (protected)
-    instead of 200 + <title>
   - the llm check always carries the staging key (authenticated mode); there
     is no separate gate-only mode because llm_gate covers that explicitly
   - R43/R55: the Authorization credential is stripped before any redirect
@@ -52,7 +46,6 @@ Output files (all under the staging log directory):
   state.json    current snapshot per check (atomic writes)
 """
 
-import base64
 import json
 import os
 import signal
@@ -66,24 +59,19 @@ import urllib.request
 
 DEFAULT_CONFIG = {
     "target_base": "https://ai-dev.kombrink.page",
-    "intervals_seconds": {"healthz": 30, "webui": 60, "webui_auth": 60,
+    "intervals_seconds": {"healthz": 30, "webui": 60,
                           "llm": 60, "llm_gate": 300},
     "timeouts_seconds": {"request": 15},
     # The protected staging key (llm-user profile). Read into memory only and
     # never logged. Reusing the backend's staging key avoids a second key.
     "key_file": "~/ai-buddy-staging/secrets/staging-llm.key",
-    # The protected staging WebUI password (R54). Read into memory only and
-    # never logged; the gate ignores the Basic-auth username, so a fixed
-    # "monitor" username is used. No copy of the password lives in this file,
-    # in command-line arguments or in any log.
-    "webui_auth_file": "~/etc/ai-buddy-staging/webui-auth",
     "sample_interval_seconds": 300,
     "log_max_bytes": 262144,
     "events_max_bytes": 1048576,
     "tick_seconds": 5,
 }
 
-CHECK_NAMES = ("healthz", "webui", "webui_auth", "llm", "llm_gate")
+CHECK_NAMES = ("healthz", "webui", "llm", "llm_gate")
 REASONS = (
     "timeout",
     "conn_error",
@@ -210,22 +198,6 @@ class Monitor:
             return None
         return key or None
 
-    def load_webui_auth(self):
-        """Return the staging WebUI password for the R54 check, or None.
-
-        The password is read from the same protected file the backend gate
-        uses. It is only ever placed inside an Authorization header and never
-        logged. Absent file -> the webui_auth check reports a config error
-        while the unauthenticated webui check still verifies the gate.
-        """
-        path = os.path.expanduser(self.cfg["webui_auth_file"])
-        try:
-            with open(path, "r", encoding="utf-8") as fh:
-                password = fh.read().strip()
-        except OSError:
-            return None
-        return password or None
-
     # ------------------------------------------------------------------- state
 
     def load_state(self):
@@ -320,22 +292,17 @@ class Monitor:
 
     # -------------------------------------------------------------------- http
 
-    def _request(self, method, path, key=None, basic=None, timeout=None):
+    def _request(self, method, path, key=None, timeout=None):
         """One bounded HTTP request. Returns (status_code, body_prefix, detail).
 
         Uses the R43/R55 opener so the Authorization credential is stripped
-        before any redirect that leaves the origin. ``basic`` optionally
-        carries a (username, password) tuple for the Basic-auth WebUI check;
-        the credential is only used inside the request header, never logged.
+        before any redirect that leaves the origin.
         """
         url = self.cfg["target_base"].rstrip("/") + path
         timeout = timeout if timeout is not None else self.cfg["timeouts_seconds"]["request"]
         headers = {"User-Agent": "aibuddy-staging-monitor/1.0", "Accept": "*/*"}
         if key:
             headers["Authorization"] = "Bearer " + key
-        elif basic:
-            token = base64.b64encode(("%s:%s" % basic).encode("utf-8")).decode("ascii")
-            headers["Authorization"] = "Basic " + token
         req = urllib.request.Request(url, headers=headers, method=method)
         started = time.monotonic()
         try:
@@ -380,35 +347,19 @@ class Monitor:
         return "fail", detail
 
     def check_webui(self, key):
-        # The staging WebUI is Basic-protected: an unauthenticated GET / must
-        # answer 401 with a Basic challenge. That proves the backend is up and
-        # the WebUI protection is in place without needing the password.
+        # The staging WebUI is served publicly (comparable to the production
+        # WebUI): an unauthenticated GET / must answer 200 with the stable
+        # AI-Buddy <title> marker. That proves the backend is up and the real
+        # WebUI is delivered, without needing any credential. No inference
+        # request is made.
         status, body, detail = self._request("GET", "/")
-        if status == 401:
-            # The WWW-Authenticate header is not exposed through HTTPError, so
-            # a 401 alone is accepted as the protection signal.
-            return "ok", detail
-        detail.setdefault("reason", "http_status")
-        detail["detail"] = "expected 401 (protected WebUI)"
-        return "fail", detail
-
-    def check_webui_auth(self, webui_auth):
-        # R54: the unauthenticated webui check only proves the gate answers
-        # 401; a broken or empty WebUI behind a working gate would stay
-        # unnoticed. This check authenticates with the stored password and
-        # verifies that the real AI-Buddy page is delivered (200 + the stable
-        # <title>AI-Buddy marker). It never triggers an inference request.
-        if not webui_auth:
-            return "fail", {"reason": "config_error", "detail": "no webui auth file",
-                            "status_code": None, "latency_ms": None}
-        status, body, detail = self._request("GET", "/", basic=("monitor", webui_auth))
         if status == 200:
             if b"<title>AI-Buddy" in body:
                 return "ok", detail
             detail.update({"reason": "body_error", "detail": "no AI-Buddy <title> marker"})
             return "fail", detail
         detail.setdefault("reason", "http_status")
-        detail["detail"] = "expected 200 (authenticated WebUI)"
+        detail["detail"] = "expected 200 (public WebUI)"
         return "fail", detail
 
     def check_llm(self, key):
@@ -445,18 +396,15 @@ class Monitor:
         self.load_config()
         self.load_state()
         key = self.load_key()
-        webui_auth = self.load_webui_auth()
         mode = "staging key present" if key else "NO KEY FILE (llm check will fail)"
-        self._log("staging monitor started (target=%s, %s, webui auth %s)"
-                  % (self.cfg["target_base"], mode,
-                     "present" if webui_auth else "MISSING (webui_auth check will fail)"))
+        self._log("staging monitor started (target=%s, %s)"
+                  % (self.cfg["target_base"], mode))
         self.append_event(
             {
                 "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime()),
                 "event": "monitor_start",
                 "target": self.cfg["target_base"],
                 "key_present": bool(key),
-                "webui_auth_present": bool(webui_auth),
             }
         )
 
@@ -469,7 +417,6 @@ class Monitor:
         checks = {
             "healthz": lambda: self.check_healthz(key),
             "webui": lambda: self.check_webui(key),
-            "webui_auth": lambda: self.check_webui_auth(webui_auth),
             "llm": lambda: self.check_llm(key),
             "llm_gate": lambda: self.check_llm_gate(key),
         }

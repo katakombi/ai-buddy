@@ -10,8 +10,9 @@ eigenen Verzeichnissen, eigenen Ports, eigenen Key-Stores und eigenen
 Service-Namen.
 
 **Aktueller Stand (Task 15c):** Staging ist eine dauerhaft genutzte Instanz. Das
-Staging-Backend (8887) liefert die statische HyoAI-WebUI (v1.9.1, Basic-Auth-
-geschützt) plus `/llm`-Weiterleitung aus; das Go-Gateway läuft dauerhaft auf
+Staging-Backend (8887) liefert die statische HyoAI-WebUI (v1.9.1, öffentlich —
+die frühere Basic-Auth-Sperre wurde entfernt; öffentliche Erreichbarkeit wie die
+Produktions-WebUI) plus `/llm`-Weiterleitung aus; das Go-Gateway läuft dauerhaft auf
 Flint 2 (9100, procd-Dienst, Autostart) und der Inferenzadapter dauerhaft auf
 gpu25 (8886, systemd-User-Unit, Autostart); ein Staging-Monitor überwacht die
 öffentliche Kette. Die Abschnitte 1–7 unten beschreiben den historischen Aufbau
@@ -237,16 +238,17 @@ Task 15c macht Staging dauerhaft nutzbar und aktualisiert HyoAI auf v1.9.1
 
 | Komponente | Vorher (14b) | Jetzt (15c) |
 |---|---|---|
-| Staging-Backend (8887) | nur Statusseite hinter Bearer-Gate | statische HyoAI-WebUI (v1.9.1) unter `/` hinter Basic-Auth, Statusseite unter `/_status`, `/llm/*`-Weiterleitung zum Gateway, öffentliche `/healthz` |
+| Staging-Backend (8887) | nur Statusseite hinter Bearer-Gate | statische HyoAI-WebUI (v1.9.1) unter `/` öffentlich (Basic-Auth-Sperre entfernt, wie Produktions-WebUI), Statusseite unter `/_status`, `/llm/*`-Weiterleitung zum Gateway, öffentliche `/healthz` |
 | Flint-2-Gateway (9100) | installiert, gestoppt, kein Autostart | dauerhafter procd-Dienst (nobody), Autostart (rc.d K10/S99), Auto-Restart (respawn), dauerhafter Key-Store |
 | gpu25-Adapter (8886) | validiert, Prozess beendet | dauerhafte systemd-User-Unit (Restart=always, MemoryMax 512M, TasksMax 64), Autostart (enable + Lingering) |
-| Staging-Monitor | — | `staging-monitor.py` (healthz/webui/webui_auth/llm/llm_gate, keine Inferenz; R54: authentifizierter WebUI-Abruf, R55: origin-sichere Redirects), cron-Watchdog + @reboot |
+| Staging-Monitor | — | `staging-monitor.py` (healthz/webui/llm/llm_gate, keine Inferenz; webui-Check erwartet öffentliches 200 + AI-Buddy-Merkmal, R55: origin-sichere Redirects), cron-Watchdog + @reboot |
 | HyoAI-Frontend | v1.9.0 | v1.9.1 (Produktion + Staging, gemeinsamer statischer Build, Blue-Green-Swap mit Rollback) |
 
-Der Zugriffsschutz ist jetzt dreistufig: WebUI und `/config.json` per HTTP-Basic
--Auth (Passwortdatei 0600, fail-closed), die Statusseite `/_status` behält das
-Bearer-Key-Gate, `/llm/*` wird zentral am Gateway authentifiziert (keine
-Schlüssel in statischen Dateien). `/healthz` bleibt öffentlich.
+Zugriffsschutz: WebUI und `/config.json` werden öffentlich ausgeliefert (die
+frühere HTTP-Basic-Auth-Sperre wurde entfernt; öffentliche Erreichbarkeit wie die
+Produktions-WebUI), die Statusseite `/_status` behält das Bearer-Key-Gate,
+`/llm/*` wird zentral am Gateway authentifiziert (keine Schlüssel in statischen
+Dateien). `/healthz` bleibt öffentlich.
 
 Validierung: API-E2E 10/10 über die öffentliche Kette; Browser-Abnahme (Deutsch,
 config.json, Chat, current_time-Tool, Historie, null externe Requests, laufende

@@ -7,16 +7,16 @@ Covers:
        default port, unparseable target; integration level with local mock
        endpoints: same-origin redirect keeps the credential, cross-port
        redirect strips it)
-  R54  authenticated WebUI check of the staging monitor against a local mock
-       endpoint (200 + AI-Buddy marker, 401 on wrong password, config error
-       without the auth file, body_error without the marker) and the guarantee
-       that the password never reaches log or state files
+  R54  staging WebUI check against a local mock endpoint: the WebUI is served
+       publicly (no Basic auth, comparable to production), so the unauthenticated
+       check expects 200 + the AI-Buddy <title> marker (body_error without the
+       marker, http_status failure on a non-200 status), plus the guarantee that
+       the staging key never reaches log or state files
 
 All mock endpoints are local and isolated; no production or staging service
 is contacted. Run with:  python3 -m unittest discover -s monitoring -v
 """
 
-import base64
 import importlib.util
 import json
 import os
@@ -49,14 +49,12 @@ class _MockHandler(BaseHTTPRequestHandler):
 
     Class attributes (set per server subclass):
       redirect_location  absolute URL the /red path redirects to
-      expected_basic     expected "user:pass" string for the / WebUI path
-      webui_body          body served for a correct Basic credential
-      webui_status         status for a correct Basic credential
+      webui_body          body served for the / WebUI path (public, no auth)
+      webui_status         status served for the / WebUI path
     Every request records its Authorization header in server.seen_auth.
     """
 
     redirect_location = None
-    expected_basic = None
     webui_body = AI_BUDDY_MARKER_BODY
     webui_status = 200
 
@@ -83,25 +81,12 @@ class _MockHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
         if self.path == "/":
-            auth = self.headers.get("Authorization") or ""
-            if self.expected_basic is None:
-                self.send_response(401)
-                self.send_header("WWW-Authenticate", 'Basic realm="mock"')
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-                return
-            expected = "Basic " + base64.b64encode(self.expected_basic.encode()).decode()
-            if auth == expected:
-                self.send_response(self.webui_status)
-                self.send_header("Content-Type", "text/html")
-                self.send_header("Content-Length", str(len(self.webui_body)))
-                self.end_headers()
-                self.wfile.write(self.webui_body)
-            else:
-                self.send_response(401)
-                self.send_header("WWW-Authenticate", 'Basic realm="mock"')
-                self.send_header("Content-Length", "0")
-                self.end_headers()
+            # The staging WebUI is served publicly (no Basic auth gate).
+            self.send_response(self.webui_status)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(self.webui_body)))
+            self.end_headers()
+            self.wfile.write(self.webui_body)
             return
         self.send_response(404)
         self.send_header("Content-Length", "0")
@@ -247,76 +232,64 @@ class RedirectIntegrationTests(_MonitorTestCase):
         self.assertNotIn("Bearer prod-key", server_b.seen_auth)
 
 
-class WebuiAuthCheckTests(_MonitorTestCase):
-    """R54: authenticated WebUI check against a local mock endpoint."""
+class WebuiCheckTests(_MonitorTestCase):
+    """Public WebUI check against a local mock endpoint.
 
-    PASSWORD = "test-webui-password-42"
+    The staging WebUI is served without Basic auth (comparable to the
+    production WebUI), so the unauthenticated webui check expects 200 + the
+    stable AI-Buddy <title> marker. No credential and no inference request.
+    """
 
-    def make_monitor(self, base, password=PASSWORD):
-        auth_file = os.path.join(self.tmp, "webui-auth")
-        if password is not None:
-            with open(auth_file, "w", encoding="utf-8") as fh:
-                fh.write(password + "\n")
-            os.chmod(auth_file, 0o600)
-        config = self.write_config(staging, target_base=base,
-                                   webui_auth_file=auth_file if password else
-                                   os.path.join(self.tmp, "missing-webui-auth"))
+    def make_monitor(self, base):
+        config = self.write_config(staging, target_base=base)
         log_dir = os.path.join(self.tmp, "logs-webui")
         monitor = staging.Monitor(config, log_dir)
         monitor.load_config()
         monitor.load_state()
         return monitor, log_dir
 
-    def test_authenticated_fetch_ok_with_marker(self):
-        server, base = _start_mock(expected_basic="monitor:" + self.PASSWORD)
+    def test_public_fetch_ok_with_marker(self):
+        server, base = _start_mock()
         self.addCleanup(server.server_close)
         monitor, _ = self.make_monitor(base)
-        status, detail = monitor.check_webui_auth(monitor.load_webui_auth())
+        status, detail = monitor.check_webui(None)
         self.assertEqual(status, "ok")
         self.assertEqual(detail.get("status_code"), 200)
 
-    def test_wrong_password_fails(self):
-        server, base = _start_mock(expected_basic="monitor:" + self.PASSWORD)
-        self.addCleanup(server.server_close)
-        monitor, _ = self.make_monitor(base, password="wrong-password")
-        status, detail = monitor.check_webui_auth(monitor.load_webui_auth())
-        self.assertEqual(status, "fail")
-        self.assertEqual(detail.get("status_code"), 401)
-
-    def test_missing_auth_file_is_config_error(self):
-        server, base = _start_mock(expected_basic="monitor:" + self.PASSWORD)
-        self.addCleanup(server.server_close)
-        monitor, _ = self.make_monitor(base, password=None)
-        status, detail = monitor.check_webui_auth(monitor.load_webui_auth())
-        self.assertEqual(status, "fail")
-        self.assertEqual(detail.get("reason"), "config_error")
-
     def test_missing_marker_is_body_error(self):
-        server, base = _start_mock(expected_basic="monitor:" + self.PASSWORD,
-                                   webui_body=b"<html><head><title>Other</title></head></html>")
+        server, base = _start_mock(webui_body=b"<html><head><title>Other</title></head></html>")
         self.addCleanup(server.server_close)
         monitor, _ = self.make_monitor(base)
-        status, detail = monitor.check_webui_auth(monitor.load_webui_auth())
+        status, detail = monitor.check_webui(None)
         self.assertEqual(status, "fail")
         self.assertEqual(detail.get("reason"), "body_error")
 
-    def test_unauthenticated_check_still_expects_401(self):
-        # R54 keeps the existing unauthenticated protection check
-        server, base = _start_mock(expected_basic="monitor:" + self.PASSWORD)
+    def test_non_200_status_fails(self):
+        server, base = _start_mock(webui_status=500)
         self.addCleanup(server.server_close)
         monitor, _ = self.make_monitor(base)
-        status, _ = monitor.check_webui(None)
-        self.assertEqual(status, "ok")
+        status, detail = monitor.check_webui(None)
+        self.assertEqual(status, "fail")
+        self.assertEqual(detail.get("status_code"), 500)
 
-    def test_password_never_reaches_logs_or_state(self):
-        server, base = _start_mock(expected_basic="monitor:" + self.PASSWORD)
+    def test_key_never_reaches_logs_or_state(self):
+        # The staging llm key is the remaining secret; it must only ever live
+        # inside a request header, never in a log or state file.
+        server, base = _start_mock()
         self.addCleanup(server.server_close)
-        monitor, log_dir = self.make_monitor(base)
-        monitor.check_webui_auth(monitor.load_webui_auth())
-        monitor.record("webui_auth", "ok", {"status_code": 200})
+        key_file = os.path.join(self.tmp, "staging.key")
+        with open(key_file, "w", encoding="utf-8") as fh:
+            fh.write("test-staging-key-77\n")
+        config = self.write_config(staging, target_base=base, key_file=key_file)
+        log_dir = os.path.join(self.tmp, "logs-webui")
+        monitor = staging.Monitor(config, log_dir)
+        monitor.load_config()
+        monitor.load_state()
+        key = monitor.load_key()
+        status, detail = monitor.check_llm(key)
+        monitor.record("llm", status, detail)
         blob = self.read_outputs(log_dir)
-        self.assertNotIn(self.PASSWORD.encode(), blob)
-        self.assertNotIn(base64.b64encode(("monitor:" + self.PASSWORD).encode()).decode().encode(), blob)
+        self.assertNotIn(key.encode(), blob)
 
 
 if __name__ == "__main__":

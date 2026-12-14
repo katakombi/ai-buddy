@@ -31,12 +31,12 @@ Der Staging-Monitor ist damit live; die Korrektur für den Produktionsmonitor
 ist im Code vorbereitet und getestet, die Aktualisierung bzw. der Neustart
 des Produktions-Monitors erfordert aber eine gesonderte Freigabe.
 
-Der Staging-Monitor hat zusätzlich den authentifizierten WebUI-Check
-`webui_auth` (R54): GET `/` mit dem hinterlegten Basic-Passwort (Datei
-`~/etc/ai-buddy-staging/webui-auth`, 0600, nie im Log), Erwartung 200 +
-stabiles `<title>HYOAI`-Merkmal — ein defektes oder fehlendes WebUI hinter
-funktionierender Authentifizierung bleibt so nicht unentdeckt. Der
-unauthentifizierte 401-Check (`webui`) bleibt erhalten. Keine zusätzlichen
+Der Staging-Monitor prüft die WebUI über den öffentlichen Check `webui`:
+GET `/` ohne Zugangsdaten, Erwartung 200 + stabiles `<title>AI-Buddy`-Merkmal —
+die WebUI wird öffentlich ausgeliefert (die frühere Basic-Auth-Sperre wurde
+entfernt, öffentliche Erreichbarkeit wie die Produktions-WebUI), ein defektes
+oder fehlendes WebUI bleibt so nicht unentdeckt. Der frühere authentifizierte
+Check `webui_auth` (R54) entfiel mit der Basic-Auth-Sperre. Keine zusätzlichen
 Zugangsdaten im Repository, in Kommandozeilenargumenten oder Logs; keine
 Inferenzanfragen durchs Monitoring.
 

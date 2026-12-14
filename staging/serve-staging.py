@@ -39,7 +39,6 @@ import sys
 import threading
 import time
 import urllib.parse
-import base64
 import mimetypes
 import re
 
@@ -59,7 +58,6 @@ DEFAULT_HOST = "0.0.0.0"
 # task 15c: HyoAI static delivery (overridable via CLI below).
 DEFAULT_HYOAI_DIR = os.path.expanduser("~/ai-buddy-staging/hyoai")
 DEFAULT_CONFIG_FILE = os.path.expanduser("~/ai-buddy-staging/hyoai-config.json")
-DEFAULT_WEBUI_AUTH = os.path.expanduser("~/etc/ai-buddy-staging/webui-auth")
 # Local wireproxy tunnel forward to the Flint 2 gateway (task 15b). An empty
 # value disables /llm/* forwarding (used while the gateway is not running).
 DEFAULT_LLM_UPSTREAM = "127.0.0.1:18889"
@@ -475,7 +473,6 @@ class StagingServer(ThreadingHTTPServer):
     # task 15c: HyoAI static delivery (wired in main()).
     hyoai_dir = None
     config_path = None
-    webui_password = ""
 
     def process_request(self, request, client_address):
         with StagingServer._conn_lock:
@@ -604,38 +601,13 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._send_status()
             return
-        # task 15c: the HyoAI WebUI is served from the static build behind a
-        # browser-native Basic-auth gate (no HyoAI source changes). This gate never
-        # applies to /healthz or /llm/*, so the gateway's Bearer auth is untouched.
-        if not self._check_webui_auth():
-            self._send(401, b"", "text/html; charset=utf-8",
-                       {"WWW-Authenticate": 'Basic realm="ai-buddy-staging"'})
-            return
+        # WebUI and /config.json are served publicly (comparable to the
+        # production WebUI). The gateway's Bearer auth on /llm/* and the
+        # /_status key gate are untouched.
         if path == "/config.json":
             self._send_config()
             return
         self._send_static(path)
-
-    def _check_webui_auth(self):
-        """Browser-native HTTP Basic auth for the HyoAI WebUI.
-
-        Any username is accepted; the password is matched constant-time against
-        the configured staging secret. Fails closed when no secret is configured
-        (the WebUI is then unreachable rather than public). Never applies to
-        /healthz or /llm/*, so the gateway's Bearer auth is unaffected.
-        """
-        password = self.server.webui_password
-        if not password:
-            return False
-        auth = self.headers.get("Authorization", "")
-        if auth[:6].lower() != "basic ":
-            return False
-        try:
-            decoded = base64.b64decode(auth[6:]).decode("utf-8")
-        except (ValueError, UnicodeDecodeError):
-            return False
-        _, _, given = decoded.partition(":")
-        return hmac.compare_digest(given, password)
 
     def _send_status(self):
         try:
@@ -818,8 +790,6 @@ def main():
     ap.add_argument("--config-file", default=DEFAULT_CONFIG_FILE,
                     help="HyoAI config.json served at /config.json and used to seed "
                          "browser defaults (task 15c)")
-    ap.add_argument("--webui-auth-file", default=DEFAULT_WEBUI_AUTH,
-                    help="file holding the WebUI Basic-auth password (task 15c)")
     args = ap.parse_args()
     if args.host not in ALLOWED_HOSTS:
         sys.exit("refusing to bind host %r (allowed: %s)" % (args.host, ", ".join(ALLOWED_HOSTS)))
@@ -837,15 +807,6 @@ def main():
     httpd.llm_upstream = llm_upstream
     httpd.hyoai_dir = args.hyoai_dir
     httpd.config_path = args.config_file
-    # task 15c: WebUI Basic-auth secret; fail closed (empty) when unreadable so
-    # the WebUI is unreachable rather than public.
-    webui_password = ""
-    try:
-        with open(args.webui_auth_file, "r", encoding="utf-8") as fh:
-            webui_password = fh.read().strip()
-    except OSError:
-        webui_password = ""
-    httpd.webui_password = webui_password
 
     def terminate(signum, frame):
         # shutdown() must not run inside the signal handler's thread

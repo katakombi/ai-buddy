@@ -618,11 +618,11 @@ Das Staging-Backend (`staging/serve-staging.py`) liefert den gemeinsamen
 v1.9.1-Statisch-Build unter `/` aus (keine Node.js-Runtime, kein zweiter
 Webserver nötig):
 
-- **WebUI-Schutz:** HTTP-Basic-Auth (eigenes Passwortdatei 0600,
-  `hmac.compare_digest`, Fail-Closed 401 wenn nicht konfiguriert). So kommt die
-  WebUI für Browser zustande (der bisherige Bearer-Gate der Statusseite war für
-  die Browser-Navigation unbrauchbar). HyoAI muss unter `/` liegen (statischer
-  Export ohne `basePath`).
+- **WebUI-Auslieferung:** Die WebUI wird öffentlich unter `/` ausgeliefert
+  (öffentliche Erreichbarkeit wie die Produktions-WebUI). Ursprünglich hinter
+  HTTP-Basic-Auth (der Bearer-Gate der Statusseite war für die Browser-Navigation
+  unbrauchbar); die Basic-Auth-Sperre wurde später entfernt. HyoAI muss unter `/`
+  liegen (statischer Export ohne `basePath`).
 - **Statusseite** verschoben nach `/_status` (behält den Bearer-Key-Gate);
   `/healthz` bleibt öffentlich; `/llm/*` bleibt ungegate (Authentifizierung
   zentral am Gateway); `/config.json` wird Basic-geschützt ausgeliefert.
@@ -640,17 +640,17 @@ Webserver nötig):
   `tools.enabledByDefault` true, uiDefaults warm/de/xlarge); die frühere manuelle
   Volldatei `staging/hyoai-config.json` ist entfernt (Task 15d.6). Keine Schlüssel
   in statischen Dateien/HTML/JS/Git/Logs.
-- **WebUI-Passwort:** Abrufstelle des Betreibers auf diphda
-  (`~/etc/ai-buddy-staging/webui-auth`, 0600). Für die Smartphone-Abnahme zeitweise
-  ein kurzes Passwort gesetzt (Backup des langen Passworts `.pre-shorttest`); nach
-  einem Passwortwechsel ist ein Backend-Neustart nötig.
+- **WebUI-Passwort (obsolet):** Die frühere Basic-Auth-Sperre nutzte die
+  Passwortdatei `~/etc/ai-buddy-staging/webui-auth` (0600) auf diphda. Nach der
+  Entfernung der Sperre wird die Datei nicht mehr gelesen; sie bleibt liegen und
+  ist beliebig entfernbar.
 
 ### 11.6 Staging-Monitor auf Uberspace
 
 `monitoring/staging-monitor.py` (angepasste Kopie von `prod-monitor.py`, nur
 stdlib, beobachtend) mit eigenem Watchdog plus zwei idempotenten cron-Einträgen
 (jede Minute und `@reboot`). Vier Prüfungen: `healthz` (30 s, erwartet 200),
-`webui` (60 s, erwartet 401), `llm` (60 s, `/llm/v1/models` mit Staging-Key,
+`webui` (60 s, erwartet 200 + AI-Buddy-`<title>`-Merkmal, öffentlich), `llm` (60 s, `/llm/v1/models` mit Staging-Key,
 200 plus Datenliste — beweist die volle Kette) und `llm_gate` (300 s, 401 ohne
 Key). **Keine Inferenz-Prüfung** (keine regelmäßigen GPU-Kosten). R43:
 `_R43RedirectHandler` entfernt `Authorization` bei einem Redirect auf anderer

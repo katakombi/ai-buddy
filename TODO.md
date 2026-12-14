@@ -255,6 +255,6 @@ der Generierung stoppt der Dienst und strata bekommt sein VRAM zurück.
       197 Dateien, Version 1.9.1 eingebettet) für Produktion und Staging.
 - [x] Deploy Produktion: Blue-Green-Swap auf gpu25 (kein Proxy-Neustart, Rollback
       bereit), Validierung bestanden, Monitor stabil. Deploy Staging: statische
-      Auslieferung über Backend 8887 (Basic-Auth-WebUI plus `/llm`-Weiterleitung),
+      Auslieferung über Backend 8887 (WebUI-Auslieferung plus `/llm`-Weiterleitung),
       siehe `docs/deployment/staging-gateway-adapter.md` § 11.
 - [x] Commit + Push ausschließlich auf `develop`.
