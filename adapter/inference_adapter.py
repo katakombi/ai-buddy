@@ -150,15 +150,95 @@ def budget_error(resp_body):
             or b"maximum context length" in resp_body)
 
 
-# Controlled 400 messages for dynamic budget decisions (task 15d.2a): the
-# heuristic never lets a null, negative or unlimited cap reach gewell, and a
-# decision without a positive budget is answered here instead of being sent.
+# Controlled error answers for dynamic budget decisions (task 15d.2a, HTTP
+# semantics corrected by task 15d.2b R73): the heuristic never lets a null,
+# negative or unlimited cap reach gewell, and a decision without a positive
+# budget is answered here instead of being sent. A fundamentally too large
+# prompt is a client error (400); a temporarily exhausted or too tight KV
+# pool is a transient server-side resource state (503), not an invalid
+# request. No Retry-After is sent because no meaningfully bounded wait time
+# is available; no automatic retries are introduced.
 BUDGET_ERROR_MESSAGES = {
     "kv-pool-exhausted": "the KV cache pool is exhausted; retry shortly",
     "kv-budget-insufficient": "no output budget remains for this request; "
                               "the available KV capacity is too tight",
     "prompt-too-large": "the prompt alone exceeds the available context budget",
 }
+BUDGET_ERROR_STATUS = {
+    "prompt-too-large": (400, "invalid_request_error"),
+    "kv-pool-exhausted": (503, "server_error"),
+    "kv-budget-insufficient": (503, "server_error"),
+}
+
+METRICS_READ_LIMIT = 1024 * 1024   # bound the /metrics exposition size (R64)
+
+
+class MetricsFetchError(Exception):
+    """The /metrics fetch failed, exceeded its deadline or size limit (R70)."""
+
+
+def fetch_metrics_text(host, port, timeout, read_limit=METRICS_READ_LIMIT):
+    """GET /metrics with a hard TOTAL deadline (R70).
+
+    A per-recv socket timeout does not bound the total fetch duration: an
+    upstream that dribbles small amounts of data keeps every individual read
+    alive. This implementation tracks a monotonic deadline across connect,
+    response headers and body; every socket operation is re-armed with the
+    remaining time, the response size is bounded by read_limit, and the
+    connection is always closed. The fetch runs synchronously in the calling
+    thread -- no background threads are created. Inference timeouts are not
+    affected.
+    """
+    timeout = max(0.001, float(timeout))
+    deadline = time.monotonic() + timeout
+
+    def remaining():
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise MetricsFetchError("metrics fetch deadline exceeded")
+        return left
+
+    try:
+        sock = socket.create_connection((host, port), timeout=timeout)
+    except OSError as exc:
+        raise MetricsFetchError("metrics connect failed: %s" % exc)
+    try:
+        try:
+            sock.settimeout(remaining())
+            request = ("GET /metrics HTTP/1.1\r\nHost: %s:%d\r\n"
+                       "Accept: text/plain\r\nConnection: close\r\n\r\n" % (host, port))
+            sock.sendall(request.encode("ascii"))
+            head = b""
+            while b"\r\n\r\n" not in head:
+                sock.settimeout(remaining())
+                chunk = sock.recv(4096)
+                if not chunk:
+                    raise MetricsFetchError("connection closed during metrics headers")
+                head += chunk
+                if len(head) > read_limit:
+                    raise MetricsFetchError("metrics response headers exceed the read limit")
+            header_blob, _, body = head.partition(b"\r\n\r\n")
+            status = header_blob.split(b"\r\n", 1)[0].decode("ascii", "replace")
+            parts = status.split(" ", 2)
+            if len(parts) < 2 or not parts[1].startswith("2"):
+                raise MetricsFetchError("unexpected metrics status: %s" % status.strip())
+            while True:
+                sock.settimeout(remaining())
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                body += chunk
+                if len(body) > read_limit:
+                    raise MetricsFetchError("metrics response exceeds the read limit")
+            return body.decode("utf-8", "replace")
+        except TimeoutError:
+            # the per-operation socket timeout fired: the total deadline is up
+            raise MetricsFetchError("metrics fetch deadline exceeded")
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -430,20 +510,31 @@ def make_handler(options, upstream, props, system_prompt_text, gateway_secret=""
     # upstream (R66); in static mode no cache is created at all.
     budget_cache = None
     if options.budget_mode != "static":
-        metrics_read_limit = 1024 * 1024   # bound the exposition size (R64)
-
         def _fetch_metrics():
-            conn, resp = upstream.exchange("GET", "/metrics", {"accept": "text/plain"}, None,
-                                           timeout=options.budget_metrics_timeout)
-            try:
-                return resp.read(metrics_read_limit).decode("utf-8", "replace")
-            finally:
-                conn.close()
+            # R70: a hard total deadline for the whole fetch (connect, headers
+            # and body) instead of a per-recv socket timeout that a slow-drip
+            # upstream could stretch indefinitely
+            return fetch_metrics_text(options.upstream_host,
+                                      options.upstream_port,
+                                      options.budget_metrics_timeout,
+                                      read_limit=METRICS_READ_LIMIT)
 
         budget_cache = kv_budget.CapacityCache(
             _fetch_metrics, ttl=options.budget_ttl,
             max_age=options.budget_max_age,
             wait_timeout=options.budget_wait_timeout)
+
+        def _known_context_limit():
+            # R69: the best known maximum context size -- the explicit --ctx
+            # override and the last physical horizon, whichever is smaller --
+            # so the dynamic budget and /props agree on the maximum context
+            limits = []
+            if options.ctx > 0:
+                limits.append(options.ctx)
+            physical = budget_cache.last_known_horizon()
+            if physical > 0:
+                limits.append(physical)
+            return min(limits) if limits else 0
 
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -642,13 +733,17 @@ def make_handler(options, upstream, props, system_prompt_text, gateway_secret=""
                         fallback=options.budget_fallback,
                         preferred_min=options.budget_preferred_min,
                         snapshot=budget_cache.snapshot(),
-                        known_horizon=budget_cache.last_known_horizon())
+                        known_horizon=_known_context_limit())
                     log("budget %s" % budget_decision.log_fields())
                     if budget_decision.action == "error":
-                        self._respond(400, error_body(
+                        # R73: client fault (400) vs transient resource state
+                        # (503); the request is never forwarded to gewell
+                        status, err_type = BUDGET_ERROR_STATUS.get(
+                            budget_decision.reason, (503, "server_error"))
+                        self._respond(status, error_body(
                             BUDGET_ERROR_MESSAGES.get(budget_decision.reason,
                                                       "output budget unavailable"),
-                            "invalid_request_error"), extra={})
+                            err_type), extra={})
                         return
                     injected_cap = budget_decision.effective
                 elif options.max_tokens:

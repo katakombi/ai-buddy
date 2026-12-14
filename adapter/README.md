@@ -392,6 +392,17 @@ cap   = room - prompt_tokens - margin
 cap   = min(cap, ceiling)                    nur wenn ceiling > 0
 ```
 
+Fallback ohne nutzbare Metriken (R64, Formel korrigiert durch R67):
+
+```text
+remaining = horizon - prompt_tokens - margin    (horizon nur wenn bekannt)
+cap       = min(fallback, remaining), durch positiven Deckel begrenzt
+```
+
+Ein fehlender Horizont ist **nicht** ein erschöpfter Horizont; ein nicht
+positiver Rest ist ein kontrollierter `prompt-too-large`-Fehler, nie ein
+nicht positives oder unlimitiertes Cap.
+
 Modi: `fill` (ersetzt fehlende/ungültige Limits dynamisch; gültige
 Client-Limits bleiben vorbehaltlich eines positiven Deckels erhalten) und
 `cap` (senkt zusätzlich Client-Limits, die nicht ins Budget passen —
@@ -448,8 +459,9 @@ werden zur Laufzeit **nicht** ausgewertet.
 
 - Metriken fehlen, der Abruf scheitert oder der Snapshot ist älter als
   `--budget-max-age` → konservativer statischer Fallback
-  `--budget-fallback` (4096), respektiert einen bekannten Kontext-Horizont
-  und explizite kleinere Client-Limits.
+  `--budget-fallback` (4096), begrenzt durch den verbleibenden Restkontext
+  (`horizon − prompt~ − margin`, R67), einen positiven Deckel, einen
+  bekannten Horizont und explizite kleinere Client-Limits.
 - **Tatsächlich erschöpfter Pool (0 freie Tokens) ist kein Metrik-Ausfall**:
   kontrollierter 400 (`kv-pool-exhausted`), niemals ein Rückfall auf den
   gesamten Kontext-Horizont (R61).
@@ -507,3 +519,28 @@ Upstream-Exchange, `--budget-mode cap`). Die Konstanten und
 Schätzparameter sind dieselben gemessenen Werte; nur falls der ZKRD-Stack
 ein anderes Modell oder KV-Format fährt, sind sie anzupassen. Die
 bestehende Retry-Leiter des ZKRD-Proxys bleibt erhalten.
+
+### 13.10 Review-Korrekturen aus Task 15d.2b (R67–R73)
+
+Das Code-Review nach Task 15d.2a identifizierte sieben Schwachstellen;
+alle sieben waren zutreffend und sind korrigiert:
+
+| Befund | Korrektur |
+|---|---|
+| **R67** Fallback ignorierte Restkontext und Deckel | Fallback-Budget = `min(fallback, horizon − prompt~ − margin)`; ein positiver Deckel greift auch im Fallback; nicht positiver Rest → kontrollierter Fehler; fehlender Horizont ≠ erschöpfter Horizont |
+| **R68** Ungültige Metriken konnten den Cache blockieren | `parse_metrics` weist NaN/Inf/negative Werte als „fehlend“ ab; widersprüchliche Pool-Metriken (free/used > Kapazität) gelten als fehlgeschlagener Refresh; die Snapshot-Erzeugung steht vollständig unter der Fehlerbehandlung, `_fetching` und wartende Threads werden immer im `finally` zurückgesetzt — nach einem Fehlschlag ist ein weiterer Refresh möglich |
+| **R69** `--ctx` wurde bei der dynamischen Entscheidung ignoriert | Die bekannte Kontextgrenze ist das Minimum aus explizitem `--ctx` und physischem Horizont; sie deckt sowohl den dynamischen Room als auch den Fallback, damit Budget und `/props` dieselbe maximale Kontextgröße melden |
+| **R70** Socket-Timeout begrenzte nicht die Gesamtdauer | `fetch_metrics_text` liest mit einer monotonen Gesamt-Deadline über Connect, Header und Body (jeder Sockelvorgang mit der Restzeit neu scharfgestellt, `TimeoutError` wird zu `MetricsFetchError`); das 1-MiB-Limit bleibt erhalten, die Verbindung wird immer geschlossen, es entstehen keine Hintergrundthreads, Inferenz-Timeouts sind unverändert |
+| **R71** `/v1/completions`-Prompt nicht geschätzt | Das klassische `prompt`-Feld (String, String-Array, Token-IDs, verschachtelte Batch-Arrays) wird über `_count_prompt_value` gezählt; nicht unterstützte Formen (Objekte, Gleitkommazahlen) tragen nichts bei; unerwartete Datentypen (z. B. eine Zahl als Text-Part) lösen keine Exceptions aus |
+| **R72** Rohes Client-`max_tokens` im Log | `BudgetDecision.requested` ist eine bereinigte Anzeige: feste Kategorien (`missing`, `auto`, `invalid`, `out-of-range`) oder eine begrenzte Zahl — keine Strings, Listen oder Objekte aus Client-Payloads erreichen das Journal |
+| **R73** Temporärer Mangel als Client-Fehler | HTTP-Semantik: `prompt-too-large` → 400 `invalid_request_error`; `kv-pool-exhausted`/`kv-budget-insufficient` → 503 `server_error`; kein `Retry-After` (keine begründete Wartezeit ableitbar), keine automatischen Wiederholungen, bei lokaler Ablehnung wird nie etwas an Gewell weitergeleitet |
+
+Regressionstests: 73 kv_budget- plus 79 Adapter-Tests (152 gesamt); nachgewiesen,
+dass 32 der neuen/geänderten Tests gegen den Stand vor der Korrektur
+(3837d82) fehlschlagen und nach der Korrektur alle grün sind.
+
+**Auswirkung auf die ZKRD-Portierung:** unverändert — `kv_budget.py` bleibt
+stdlib-only und dependency-frei; die Hilfsfunktionen `_count_prompt_value`
+und `_sanitize_requested` liegen im Modul, die Deadline-Fetch-Funktion
+`fetch_metrics_text` im Adapter (der ZKRD-Fork kann seine eigene
+Upstream-Anbindung behalten oder die Funktion direkt übernehmen).

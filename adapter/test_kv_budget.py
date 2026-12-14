@@ -369,10 +369,12 @@ class R64FallbackTests(unittest.TestCase):
         self.assertEqual(decision.snapshot_age, -1.0)
 
     def test_fallback_respects_known_horizon(self):
+        # R67: the fallback budget is min(fallback, horizon - prompt - margin),
+        # not min(fallback, horizon): 2048 - 12 - 1024 = 1012
         body, decision = kb.decide_budget(make_body(), "fill", known_horizon=2048,
                                           snapshot=None)
         self.assertEqual(decision.action, "fallback")
-        self.assertEqual(sent_cap(body, decision), 2048)
+        self.assertEqual(sent_cap(body, decision), 1012)
 
     def test_fallback_keeps_explicit_smaller_client_limit(self):
         body, decision = kb.decide_budget(make_body(max_tokens=512), "cap",
@@ -381,13 +383,13 @@ class R64FallbackTests(unittest.TestCase):
         self.assertEqual(json.loads(body)["max_tokens"], 512)
 
     def test_fallback_caps_large_client_limit(self):
-        # known horizon 2048 is below the 4096 fallback: the fallback budget
-        # is min(fallback, known_horizon) = 2048, and a large client limit is
-        # capped to it in cap mode
+        # R67: with known horizon 2048 the fallback budget is
+        # min(fallback, horizon - prompt - margin) = 1012, and a large client
+        # limit is capped to it in cap mode
         body, decision = kb.decide_budget(make_body(max_tokens=200_000), "cap",
                                           known_horizon=2048, snapshot=None)
         self.assertEqual(decision.action, "capped")
-        self.assertEqual(sent_cap(body, decision), 2048)
+        self.assertEqual(sent_cap(body, decision), 1012)
 
     def test_fallback_prompt_over_known_horizon_is_error(self):
         huge = "x" * (8192 * 4)
@@ -521,6 +523,246 @@ class SystemPromptIntegrationTests(unittest.TestCase):
         # the extra message adds its 40k chars (chars/4) plus one framing block
         self.assertEqual(long_decision.prompt_tokens - small_decision.prompt_tokens,
                          40_000 // 4 + kb.FRAMING_TOKENS_PER_MESSAGE)
+
+
+class R67FallbackFormulaTests(unittest.TestCase):
+    """R67: the fallback budget respects the remaining context room."""
+
+    def test_fallback_near_exhausted_context_limits_budget(self):
+        # the review example: horizon 105216, prompt ~103000, margin 1024 --
+        # the fallback may not exceed the remaining room (~1192), not 4096
+        prompt = "x" * 412_000          # ~103000 estimated text tokens
+        body, decision = kb.decide_budget(
+            make_body(messages=[{"role": "user", "content": prompt}]), "fill",
+            known_horizon=HORIZON_TOKENS, snapshot=None)
+        remaining = HORIZON_TOKENS - decision.prompt_tokens - 1024
+        self.assertEqual(decision.action, "fallback")
+        self.assertEqual(sent_cap(body, decision), remaining)
+        self.assertLess(sent_cap(body, decision), 4096)
+
+    def test_fallback_with_positive_ceiling(self):
+        # R67: a positive server ceiling applies in the fallback too
+        body, decision = kb.decide_budget(make_body(), "fill", ceiling=2048,
+                                          snapshot=None)
+        self.assertEqual(decision.action, "fallback")
+        self.assertEqual(sent_cap(body, decision), 2048)
+
+    def test_fallback_ceiling_combined_with_known_horizon(self):
+        # remaining 48964 is above the 2048 ceiling: the ceiling wins
+        body, decision = kb.decide_budget(make_body(), "cap", ceiling=2048,
+                                          known_horizon=50_000, snapshot=None)
+        self.assertEqual(decision.action, "fallback")
+        self.assertEqual(sent_cap(body, decision), 2048)
+
+    def test_fallback_non_positive_remaining_is_error(self):
+        # horizon 5000, prompt ~4512, margin 1024 -> remaining is negative:
+        # a controlled error, never a non-positive or unlimited cap
+        prompt = "x" * 18_000
+        body, decision = kb.decide_budget(
+            make_body(messages=[{"role": "user", "content": prompt}]), "fill",
+            known_horizon=5000, snapshot=None)
+        self.assertEqual(decision.action, "error")
+        self.assertEqual(decision.reason, "prompt-too-large")
+        self.assertEqual(decision.effective, 0)
+
+
+class R68MetricValidationTests(unittest.TestCase):
+    """R68: invalid metrics are rejected, never published, never wedge."""
+
+    def test_nan_free_rejected(self):
+        got = kb.parse_metrics('gewell:kv_cache_free_bytes{tier="gpu"} nan\n')
+        self.assertNotIn("free_bytes", got)
+
+    def test_inf_and_negative_values_rejected(self):
+        for value in ("inf", "-inf", "-100"):
+            got = kb.parse_metrics(
+                'gewell:kv_cache_free_bytes{tier="gpu"} %s\n' % value)
+            self.assertNotIn("free_bytes", got, value)
+        self.assertNotIn("capacity_bytes", kb.parse_metrics(
+            'gewell:kv_cache_capacity_bytes{tier="gpu"} -5\n'))
+        self.assertNotIn("running", kb.parse_metrics(
+            'vllm:num_requests_running -1\n'))
+        self.assertNotIn("running", kb.parse_metrics(
+            'vllm:num_requests_running nan\n'))
+
+    def test_contradictory_metrics_rejected_as_whole(self):
+        # free beyond capacity cannot be real data: controlled failed reading
+        got = kb.parse_metrics(
+            'gewell:kv_cache_capacity_bytes{tier="gpu"} 1000\n'
+            'gewell:kv_cache_free_bytes{tier="gpu"} 2000\n')
+        self.assertEqual(got, {})
+
+    def test_valid_metrics_still_parse(self):
+        got = kb.parse_metrics(
+            'gewell:kv_cache_capacity_bytes{tier="gpu"} %d\n'
+            'gewell:kv_cache_free_bytes{tier="gpu"} %d\n'
+            'vllm:num_requests_running 2\n' % (CAPACITY_BYTES, FREE_BYTES))
+        self.assertEqual(got["capacity_bytes"], float(CAPACITY_BYTES))
+        self.assertEqual(got["running"], 2.0)
+
+    def test_cache_never_publishes_invalid_snapshot(self):
+        # a nan free value must not become a usable snapshot (old behaviour
+        # let NaN flow into the budget as if the pool were at the horizon)
+        exposition = ('gewell:kv_cache_capacity_bytes{tier="gpu"} %d\n'
+                      'gewell:kv_cache_free_bytes{tier="gpu"} nan\n' % CAPACITY_BYTES)
+        valid = (self._valid_exposition())
+        state = {"text": exposition}
+        cache = kb.CapacityCache(lambda: state["text"], ttl=0.0, max_age=10.0)
+        self.assertIsNone(cache.snapshot())
+        state["text"] = valid
+        snap = cache.snapshot()
+        self.assertIsNotNone(snap)
+        self.assertEqual(snap.free_tokens, FREE_TOKENS)
+        self.assertEqual(cache.fetch_count, 1)
+
+    def test_cache_survives_invalid_running_gauge(self):
+        # the old snapshot construction called int(nan) outside its guard and
+        # wedged the cache permanently; now the invalid gauge is filtered
+        exposition = ('gewell:kv_cache_capacity_bytes{tier="gpu"} %d\n'
+                      'gewell:kv_cache_free_bytes{tier="gpu"} %d\n'
+                      'vllm:num_requests_running nan\n' % (CAPACITY_BYTES, FREE_BYTES))
+        cache = kb.CapacityCache(lambda: exposition, ttl=0.0, max_age=10.0)
+        snap = cache.snapshot()
+        self.assertIsNotNone(snap)
+        self.assertEqual(snap.running, 0)
+        self.assertEqual(snap.free_tokens, FREE_TOKENS)
+
+    def test_cache_recovers_after_fetcher_exception(self):
+        state = {"fail": True}
+
+        def fetcher():
+            if state["fail"]:
+                raise OSError("metrics unavailable")
+            return self._valid_exposition()
+
+        cache = kb.CapacityCache(fetcher, ttl=0.0, max_age=10.0)
+        self.assertIsNone(cache.snapshot())
+        state["fail"] = False
+        self.assertIsNotNone(cache.snapshot())
+        self.assertEqual(cache.fetch_count, 1)
+
+    def test_waiters_are_notified_on_fetch_error(self):
+        # a waiting thread must return promptly when the fetch fails, not
+        # after the full wait timeout
+        def slow_failure():
+            time.sleep(0.3)
+            raise OSError("metrics unavailable")
+
+        cache = kb.CapacityCache(slow_failure, ttl=0.0, max_age=10.0,
+                                 wait_timeout=5.0)
+        result = {}
+
+        def waiter():
+            result["snap"] = cache.snapshot()
+
+        fetcher_thread = threading.Thread(target=cache.snapshot, daemon=True)
+        waiter_thread = threading.Thread(target=waiter, daemon=True)
+        fetcher_thread.start()
+        time.sleep(0.05)
+        waiter_thread.start()
+        waiter_thread.join(timeout=3.0)
+        self.assertFalse(waiter_thread.is_alive(), "waiter was not notified")
+        self.assertIsNone(result.get("snap"))
+        fetcher_thread.join(timeout=3.0)
+
+    @staticmethod
+    def _valid_exposition():
+        return ('gewell:kv_cache_capacity_bytes{tier="gpu"} %d\n'
+                'gewell:kv_cache_free_bytes{tier="gpu"} %d\n'
+                'vllm:num_requests_running 0\n' % (CAPACITY_BYTES, FREE_BYTES))
+
+
+class R71PromptFormatTests(unittest.TestCase):
+    """R71: classical completions prompts and broken payloads."""
+
+    def test_completions_string_prompt(self):
+        payload = {"model": "gemma-4-31b-g32", "prompt": "x" * 4000}
+        self.assertEqual(kb.estimate_prompt_tokens(payload), 1000)
+
+    def test_completions_token_id_list(self):
+        payload = {"model": "gemma-4-31b-g32", "prompt": [1, 2, 3, 4, 5]}
+        self.assertEqual(kb.estimate_prompt_tokens(payload), 5)
+
+    def test_completions_nested_batch(self):
+        payload = {"model": "gemma-4-31b-g32", "prompt": ["ab", [1, 2]]}
+        self.assertEqual(kb.estimate_prompt_tokens(payload), 2)
+
+    def test_unsupported_prompt_shapes_contribute_nothing(self):
+        for prompt in ({"a": 1}, 5.5, None, True):
+            payload = {"model": "gemma-4-31b-g32", "prompt": prompt}
+            self.assertEqual(kb.estimate_prompt_tokens(payload), 0, repr(prompt))
+
+    def test_prompt_and_messages_combined(self):
+        payload = {"model": "gemma-4-31b-g32",
+                   "messages": [{"role": "user", "content": "Hi"}],
+                   "prompt": "x" * 400}
+        # 100 prompt tokens + 12 framing for the one message
+        self.assertEqual(kb.estimate_prompt_tokens(payload), 112)
+
+    def test_broken_multimodal_text_part_does_not_raise(self):
+        payload = {"messages": [{"role": "user",
+                                 "content": [{"type": "text", "text": 123}]}]}
+        # the broken text part contributes no chars; the message still costs
+        # its framing block
+        self.assertEqual(kb.estimate_prompt_tokens(payload),
+                         kb.FRAMING_TOKENS_PER_MESSAGE)
+
+    def test_non_list_messages_and_non_string_content_do_not_raise(self):
+        self.assertEqual(kb.estimate_prompt_tokens({"messages": "oops"}), 0)
+        self.assertEqual(kb.estimate_prompt_tokens(
+            {"messages": [{"role": "user", "content": 5}]}),
+            kb.FRAMING_TOKENS_PER_MESSAGE)
+        self.assertEqual(kb.estimate_prompt_tokens(
+            {"messages": [{"role": "user",
+                           "content": [{"type": "image_url"}, "bare-string"]}]}),
+            kb.IMAGE_TOKENS + kb.FRAMING_TOKENS_PER_MESSAGE)
+
+
+class R72LogPrivacyTests(unittest.TestCase):
+    """R72: only validated numerics or fixed categories reach the log."""
+
+    def test_marker_string_never_appears_in_log(self):
+        body = make_body(max_tokens="LEAK-MARKER-XYZ-123")
+        _, decision = kb.decide_budget(body, "cap")
+        self.assertNotIn("LEAK-MARKER-XYZ-123", decision.log_fields())
+        self.assertEqual(decision.requested, "invalid")
+
+    def test_list_payload_never_appears_in_log(self):
+        body = make_body(max_tokens=["secret", "list"])
+        _, decision = kb.decide_budget(body, "fill")
+        self.assertNotIn("secret", decision.log_fields())
+        self.assertEqual(decision.requested, "invalid")
+
+    def test_huge_integer_log_line_stays_bounded(self):
+        body = make_body(max_tokens=10 ** 4000)
+        _, decision = kb.decide_budget(body, "cap")
+        self.assertLess(len(decision.log_fields()), 500)
+        self.assertEqual(decision.requested, "out-of-range")
+
+    def test_categories_and_valid_numbers(self):
+        cases = [(None, "missing"), (-1, "auto"), (True, "invalid"),
+                 (0, "invalid"), (-5, "invalid"), (512, "512")]
+        for value, expected in cases:
+            body = make_body(**({} if value is None else {"max_tokens": value}))
+            _, decision = kb.decide_budget(body, "fill")
+            self.assertEqual(decision.requested, expected, repr(value))
+
+
+class R69DynamicHorizonTests(unittest.TestCase):
+    """R69: the known context limit caps the dynamic room as well."""
+
+    def test_known_horizon_smaller_than_physical_caps_room(self):
+        # physical horizon 105216, known limit 8192: room <= 8192
+        _, decision = kb.decide_budget(make_body(), "cap", known_horizon=8192,
+                                       snapshot=make_snapshot())
+        self.assertEqual(decision.effective, 8192 - decision.prompt_tokens - 1024)
+
+    def test_known_horizon_larger_than_physical_has_no_effect(self):
+        # physical horizon 105216 with 74073 free tokens: share is the
+        # effective yardstick, a larger known limit changes nothing
+        _, decision = kb.decide_budget(make_body(), "cap", known_horizon=200_000,
+                                       snapshot=make_snapshot())
+        self.assertEqual(decision.effective, FREE_TOKENS - decision.prompt_tokens - 1024)
 
 
 if __name__ == "__main__":

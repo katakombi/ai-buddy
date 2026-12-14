@@ -28,6 +28,22 @@ bounded upstream retry ladder stays the safety net for the remaining races
 (R63). A genuinely exhausted pool (free tokens 0) is a controlled error,
 never a fallback to the full context horizon (R61).
 
+Fallback (no usable metrics, R64, formula corrected by R67):
+
+    remaining = horizon - prompt_tokens - margin    horizon only when known
+    cap       = min(fallback, remaining), capped by a positive ceiling
+    (a missing horizon is NOT an exhausted horizon; a non-positive remainder
+     is a controlled prompt-too-large error, never a non-positive cap)
+
+Metric validation (R68): non-finite (nan/inf) or negative metric values are
+rejected as unreadable, contradictory pool metrics (free/used beyond capacity)
+are a controlled failed reading, and no error path can wedge the cache.
+
+Prompt estimation (R71) covers chat ``messages`` AND the classical
+/v1/completions ``prompt`` field (string, string array, token-id array,
+nested batch arrays). The decision's ``requested`` field is a privacy-safe
+display of the client value (R72), never the raw payload.
+
 All engine constants below are specific to gemma4-31b-g32 with fp8 KV on a
 24 GiB card. They are NOT universal gewell constants: a different model, KV
 quantization or engine needs its own values or an explicit context config.
@@ -35,6 +51,7 @@ quantization or engine needs its own values or an explicit context config.
 
 import dataclasses
 import json
+import math
 import threading
 import time
 
@@ -115,9 +132,20 @@ def parse_metrics(text):
         else:
             continue
         try:
-            got[key] = float(line.rsplit(" ", 1)[1])
+            value = float(line.rsplit(" ", 1)[1])
         except (ValueError, IndexError):
-            pass
+            continue
+        # R68: float() also accepts nan/inf and negative numbers; an invalid
+        # value is treated as missing (R61), never published as data
+        if not math.isfinite(value) or value < 0:
+            continue
+        got[key] = value
+    # R68: contradictory pool metrics (free or used beyond capacity) are a
+    # controlled failed reading, not data
+    capacity = got.get("capacity_bytes")
+    if capacity is not None and any(got.get(k) is not None and got[k] > capacity
+                                    for k in ("free_bytes", "used_bytes")):
+        return {}
     return got
 
 
@@ -217,30 +245,36 @@ class CapacityCache:
                 self._done = wait_for = threading.Event()
                 is_fetcher = True
         if is_fetcher:
+            # R68: every step (fetch, parse, snapshot construction) is inside
+            # the guard and the single-flight state is always reset in finally,
+            # so no error path can wedge the cache or leave waiters hanging;
+            # a failed refresh keeps the last good snapshot and a further
+            # refresh stays possible.
             try:
                 text = self._fetcher()
                 got = parse_metrics(text) if text else {}
+                # Only store a snapshot when the free-pool metric was actually
+                # readable: a partial exposition (capacity without free) must
+                # not be mistaken for a real zero (R61). It counts as a failed
+                # refresh, keeping the last good snapshot usable within max_age.
+                if got and "free_bytes" in got:
+                    snap = KvSnapshot(
+                        capacity_bytes=got.get("capacity_bytes", 0.0),
+                        free_bytes=got.get("free_bytes", 0.0),
+                        used_bytes=got.get("used_bytes", 0.0),
+                        budget_bytes=got.get("budget_bytes", 0.0),
+                        running=int(got.get("running", 0) or 0),
+                        metrics_present=True,
+                        taken_at=time.monotonic())
+                    with self._lock:
+                        self.fetch_count += 1
+                        self._last = snap
             except Exception:
-                got = {}
-            # Only store a snapshot when the free-pool metric was actually
-            # readable: a partial exposition (capacity without free) must not
-            # be mistaken for a real zero (R61). It counts as a failed
-            # refresh, keeping the last good snapshot usable within max_age.
-            if got and "free_bytes" in got:
-                snap = KvSnapshot(
-                    capacity_bytes=got.get("capacity_bytes", 0.0),
-                    free_bytes=got.get("free_bytes", 0.0),
-                    used_bytes=got.get("used_bytes", 0.0),
-                    budget_bytes=got.get("budget_bytes", 0.0),
-                    running=int(got.get("running", 0) or 0),
-                    metrics_present=True,
-                    taken_at=time.monotonic())
+                pass
+            finally:
                 with self._lock:
-                    self.fetch_count += 1
-                    self._last = snap
-            with self._lock:
-                self._fetching = False
-                self._done.set()
+                    self._fetching = False
+                    self._done.set()
         else:
             wait_for.wait(self._wait_timeout)
         with self._lock:
@@ -264,6 +298,28 @@ class CapacityCache:
 # 3. prompt-size estimation
 # ---------------------------------------------------------------------------
 
+def _count_prompt_value(value):
+    """Chars/token count of a classical /v1/completions prompt value (R71).
+
+    Supported shapes: a string, an array of strings, an array of token ids
+    (one token each) and (batch) nested arrays of those. Unsupported shapes
+    (objects, floats, null) contribute nothing -- documented, never raised.
+    """
+    if isinstance(value, str):
+        return len(value), 0
+    if isinstance(value, int) and not isinstance(value, bool):
+        return 0, 1
+    if isinstance(value, list):
+        chars = 0
+        tokens = 0
+        for item in value:
+            item_chars, item_tokens = _count_prompt_value(item)
+            chars += item_chars
+            tokens += item_tokens
+        return chars, tokens
+    return 0, 0
+
+
 def estimate_prompt_tokens(payload):
     """Rough prompt size of an already finalized request payload (R65).
 
@@ -281,6 +337,12 @@ def estimate_prompt_tokens(payload):
     * tool definitions, tool_choice and assistant tool_calls are measured as
       their JSON serialization (chars/CHARS_PER_TOKEN); tool results arrive as
       ordinary messages and are counted there
+    * a classical /v1/completions "prompt" field (string, string array, token
+      id array or nested batch arrays) is counted via _count_prompt_value
+      (R71); unsupported prompt shapes contribute nothing
+
+    Unexpected client datatypes (non-string text parts, non-list messages,
+    objects as prompt) never raise: they are skipped or contribute nothing.
 
     These are estimation parameters, not guaranteed bounds (R65): an unusual
     tokenizer, heavy unicode or exotic content can shift the real prompt size
@@ -305,7 +367,9 @@ def estimate_prompt_tokens(payload):
                     continue
                 ptype = part.get("type")
                 if ptype == "text":
-                    chars += len(part.get("text") or "")
+                    text = part.get("text")
+                    if isinstance(text, str):
+                        chars += len(text)
                 elif ptype == "image_url":
                     images += 1         # never measure the (base64) URL string
                 # other part types (audio, files) are not estimated here
@@ -327,6 +391,9 @@ def estimate_prompt_tokens(payload):
     tokens += FRAMING_TOKENS_PER_MESSAGE * len(messages)
     tokens += images * IMAGE_TOKENS
     tokens += int(tool_json / CHARS_PER_TOKEN)
+    prompt_chars, prompt_ids = _count_prompt_value(payload.get("prompt"))
+    tokens += int(prompt_chars / CHARS_PER_TOKEN)
+    tokens += prompt_ids
     return tokens
 
 
@@ -350,7 +417,9 @@ class BudgetDecision:
     action: str                # kept | filled | capped | fallback | error
     effective: int             # 0 when the body was not modified
     reason: str
-    requested: object = None   # the client's raw max_tokens value (diagnostic)
+    # privacy-safe display of the client's max_tokens value (R72): a fixed
+    # short category or a bounded numeric string, never the raw payload
+    requested: str = "missing"
     prompt_tokens: int = 0
     free_tokens: int = -1      # -1 when metrics are unavailable
     horizon: int = 0
@@ -363,7 +432,7 @@ class BudgetDecision:
 
     def log_fields(self):
         """Compact, content-free key=value string for the request log."""
-        return ("mode=%s action=%s requested=%r prompt~=%d free~=%d horizon=%d "
+        return ("mode=%s action=%s requested=%s prompt~=%d free~=%d horizon=%d "
                 "running=%d age=%.1fs eff=%d reason=%s below_preferred=%s"
                 % (self.mode, self.action, self.requested, self.prompt_tokens,
                    self.free_tokens, self.horizon, self.running,
@@ -374,6 +443,28 @@ class BudgetDecision:
 def _decision(mode, action, reason, effective=0, **fields):
     return BudgetDecision(mode=mode, action=action, effective=effective,
                           reason=reason, **fields)
+
+
+def _sanitize_requested(value):
+    """Privacy-safe display of a client max_tokens value (R72).
+
+    Only validated numerics or fixed short categories reach a decision: an
+    arbitrary client string, list or object must never reach the journal, and
+    a huge integer must not produce a huge log line.
+    """
+    if value is None:
+        return "missing"
+    if isinstance(value, bool):
+        return "invalid"
+    if isinstance(value, int):
+        if value == -1:
+            return "auto"
+        if value <= 0:
+            return "invalid"
+        if value <= 2_147_483_647:
+            return str(value)
+        return "out-of-range"
+    return "invalid"
 
 
 def decide_budget(body, mode, ceiling=-1, margin=1024, fallback=4096,
@@ -394,13 +485,17 @@ def decide_budget(body, mode, ceiling=-1, margin=1024, fallback=4096,
       additional static ceiling, NOT an unlimited KV pool.
 
     Metrics: ``snapshot`` must be a fresh KvSnapshot (age within the cache's
-    max_age) or None. ``known_horizon`` carries the last known context horizon
-    (from an older snapshot or an explicit configuration) and is used only in
-    the fallback path (R64).
+    max_age) or None. ``known_horizon`` carries the best known maximum context
+    size (explicit configuration or last physical horizon): it caps the
+    fallback budget (R64/R67) and the dynamic room (R69), keeping /props and
+    the budget consistent. 0 means unknown, never unlimited.
 
     Returns (new_body, decision). new_body differs from body only when a cap
     was written into it; the effective cap is always >= 1 or the action is
-    "error" (the caller then answers with a controlled HTTP error).
+    "error" (the caller then answers with a controlled HTTP error). Error
+    reasons distinguish client faults (prompt-too-large -> HTTP 400) from
+    transient resource states (kv-pool-exhausted, kv-budget-insufficient ->
+    HTTP 503; task 15d.2b R73).
     """
     if mode not in ("fill", "cap"):
         raise ValueError("mode must be 'fill' or 'cap', got %r" % (mode,))
@@ -426,10 +521,10 @@ def decide_budget(body, mode, ceiling=-1, margin=1024, fallback=4096,
             payload["max_tokens"] = ceiling
             return (json.dumps(payload).encode(),
                     _decision(**base, action="capped", effective=ceiling,
-                              reason="ceiling", requested=raw,
+                              reason="ceiling", requested=_sanitize_requested(raw),
                               prompt_tokens=estimate_prompt_tokens(payload)))
         return body, _decision(**base, action="kept", reason="client-limit",
-                               requested=raw,
+                               requested=_sanitize_requested(raw),
                                prompt_tokens=estimate_prompt_tokens(payload))
 
     prompt = estimate_prompt_tokens(payload)
@@ -437,15 +532,30 @@ def decide_budget(body, mode, ceiling=-1, margin=1024, fallback=4096,
     # -- metrics unavailable or too old: conservative static fallback (R64)
     if snapshot is None or not snapshot.metrics_present:
         horizon = known_horizon if known_horizon and known_horizon > 0 else 0
-        common = dict(base, requested=raw, prompt_tokens=prompt,
-                      free_tokens=-1, horizon=horizon, running=0,
-                      snapshot_age=-1.0)
-        if horizon and prompt >= horizon:
-            # fundamentally too large a prompt: a known context limit rules it
-            # out even without live metrics (R62 distinction)
+        common = dict(base, requested=_sanitize_requested(raw),
+                      prompt_tokens=prompt, free_tokens=-1, horizon=horizon,
+                      running=0, snapshot_age=-1.0)
+        if horizon:
+            # R67: with a known context limit the fallback budget may not
+            # exceed the remaining room after prompt and safety margin; a
+            # missing horizon is NOT an exhausted horizon and stays a pure
+            # static fallback
+            remaining = horizon - prompt - margin
+            if remaining <= 0:
+                # fundamentally too large a prompt: a known context limit
+                # rules it out even without live metrics (R62 distinction)
+                return body, _decision(**common, action="error",
+                                       reason="prompt-too-large")
+            effective = min(fallback, remaining)
+        else:
+            effective = fallback
+        if ceiling > 0:
+            # R67: a positive server ceiling applies in the fallback too
+            effective = min(effective, ceiling)
+        if effective <= 0:
+            # defensive: never hand a non-positive or unlimited cap onward
             return body, _decision(**common, action="error",
-                                   reason="prompt-too-large")
-        effective = min(fallback, horizon) if horizon else fallback
+                                   reason="kv-budget-insufficient")
         if client_value is not None:
             if mode == "cap" and client_value > effective:
                 payload["max_tokens"] = effective
@@ -461,10 +571,16 @@ def decide_budget(body, mode, ceiling=-1, margin=1024, fallback=4096,
 
     # -- dynamic path: live metrics present
     horizon = snapshot.horizon
+    if known_horizon and known_horizon > 0 and (not horizon or known_horizon < horizon):
+        # R69: an explicit context configuration (or a smaller known physical
+        # horizon) caps the dynamic room too, so the budget never allows a
+        # larger context than /props reports
+        horizon = known_horizon
     free_tokens = snapshot.free_tokens
-    common = dict(base, requested=raw, prompt_tokens=prompt,
-                  free_tokens=free_tokens, horizon=horizon,
-                  running=snapshot.running, snapshot_age=snapshot.age())
+    common = dict(base, requested=_sanitize_requested(raw),
+                  prompt_tokens=prompt, free_tokens=free_tokens,
+                  horizon=horizon, running=snapshot.running,
+                  snapshot_age=snapshot.age())
 
     if free_tokens <= 0:
         # R61: the pool is genuinely exhausted. Never fall back to the full

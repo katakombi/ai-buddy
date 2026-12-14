@@ -969,13 +969,40 @@ class IntegrationBudgetTests(unittest.TestCase):
         self.assertEqual(self.caps(), [512])
 
     def test_exhausted_pool_controlled_error(self):
-        # free 0 is a real state (R61): controlled 400, no request reaches gewell
+        # free 0 is a real state (R61): a transient resource shortage is a
+        # controlled 503 (R73), not a client error, and no request reaches gewell
         with self.mock.state.lock:
             self.mock.state.metrics_free_bytes = 0
         time.sleep(0.03)
-        status, _, payload = chat_request(self.port)
-        self.assertEqual(status, 400)
+        status, headers, payload = chat_request(self.port)
+        self.assertEqual(status, 503)
         self.assertIn(b"exhausted", payload)
+        self.assertIn(b"server_error", payload)
+        self.assertFalse(any(k.lower() == "retry-after" for k in headers))
+        self.assertEqual(self.caps(), [])
+
+    def test_prompt_too_large_is_client_error_400(self):
+        # R73: a fundamentally too large prompt is a client fault (400), not a
+        # transient resource state; the request never reaches gewell
+        huge = "x" * 260_000   # ~65k estimated tokens, above the 64_768 horizon
+        status, headers, payload = chat_request(
+            self.port, body={"model": "gemma-4-31b-g32",
+                             "messages": [{"role": "user", "content": huge}],
+                             "stream": False})
+        self.assertEqual(status, 400)
+        self.assertIn(b"invalid_request_error", payload)
+        self.assertEqual(self.caps(), [])
+
+    def test_transient_kv_shortage_is_503(self):
+        # R73: a temporarily too tight free KV reserve is a transient
+        # server-side state (503), not an invalid client request
+        with self.mock.state.lock:
+            self.mock.state.metrics_free_bytes = 500 * ia.GLOBAL_BYTES_PER_TOKEN
+        time.sleep(0.03)
+        status, headers, payload = chat_request(self.port)
+        self.assertEqual(status, 503)
+        self.assertIn(b"server_error", payload)
+        self.assertFalse(any(k.lower() == "retry-after" for k in headers))
         self.assertEqual(self.caps(), [])
 
     def test_retry_ladder_never_raises_small_cap(self):
@@ -1403,6 +1430,219 @@ class ConnectionThreadLimitTests(unittest.TestCase):
             self.assertNotIn(b"HTTP/1.1 200", data)
         finally:
             adapter.stop()
+
+
+class RawMetricsMock:
+    """Raw-socket /metrics mock with controllable header/body behaviour (R70).
+
+    Modes: ok (immediate full response), delayed_headers (sleeps before the
+    status line), drip_body (headers claim a large body, then one byte every
+    0.25 s), huge (a body larger than the read limit), close (accept and close
+    without a response) and fail_then_ok (the first request behaves like
+    delayed_headers, later ones like ok).
+    """
+
+    def __init__(self, mode, payload=b"# metrics\n", huge_bytes=0, drip_count=40):
+        self.mode = mode
+        self.payload = payload
+        self.huge_bytes = huge_bytes
+        self.drip_count = drip_count
+        self.requests = 0
+        self._lock = threading.Lock()
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._sock.bind(("127.0.0.1", 0))
+        self._sock.listen(8)
+        self.port = self._sock.getsockname()[1]
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self):
+        while True:
+            try:
+                conn, _ = self._sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+
+    def _handle(self, conn):
+        conn.settimeout(15)
+        try:
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    return
+                buf += chunk
+            with self._lock:
+                self.requests += 1
+                first = self.requests == 1
+            mode = "delayed_headers" if (self.mode == "fail_then_ok" and first) else self.mode
+            if mode == "delayed_headers":
+                time.sleep(2.0)
+                self._send_response(conn, self.payload)
+            elif mode == "drip_body":
+                conn.sendall(b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\n"
+                             b"content-length: 999999\r\n\r\n")
+                for _ in range(self.drip_count):
+                    time.sleep(0.25)
+                    conn.sendall(b"x")
+            elif mode == "huge":
+                self._send_response(conn, b"x" * self.huge_bytes)
+            elif mode == "close":
+                pass
+            else:
+                self._send_response(conn, self.payload)
+        except OSError:
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    @staticmethod
+    def _send_response(conn, body):
+        header = (b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: "
+                  + str(len(body)).encode() + b"\r\n\r\n")
+        conn.sendall(header + body)
+
+
+class MetricsFetchDeadlineTests(unittest.TestCase):
+    """R70: the metrics fetch has a hard total deadline."""
+
+    def test_ok_fetch_returns_body(self):
+        mock = RawMetricsMock("ok", payload=b'gewell:kv_cache_free_bytes{tier="gpu"} 5\n')
+        try:
+            text = ia.fetch_metrics_text("127.0.0.1", mock.port, 2.0)
+            self.assertIn("gewell:kv_cache_free_bytes", text)
+        finally:
+            mock._sock.close()
+
+    def test_delayed_headers_bounded(self):
+        mock = RawMetricsMock("delayed_headers")
+        try:
+            start = time.monotonic()
+            with self.assertRaises(ia.MetricsFetchError):
+                ia.fetch_metrics_text("127.0.0.1", mock.port, 0.5)
+            self.assertLess(time.monotonic() - start, 1.5,
+                            "the fetch must respect the total deadline")
+        finally:
+            mock._sock.close()
+
+    def test_slow_drip_body_bounded(self):
+        # a per-recv socket timeout would be stretched forever by the drip;
+        # the monotonic deadline must fire regardless
+        mock = RawMetricsMock("drip_body")
+        try:
+            start = time.monotonic()
+            with self.assertRaises(ia.MetricsFetchError):
+                ia.fetch_metrics_text("127.0.0.1", mock.port, 0.5)
+            self.assertLess(time.monotonic() - start, 1.5,
+                            "slow-drip body data must not stretch the fetch")
+        finally:
+            mock._sock.close()
+
+    def test_size_limit_exceeded(self):
+        mock = RawMetricsMock("huge", huge_bytes=8192)
+        try:
+            with self.assertRaises(ia.MetricsFetchError):
+                ia.fetch_metrics_text("127.0.0.1", mock.port, 2.0, read_limit=1024)
+        finally:
+            mock._sock.close()
+
+    def test_success_after_timeout(self):
+        mock = RawMetricsMock("fail_then_ok", payload=b"metrics-ok\n")
+        try:
+            with self.assertRaises(ia.MetricsFetchError):
+                ia.fetch_metrics_text("127.0.0.1", mock.port, 0.5)
+            text = ia.fetch_metrics_text("127.0.0.1", mock.port, 2.0)
+            self.assertEqual(text, "metrics-ok\n")
+        finally:
+            mock._sock.close()
+
+    def test_connection_closed_during_headers(self):
+        mock = RawMetricsMock("close")
+        try:
+            with self.assertRaises(ia.MetricsFetchError):
+                ia.fetch_metrics_text("127.0.0.1", mock.port, 2.0)
+        finally:
+            mock._sock.close()
+
+
+class R69ContextLimitTests(unittest.TestCase):
+    """R69: the explicit --ctx limit bounds the dynamic budget consistently."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.mock = MockUpstream()
+        budget_args = ["--budget-mode", "cap", "--budget-ttl", "0.01",
+                       "--budget-max-age", "0.02",
+                       "--budget-metrics-timeout", "0.5",
+                       "--budget-wait-timeout", "0.5"]
+        cls.small_port = free_port()
+        cls.small = AdapterProcess(cls.mock.port, cls.small_port,
+                                   extra_args=["--ctx", "4096"] + budget_args)
+        cls.large_port = free_port()
+        cls.large = AdapterProcess(cls.mock.port, cls.large_port,
+                                   extra_args=["--ctx", "200000"] + budget_args)
+        cls.fb_port = free_port()
+        cls.fb = AdapterProcess(cls.mock.port, cls.fb_port,
+                                extra_args=["--ctx", "2048"] + budget_args)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.fb.stop()
+        cls.large.stop()
+        cls.small.stop()
+        cls.mock.stop()
+
+    def setUp(self):
+        s = self.mock.state
+        with s.lock:
+            s.received_max_tokens = []
+            s.metrics_free_bytes = 50_000 * ia.GLOBAL_BYTES_PER_TOKEN
+            s.metrics_running = 0
+            s.metrics_delay = 0.0
+        time.sleep(0.03)
+
+    def _injected_cap(self, port):
+        status, headers, payload = chat_request(port)
+        self.assertEqual(status, 200)
+        return headers.get("x-adapter-max-tokens", "")
+
+    def test_ctx_smaller_than_physical_horizon_caps_budget(self):
+        # known limit 4096 (< physical 64_768): cap = 4096 - 12 - 1024
+        self.assertEqual(self._injected_cap(self.small_port), "3060 (injected)")
+
+    def test_ctx_larger_than_physical_uses_physical_horizon(self):
+        # known limit 200_000 (> physical 64_768): the physical horizon wins,
+        # so the free pool must be above the horizon to expose it
+        with self.mock.state.lock:
+            self.mock.state.metrics_free_bytes = 70_000 * ia.GLOBAL_BYTES_PER_TOKEN
+        time.sleep(0.03)
+        self.assertEqual(self._injected_cap(self.large_port), "63732 (injected)")
+
+    def test_fallback_respects_explicit_ctx(self):
+        # no free metric -> static fallback; the known limit 2048 still bounds
+        # it: remaining = 2048 - 12 - 1024 = 1012
+        with self.mock.state.lock:
+            self.mock.state.metrics_free_bytes = None
+        time.sleep(0.03)
+        self.assertEqual(self._injected_cap(self.fb_port), "1012 (injected)")
+
+    def test_completions_prompt_counts_into_budget(self):
+        # R71 at the HTTP level: a classical completions prompt shrinks the cap
+        with self.mock.state.lock:
+            self.mock.state.metrics_free_bytes = 50_000 * ia.GLOBAL_BYTES_PER_TOKEN
+        time.sleep(0.03)
+        status, headers, payload = chat_request(
+            self.large_port, path="/v1/completions",
+            body={"model": "gemma-4-31b-g32", "prompt": "x" * 40_000,
+                  "stream": False})
+        self.assertEqual(status, 200)
+        # room = min(64_768, 50_000) = 50_000; cap = 50_000 - 10_000 - 1024
+        self.assertEqual(headers.get("x-adapter-max-tokens", ""),
+                         "38976 (injected)")
 
 
 if __name__ == "__main__":
