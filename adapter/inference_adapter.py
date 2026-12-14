@@ -179,6 +179,12 @@ METRICS_READ_LIMIT = 1024 * 1024   # bound the /metrics exposition size (R64)
 REJECT_DRAIN_LIMIT = 65536
 REJECT_DRAIN_SECONDS = 1.0
 
+# R79 (task 15d.5a): strict request-framing validation. Only ASCII decimal
+# digits are accepted for Content-Length; duplicates, signs, comma-separated
+# lists, empty or non-numeric values are rejected as ambiguous instead of
+# being guessed.
+CONTENT_LENGTH_RE = re.compile(r"[0-9]+")
+
 
 class MetricsFetchError(Exception):
     """The /metrics fetch failed, exceeded its deadline or size limit (R70)."""
@@ -676,7 +682,61 @@ def make_handler(options, upstream, props, system_prompt_text, gateway_secret=""
                 except (BrokenPipeError, ConnectionResetError):
                     pass
 
-        def _reject(self, status, body, ctype=ERROR_JSON, extra=None):
+        def _validate_framing(self):
+            """R79: central, unambiguous request-framing validation.
+
+            Returns True when the framing is unambiguous -- then
+            self._validated_body_length holds the body extent and is reused
+            consistently by the body read, the reject drain and the
+            connection-reuse rule. Returns False after sending a controlled
+            400 for invalid or ambiguous framing; in that case no body is
+            drained (the extent is unknown), the connection is closed and the
+            request is never forwarded upstream.
+
+            Rules: transfer-encoding is unsupported and rejected (also in
+            combination with content-length); a missing content-length means
+            no declared body; content-length must be a single non-negative
+            decimal integer -- duplicate headers (even with identical values),
+            comma-separated lists, explicit signs, empty or non-numeric values
+            are rejected instead of guessed; extremely large digit strings are
+            treated as oversized without an unbounded integer conversion.
+            """
+            self._framing_invalid = False
+            self._validated_body_length = None
+            if self.headers.get_all("transfer-encoding"):
+                # unsupported framing, with or without a content-length
+                self._framing_invalid = True
+                self._reject(400, error_body("transfer-encoding is not supported",
+                                             "invalid_request_error"), drain=False)
+                return False
+            cl_values = self.headers.get_all("content-length")
+            if not cl_values:
+                self._validated_body_length = 0  # no declared body
+                return True
+            if len(cl_values) > 1:
+                # duplicates are ambiguous even when their values are equal
+                self._framing_invalid = True
+                self._reject(400, error_body("ambiguous content-length",
+                                             "invalid_request_error"), drain=False)
+                return False
+            value = cl_values[0].strip()
+            if not CONTENT_LENGTH_RE.fullmatch(value):
+                # negative, signed, comma-separated, empty or non-numeric
+                self._framing_invalid = True
+                self._reject(400, error_body("invalid content-length",
+                                             "invalid_request_error"), drain=False)
+                return False
+            # controlled handling of extreme values: leading zeros carry no
+            # size, and a digit string wider than the body cap is certainly
+            # oversized -- no unbounded integer conversion for huge inputs
+            digits = value.lstrip("0") or "0"
+            if len(digits) > len(str(max_body)):
+                self._validated_body_length = max_body + 1  # certainly oversized
+            else:
+                self._validated_body_length = int(digits)
+            return True
+
+        def _reject(self, status, body, ctype=ERROR_JSON, extra=None, drain=True):
             """Answer an error for a request that may carry a body.
 
             The error response is sent FIRST, so a slowly arriving request
@@ -691,31 +751,40 @@ def make_handler(options, upstream, props, system_prompt_text, gateway_secret=""
             /v1/chat/completions request into a 'Bad request syntax' 400
             (task 15d). The previous unbounded full-body drain could be stalled
             by a slow client for the whole request timeout; both the drained
-            bytes and the total drain time are now capped.
+            bytes and the total drain time are now capped. R79: invalid or
+            ambiguous request framing is answered with drain=False because the
+            body extent is unknown -- the connection is closed anyway, so the
+            unread bytes can never desync a reused socket.
             """
             self._reject_sent = True
             self.close_connection = True
             headers = {"connection": "close"}
             headers.update(extra or {})
             self._respond(status, body, ctype, extra=headers)
-            self._drain_request_bounded()
+            if drain:
+                self._drain_request_bounded()
 
         def _drain_request_bounded(self):
-            """Bounded best-effort drain of a rejected request body (R58).
+            """Bounded best-effort drain of a rejected request body (R58/R78).
 
             Reads at most REJECT_DRAIN_LIMIT bytes within a total budget of
-            REJECT_DRAIN_SECONDS; the socket timeout is re-armed per read and
-            restored afterwards. Any timeout or reset simply ends the drain --
-            the connection is closed by the caller either way.
+            REJECT_DRAIN_SECONDS. Every round performs a single underlying
+            socket read via read1(), which returns as soon as any data is
+            available instead of looping until a full buffer arrives; the
+            socket timeout is re-armed from the remaining monotonic deadline
+            before every round and restored afterwards. A buffered read(n)
+            would internally keep reading until n bytes arrive, so a slowly
+            dripping client could stretch the drain past its budget; with
+            read1() plus the per-round deadline the whole drain is bounded by
+            the deadline plus one read. Any timeout or reset simply ends the
+            drain -- the connection is closed by the caller either way.
             """
-            try:
-                length_int = int(self.headers.get("content-length") or 0)
-            except ValueError:
-                length_int = 0
+            length_int = getattr(self, "_validated_body_length", 0) or 0
             if not (0 < length_int <= max_body):
                 return  # nothing sensible to drain (absent, invalid or oversized)
             deadline = time.monotonic() + REJECT_DRAIN_SECONDS
             remaining = min(length_int, REJECT_DRAIN_LIMIT)
+            read1 = getattr(self.rfile, "read1", None)
             saved_timeout = None
             try:
                 saved_timeout = self.connection.gettimeout()
@@ -725,11 +794,14 @@ def make_handler(options, upstream, props, system_prompt_text, gateway_secret=""
                         break
                     try:
                         self.connection.settimeout(left)
-                        chunk = self.rfile.read(min(65536, remaining))
+                        if read1 is not None:
+                            chunk = read1(min(65536, remaining))
+                        else:
+                            chunk = self.rfile.read(min(65536, remaining))
                     except OSError:
                         break  # timeout or reset: the drain budget is spent
                     if not chunk:
-                        break
+                        break  # EOF
                     remaining -= len(chunk)
             finally:
                 try:
@@ -741,19 +813,18 @@ def make_handler(options, upstream, props, system_prompt_text, gateway_secret=""
             """Read the request body, enforcing the size cap. Returns None and
             sends 413 when the body is too large. The per-request consumed flag
             (R60) is set only when the full declared body was actually read.
+
+            R79: the body length comes from the central framing validation
+            (_validate_framing, run once per request before dispatch) and is
+            never re-parsed here, so the body read, the reject drain and the
+            connection-reuse rule all agree on one validated extent.
             """
-            cl_values = self.headers.get_all("content-length") or []
-            if len(cl_values) > 1:
-                # ambiguous declaration (R60): the body extent is unknown; do
-                # not read, the R60 rule closes the connection afterwards
+            length_int = getattr(self, "_validated_body_length", None)
+            if length_int is None:
+                # defensive: validation did not run for this request (the
+                # routed paths always run it first); treat as absent and let
+                # the R60 rule decide whether the connection may be reused
                 return None
-            length = cl_values[0] if cl_values else None
-            try:
-                length_int = int(length) if length else 0
-            except ValueError:
-                # invalid declaration (R60): treated as absent; the R60 rule
-                # closes the connection because the extent is unknown
-                length_int = 0
             if length_int > max_body:
                 self._reject(413, error_body("request body too large", "request_too_large"))
                 return None
@@ -766,9 +837,20 @@ def make_handler(options, upstream, props, system_prompt_text, gateway_secret=""
 
         def _request_body_unconsumed(self):
             """R60: True when a declared request body was not fully and
-            unambiguously consumed, so the connection must not be reused."""
+            unambiguously consumed, so the connection must not be reused.
+
+            R79: when the central framing validation ran, its validated length
+            is authoritative; the raw-header fallback only covers requests the
+            base class answered before routing (for example 501 for an
+            unsupported method).
+            """
             if getattr(self, "_request_body_consumed", False):
                 return False
+            if getattr(self, "_framing_invalid", False):
+                return True  # ambiguous/invalid framing was rejected; never reuse
+            length = getattr(self, "_validated_body_length", None)
+            if length is not None:
+                return length > 0
             headers = getattr(self, "headers", None)
             if headers is None:
                 return False  # request line never parsed; nothing declared
@@ -789,6 +871,9 @@ def make_handler(options, upstream, props, system_prompt_text, gateway_secret=""
             # refreshes self.headers for every request on this connection)
             self._request_body_consumed = False
             self._reject_sent = False
+            # R79: per-request framing state (set by _validate_framing)
+            self._validated_body_length = None
+            self._framing_invalid = False
             try:
                 super().handle_one_request()
             finally:
@@ -820,13 +905,13 @@ def make_handler(options, upstream, props, system_prompt_text, gateway_secret=""
             except OSError:
                 pass
 
-            # R60: this adapter consumes plain content-length request bodies
-            # only; chunked or other transfer encodings are rejected instead of
-            # being forwarded without their body (which would also desync a
-            # reused keep-alive connection)
-            if self.headers.get_all("transfer-encoding"):
-                self._reject(400, error_body("transfer-encoding is not supported",
-                                             "invalid_request_error"))
+            # R79: central framing validation first -- unsupported transfer
+            # encodings and invalid or ambiguous content-length declarations
+            # are rejected with a controlled 400 (no drain, connection closed,
+            # never forwarded upstream) before any early return, special path
+            # (like /healthz) or upstream forwarding; the validated body
+            # length is computed once here and reused consistently
+            if not self._validate_framing():
                 return
 
             path = self.path.split("?", 1)[0]

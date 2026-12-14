@@ -152,7 +152,7 @@ Schlüsselrotation: `docs/deployment/staging.md` § 9. Die folgende Bewertung
   Buffering-, Kompressions- oder SSE-Pacing-Änderungen (Auftragsbindung
   Task 15d.4 Abschnitt 6).
 
-## 6. Befund-Status (B01–B04, R54–R77)
+## 6. Befund-Status (B01–B04, R52, R54–R79)
 
 | Befund | Status |
 |---|---|
@@ -163,12 +163,14 @@ Schlüsselrotation: `docs/deployment/staging.md` § 9. Die folgende Bewertung
 | R55 (Credential-Leak bei Redirects) | **behoben** (Task 15d.4): origin-sichere Redirect-Handler (Schema/Host/effektiver Port) in beiden Monitoren; Staging live, Produktions-Monitor-Code vorbereitet und getestet, Deployment/Neustart ohne gesonderte Freigabe nicht |
 | R58 (blockierendes Body-Drain) | **behoben** (Task 15d.4): Fehlerantwort zuerst, Drain begrenzt (65536 Bytes / 1,0 s), Verbindung immer schließen |
 | R59 (schwacher B01-Regressionstest) | **behoben** (Task 15d.4): Test prüft jetzt Status, Fehler-Body, Connection: close, exakt eine Antwort und Folge-Request auf neuer Verbindung |
-| R60 (weitere Desync-Pfade) | **behoben** (Task 15d.4): zentrale Keep-Alive-Regel (`handle_one_request`), Transfer-Encoding-Ablehnung (400), Content-Length: 0/ungültig/mehrdutig behandelt, /healthz-Close-Ankündigung |
+| R60 (weitere Desync-Pfade) | **behoben** (Task 15d.4): zentrale Keep-Alive-Regel (`handle_one_request`), Transfer-Encoding-Ablehnung (400), Content-Length: 0/ungültig/mehrdutig behandelt, /healthz-Close-Ankündigung; durch R79 (Task 15d.5a) zusätzlich strikt validiert |
 | R74 (inkonsistente Kontextgrenze /props) | **behoben** (Task 15d.4): /props meldet min(--ctx, physischer Horizont), geteilter Cache ohne Zusatz-Abrufe |
 | R75 (Raw-Socket-Metrik-Abruf) | **behoben soweit angemessen** (Task 15d.4): Framing-Validierung (chunked/Encoding/widersprüchliche/ungültige Content-Length/truncated abgelehnt); verbleibende Einschränkung: DNS nicht deadline-gebunden (Upstream muss IP-Literal sein) — bewusst zurückgestellt und dokumentiert |
 | R76 (inkonsistente Fehlerklassifikation) | **behoben** (Task 15d.4): permanenter Kontextmangel einheitlich `prompt + margin >= Horizont` → 400, sonst transient → 503; identische Klassifikation mit und ohne Metriken |
 | R77 (veraltete HTTP-Fehlersemantik-Doku) | **behoben** (Task 15d.4): `adapter/README.md` 13.2/13.6 korrigiert, neuer Abschnitt 14 |
-| R52 (LAN-Vertrauensgrenze) | **bewertet** (Task 15d.4, Read-only): möglicher Migrationsblocker für Task 16a, Entscheidung offen (Abschnitt 2) |
+| R52 (LAN-Vertrauensgrenze) | **behoben** (Task 15d.5b): WireGuard-Backend-Netz 10.78.0.0/24 (Hub Flint 2, Peer gpu25); Adapter bindet ausschließlich 10.78.0.10:8886, direkte LAN-Erreichbarkeit aufgelöst und verifiziert (Abschnitt 2, `docs/deployment/staging.md` § 9) |
+| R78 (Drain ohne echte Gesamt-Deadline) | **behoben** (Task 15d.5a): `_drain_request_bounded` liest jetzt per `read1()` mit vor jeder Runde aus der monotonen Deadline neu berechneten Socket-Timeouts; langsam tropfende Clients können die 1,0-s-Gesamtdeadline nicht mehr überschreiten (`adapter/README.md` Abschnitt 15) |
+| R79 (unklare Content-Length-Validierung) | **behoben** (Task 15d.5a): zentrale, eindeutige Framing-Validierung vor jeder Verarbeitung — negative/wertende/leere/nichtnumerische/kommagetrennte/mehrfache Content-Length-Header und Transfer-Encoding (auch in Kombination) werden mit 400 abgelehnt (kein Drain, Verbindung close, keine Weiterleitung); extrem große Zahlen kontrolliert als oversized (413) ohne unbeschränkte Integer-Konvertierung; gültige Größen über dem Limit weiterhin 413 (`adapter/README.md` Abschnitt 15) |
 
 ## 7. Weiterhin offene Backlog-Punkte (bewusst nicht umgesetzt)
 

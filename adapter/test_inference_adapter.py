@@ -1914,15 +1914,19 @@ class ConnectionSafetyTests(unittest.TestCase):
         self.assertEqual(status, 200)
 
     def test_invalid_content_length_does_not_desync(self):
-        # R60: an invalid content-length declaration is not trusted; the
-        # connection is closed instead of reusing leftover bytes
+        # R60/R79: an invalid content-length declaration is rejected centrally
+        # with a controlled 400; the connection is closed and leftover bytes
+        # (including the pipelined follow-up) are never processed as another
+        # request
         data = self._raw(self.adapter_port,
                          b"POST /llm/v1/models HTTP/1.1\r\nHost: localhost\r\n"
                          b"X-AI-Buddy-Principal: test-user\r\n"
                          b"Content-Length: abc\r\n\r\n" + b"junk" * 20 +
                          b"GET /llm/v1/models HTTP/1.1\r\nHost: localhost\r\n"
                          b"X-AI-Buddy-Principal: test-user\r\n\r\n")
-        self.assertIn(b"HTTP/1.1 405", data)  # POST on /v1/models is rejected
+        self.assertIn(b"HTTP/1.1 400", data)  # R79: invalid framing is a 400
+        self.assertIn(b"invalid content-length", data)
+        self.assertIn(b"connection: close", data.lower())
         self.assertEqual(data.count(b"HTTP/1.1 "), 1)
         status, _, _ = chat_request(self.adapter_port, path="/llm/v1/models",
                                     method="GET", principal="test-user")
@@ -1965,7 +1969,11 @@ class ConnectionSafetyTests(unittest.TestCase):
     def test_slow_body_does_not_delay_error_response(self):
         # R58: the error response is sent before any drain, so a slowly
         # arriving body (200 KB declared, only 100 bytes sent) cannot delay
-        # it; the old drain-first code blocked for the whole request timeout
+        # it; the old drain-first code blocked for the whole request timeout.
+        # The headers and the body may arrive in separate TCP segments (the
+        # adapter does not set TCP_NODELAY), so collect until the complete
+        # error response is visible -- the same prompt-delivery expectation,
+        # bounded by the same 3 s window.
         sock = socket.create_connection(("127.0.0.1", self.adapter_port), timeout=10)
         sock.settimeout(5)
         try:
@@ -1973,7 +1981,17 @@ class ConnectionSafetyTests(unittest.TestCase):
                     b"Content-Length: 200000\r\n\r\n")
             started = time.monotonic()
             sock.sendall(head + b"x" * 100)
-            first = sock.recv(65536)
+            first = b""
+            deadline = started + 3.0
+            while b"not found" not in first and time.monotonic() < deadline:
+                sock.settimeout(max(0.1, deadline - time.monotonic()))
+                try:
+                    chunk = sock.recv(65536)
+                except socket.timeout:
+                    break
+                if not chunk:
+                    break
+                first += chunk
             elapsed = time.monotonic() - started
             self.assertLess(elapsed, 3.0)  # drain budget is 1 s, response first
             self.assertIn(b"HTTP/1.1 404", first)
@@ -1994,6 +2012,280 @@ class ConnectionSafetyTests(unittest.TestCase):
                 self.assertIn(b"gemma-4-31b-g32", payload)
         finally:
             conn.close()
+
+    def test_slow_drip_drain_respects_total_deadline(self):
+        # R78: a client dripping small chunks never triggers the per-read
+        # socket timeout; the bounded drain must still end at its 1 s total
+        # deadline. The pre-fix buffered read() looped internally past the
+        # deadline, so the connection stayed open for the whole drip window.
+        sock = socket.create_connection(("127.0.0.1", self.adapter_port), timeout=10)
+        closed_at = None
+        try:
+            sock.sendall(b"POST /llm/tokenize HTTP/1.1\r\nHost: localhost\r\n"
+                         b"Content-Length: 200000\r\n\r\n")
+            sock.settimeout(5)
+            first = sock.recv(65536)
+            self.assertIn(b"HTTP/1.1 404", first)  # error response comes first
+            self.assertIn(b"connection: close", first.lower())
+            # drip one byte every ~200 ms -- below any per-read timeout -- and
+            # measure when the server actually closes the connection; that is
+            # when the bounded drain has finished (the test must verify the
+            # drain completion, not just the pre-sent error response)
+            sock.settimeout(0.2)
+            started = time.monotonic()
+            while time.monotonic() - started < 8.0:
+                try:
+                    sock.sendall(b"x")
+                except OSError:
+                    closed_at = time.monotonic() - started
+                    break
+                try:
+                    data = sock.recv(65536)
+                except socket.timeout:
+                    continue
+                if not data:
+                    closed_at = time.monotonic() - started
+                    break
+        finally:
+            sock.close()
+        self.assertIsNotNone(closed_at, "server never closed the connection")
+        # drain budget 1 s + one read overshoot + generous test tolerance
+        self.assertLess(closed_at, 4.0)
+        # the connection slot was released: a following request still works
+        status, _, _ = chat_request(self.adapter_port, path="/llm/v1/models",
+                                    method="GET", principal="test-user")
+        self.assertEqual(status, 200)
+
+
+class R79FramingTests(unittest.TestCase):
+    """R79: strict, central Content-Length/framing validation.
+
+    Every invalid or ambiguous framing case must be answered locally with a
+    controlled 400 (OpenAI error structure, Connection: close), must not be
+    forwarded upstream and must not desync a reused connection; valid
+    framings keep working, including keep-alive.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.mock = MockUpstream()
+        cls.adapter_port = free_port()
+        cls.adapter = AdapterProcess(cls.mock.port, cls.adapter_port)
+        cls.small_body_port = free_port()
+        cls.small_body_adapter = AdapterProcess(cls.mock.port, cls.small_body_port,
+                                                extra_args=["--max-body-bytes", "1024"])
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.adapter.stop()
+        cls.small_body_adapter.stop()
+        cls.mock.stop()
+
+    def setUp(self):
+        s = self.mock.state
+        with s.lock:
+            s.received_headers = []
+            s.received_max_tokens = []
+
+    @staticmethod
+    def _raw(port, raw_bytes, recv_timeout=5, shutdown_wr=False):
+        """Send raw bytes and return everything received until close/timeout."""
+        sock = socket.create_connection(("127.0.0.1", port), timeout=10)
+        sock.settimeout(recv_timeout)
+        data = b""
+        try:
+            try:
+                sock.sendall(raw_bytes)
+                if shutdown_wr:
+                    sock.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass  # the peer may reject early; the response can still arrive
+            while len(data) < 1000000:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+        except OSError:
+            pass
+        finally:
+            sock.close()
+        return data
+
+    def _assert_invalid(self, data, fragment=b"content-length"):
+        # actual status, OpenAI error structure, announced close, exactly one
+        # response (no follow-up bytes misparsed as another request)
+        self.assertIn(b"HTTP/1.1 400", data)
+        self.assertIn(b'"error"', data)
+        self.assertIn(b"invalid_request_error", data)
+        self.assertIn(fragment, data.lower())
+        self.assertIn(b"connection: close", data.lower())
+        self.assertEqual(data.count(b"HTTP/1.1 "), 1)
+
+    def _assert_no_upstream(self):
+        s = self.mock.state
+        with s.lock:
+            self.assertEqual(s.received_headers, [])
+            self.assertEqual(s.received_max_tokens, [])
+
+    def test_missing_content_length_is_valid_and_keeps_keep_alive(self):
+        # R79: a missing content-length means no declared body; the request is
+        # forwarded and the keep-alive connection stays reusable
+        data = self._raw(self.adapter_port,
+                         b"POST /llm/v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                         b"X-AI-Buddy-Principal: test-user\r\n"
+                         b"Content-Type: application/json\r\n\r\n")
+        self.assertIn(b"HTTP/1.1 200", data)
+        self.assertNotIn(b"connection: close", data.lower())
+        s = self.mock.state
+        with s.lock:
+            self.assertTrue(s.received_max_tokens)  # forwarded upstream
+
+    def test_zero_content_length_is_valid(self):
+        # R79: Content-Length: 0 is a valid empty body declaration
+        data = self._raw(self.adapter_port,
+                         b"POST /llm/v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                         b"X-AI-Buddy-Principal: test-user\r\n"
+                         b"Content-Type: application/json\r\n"
+                         b"Content-Length: 0\r\n\r\n")
+        self.assertIn(b"HTTP/1.1 200", data)
+        self.assertNotIn(b"connection: close", data.lower())
+        s = self.mock.state
+        with s.lock:
+            self.assertTrue(s.received_max_tokens)
+
+    def test_valid_positive_content_length_is_forwarded(self):
+        # R79: a valid positive declaration is read and forwarded; keep-alive
+        # is preserved because the body was fully consumed
+        body = b'{"model":"m","messages":[{"role":"user","content":"hi"}]}'
+        data = self._raw(self.adapter_port,
+                         b"POST /llm/v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                         b"X-AI-Buddy-Principal: test-user\r\n"
+                         b"Content-Type: application/json\r\n"
+                         b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+        self.assertIn(b"HTTP/1.1 200", data)
+        self.assertNotIn(b"connection: close", data.lower())
+        s = self.mock.state
+        with s.lock:
+            self.assertTrue(s.received_headers)
+
+    def test_negative_content_length_rejected(self):
+        # R79: negative values must never reach rfile.read(-n) (read-to-EOF);
+        # the write side is shut down so the pre-fix read-to-EOF cannot stall
+        data = self._raw(self.adapter_port,
+                         b"POST /llm/v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                         b"X-AI-Buddy-Principal: test-user\r\n"
+                         b"Content-Length: -5\r\n\r\n" + b"x" * 5,
+                         shutdown_wr=True)
+        self._assert_invalid(data)
+        self._assert_no_upstream()
+
+    def test_explicit_plus_content_length_rejected(self):
+        data = self._raw(self.adapter_port,
+                         b"POST /llm/v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                         b"X-AI-Buddy-Principal: test-user\r\n"
+                         b"Content-Length: +5\r\n\r\n" + b"x" * 5)
+        self._assert_invalid(data)
+        self._assert_no_upstream()
+
+    def test_empty_content_length_rejected(self):
+        data = self._raw(self.adapter_port,
+                         b"POST /llm/v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                         b"X-AI-Buddy-Principal: test-user\r\n"
+                         b"Content-Length: \r\n\r\n")
+        self._assert_invalid(data)
+        self._assert_no_upstream()
+
+    def test_non_numeric_content_length_rejected(self):
+        data = self._raw(self.adapter_port,
+                         b"POST /llm/v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                         b"X-AI-Buddy-Principal: test-user\r\n"
+                         b"Content-Length: abc\r\n\r\n" + b"junk" * 5)
+        self._assert_invalid(data)
+        self._assert_no_upstream()
+
+    def test_duplicate_identical_content_length_rejected(self):
+        # R79: duplicates are ambiguous even when their values are identical
+        data = self._raw(self.adapter_port,
+                         b"POST /llm/v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                         b"X-AI-Buddy-Principal: test-user\r\n"
+                         b"Content-Length: 5\r\n"
+                         b"Content-Length: 5\r\n\r\n" + b"x" * 5)
+        self._assert_invalid(data, fragment=b"ambiguous content-length")
+        self._assert_no_upstream()
+
+    def test_duplicate_conflicting_content_length_rejected(self):
+        data = self._raw(self.adapter_port,
+                         b"POST /llm/v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                         b"X-AI-Buddy-Principal: test-user\r\n"
+                         b"Content-Length: 5\r\n"
+                         b"Content-Length: 6\r\n\r\n" + b"x" * 5)
+        self._assert_invalid(data, fragment=b"ambiguous content-length")
+        self._assert_no_upstream()
+
+    def test_comma_separated_content_length_rejected(self):
+        data = self._raw(self.adapter_port,
+                         b"POST /llm/v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                         b"X-AI-Buddy-Principal: test-user\r\n"
+                         b"Content-Length: 5, 5\r\n\r\n" + b"x" * 5)
+        self._assert_invalid(data)
+        self._assert_no_upstream()
+
+    def test_extreme_numeric_content_length_controlled(self):
+        # R79: a huge digit string is treated as oversized without an
+        # unbounded integer conversion -- answered 413, never hung or crashed
+        data = self._raw(self.adapter_port,
+                         b"POST /llm/v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                         b"X-AI-Buddy-Principal: test-user\r\n"
+                         b"Content-Length: " + b"9" * 5000 + b"\r\n\r\n")
+        self.assertIn(b"HTTP/1.1 413", data)
+        self.assertIn(b"too large", data)
+        self.assertIn(b"connection: close", data.lower())
+        self.assertEqual(data.count(b"HTTP/1.1 "), 1)
+        self._assert_no_upstream()
+
+    def test_valid_size_above_body_limit_rejected(self):
+        # R79: a syntactically valid size above the cap is still 413
+        data = self._raw(self.small_body_port,
+                         b"POST /llm/v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                         b"X-AI-Buddy-Principal: test-user\r\n"
+                         b"Content-Length: 5000\r\n\r\n" + b"q" * 5000)
+        self.assertIn(b"HTTP/1.1 413", data)
+        self.assertIn(b"too large", data)
+        self.assertIn(b"connection: close", data.lower())
+        self._assert_no_upstream()
+
+    def test_transfer_encoding_without_content_length_rejected(self):
+        data = self._raw(self.adapter_port,
+                         b"POST /llm/v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                         b"X-AI-Buddy-Principal: test-user\r\n"
+                         b"Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+        self.assertIn(b"HTTP/1.1 400", data)
+        self.assertIn(b"transfer-encoding", data.lower())
+        self.assertIn(b"connection: close", data.lower())
+        self.assertEqual(data.count(b"HTTP/1.1 "), 1)
+        self._assert_no_upstream()
+
+    def test_transfer_encoding_with_content_length_rejected(self):
+        # R79: the TE+CL combination is rejected (transfer-encoding wins)
+        data = self._raw(self.adapter_port,
+                         b"POST /llm/v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                         b"X-AI-Buddy-Principal: test-user\r\n"
+                         b"Transfer-Encoding: chunked\r\n"
+                         b"Content-Length: 5\r\n\r\n" + b"x" * 5)
+        self.assertIn(b"HTTP/1.1 400", data)
+        self.assertIn(b"transfer-encoding", data.lower())
+        self.assertIn(b"connection: close", data.lower())
+        self.assertEqual(data.count(b"HTTP/1.1 "), 1)
+        self._assert_no_upstream()
+
+    def test_invalid_framing_at_healthz_rejected(self):
+        # R79: special paths like /healthz respect the central validation --
+        # invalid framing is a controlled 400, not a 200
+        data = self._raw(self.adapter_port,
+                         b"GET /llm/healthz HTTP/1.1\r\nHost: localhost\r\n"
+                         b"Content-Length: abc\r\n\r\n")
+        self._assert_invalid(data)
+        self.assertEqual(data.count(b"HTTP/1.1 "), 1)
 
 
 if __name__ == "__main__":

@@ -630,3 +630,65 @@ Regressionstests vor den Korrekturen fehlschlagen: R58/R60 4 FAIL + 1 ERROR
 8 FAIL + 2 ERROR (Unit) plus 2 FAIL (HTTP), R55 das Credential-Leck bei
 HTTPS-zu-HTTP-Downgrade im alten netloc-Handler belegt, R54 die fehlende
 authentifizierte WebUI-Prüfung belegt.
+
+---
+
+## 15. Task 15d.5a: HTTP-Härtung (R78–R79)
+
+### 15.1 Echte Gesamt-Deadline beim Body-Drain (R78)
+
+**Problem:** `_drain_request_bounded()` las mit `self.rfile.read(n)` — ein
+gepuffertes `read(n)` läuft intern so lange, bis `n` Bytes oder EOF erreicht
+sind; der Socket-Timeout wurde nur einmal pro `read()`-Aufruf gesetzt und gilt
+dann für jeden internen `recv()`. Ein Client, der langsam und kontinuierlich
+kleine Datenmengen sendet (Slow Drip), löst daher nie den einzelnen
+Socket-Timeout aus, und die 1,0-Sekunden-Gesamtdeadline wurde nie erzwungen.
+
+**Korrektur:** Jede Drain-Runde liest jetzt mit `read1()` — genau ein
+unterlagerter Socket-Read, der zurückkehrt, sobald irgendeine Daten verfügbar
+ist, statt bis zur Puffer-Füllung zu warten. Vor jeder Runde wird die verbleibende
+Zeit aus der monotonen Deadline neu berechnet und der Socket-Timeout entsprechend
+nachgerüstet; der ursprüngliche Timeout wird zuverlässig wiederhergestellt.
+Das Byte-Limit (65536) und die Gesamt-Deadline (1,0 s) bleiben erhalten; EOF,
+Timeout und Verbindungsfehler werden kontrolliert behandelt; die Fehlerantwort
+wird weiterhin vor dem Drain ausgeliefert; `Connection: close` bleibt;
+oversized 413-Bodies werden weiterhin nicht gedrainet. Keine zusätzlichen
+Threads oder Dependencies.
+
+### 15.2 Strikte Content-Length-Validierung (R79)
+
+**Problem:** Ungültige, negative oder mehrdeutige Content-Length-Angaben wurden
+nicht durchgehend vor der Verarbeitung abgelehnt: negative Werte erreichten
+`rfile.read(-n)` (Lesen bis EOF); explizite Pluszeichen, leere, nichtnumerische,
+kommagetrennte und mehrfache Header wurden als „nicht vorhanden" behandelt und
+der Request trotzdem verarbeitet; `/healthz` ignorierte fehlerhaftes Framing.
+
+**Korrektur:** Die zentrale `_validate_framing()` läuft zuerst in `_route()` —
+vor frühen Rückgaben, Sonderpfaden (wie `/healthz`) und der Upstream-Weiterleitung:
+
+- Fehlende Content-Length bedeutet keinen deklarierten Body (gültig);
+  `Content-Length: 0` ist gültig.
+- Akzeptiert wird ausschließlich eine einzelne, nichtnegative dezimale
+  Ganzzahl (ASCII-Ziffern). Mehrfache Header (auch bei identischen Werten),
+  kommagetrennte/widersprüchliche Angaben, explizite Vorzeichen, leere und
+  nichtnumerische Werte werden abgelehnt: HTTP 400 in der bestehenden
+  OpenAI-kompatiblen Fehlerstruktur, `Connection: close`, kein Body-Drain
+  (die Länge ist uneindeutig), keine Weiterleitung an Gewell.
+- Nicht unterstütztes Transfer-Encoding wird weiterhin abgelehnt — auch in
+  Kombination mit Content-Length (Transfer-Encoding entscheidet).
+- Extrem große Ziffernfolgen werden kontrolliert behandelt: führende Nullen
+  tragen keine Größe, und eine breitere Ziffernfolge als das Body-Limit ist
+  sicher als oversized gewertet → 413, ohne unbeschränkte Integer-Konvertierung.
+- Gültige Body-Größen oberhalb des Limits werden weiterhin mit 413 abgelehnt.
+- Die validierte Länge wird einmal ermittelt und konsistent für Body-Read,
+  Reject-Drain und die Connection-Reuse-Entscheidung verwendet.
+
+### 15.3 Testnachweis
+
+196 Tests grün (79 kv_budget + 117 Adapter). Neu: der R78-Slow-Drip-Test
+prüft die tatsächliche Drain-Beendigung (Verbindungsende innerhalb der
+Deadline, Connection-Slot freigegeben, Folge-Request funktioniert) und nicht
+nur die vorher gesendete Fehlerantwort; `R79FramingTests` deckt 15 Framing-
+Fälle ab (jeweils mit tatsächlichem Status, Verbindungsende und ausbleibender
+Upstream-Weiterleitung). Pre-Fix-Nachweis bei 351c1fe: 11 von 17
+neuen/aktualisierten Tests schlagen vor den Korrekturen fehl.
