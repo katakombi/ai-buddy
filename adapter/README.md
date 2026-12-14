@@ -413,8 +413,9 @@ serverseitiger Deckel (`--budget-ceiling`) begrenzt jedes effektive
 Budget; `ceiling <= 0` bedeutet **keinen** zusätzlichen statischen Deckel,
 nicht unbegrenzten KV-Speicher. Eine Budgetentscheidung ist nie null,
 negativ oder unlimitiert: sie ist entweder `>= 1` oder ein kontrollierter
-Fehler (HTTP 400 mit Grund `kv-pool-exhausted`,
-`kv-budget-insufficient` oder `prompt-too-large`).
+Fehler mit geklärter HTTP-Semantik (R73/R76): `prompt-too-large` → 400
+(permanenter Kontextmangel), `kv-pool-exhausted`/`kv-budget-insufficient`
+→ 503 (temporer Mangel).
 
 ### 13.3 Schätzparameter (Schätzungen, keine Garantien)
 
@@ -463,12 +464,13 @@ werden zur Laufzeit **nicht** ausgewertet.
   (`horizon − prompt~ − margin`, R67), einen positiven Deckel, einen
   bekannten Horizont und explizite kleinere Client-Limits.
 - **Tatsächlich erschöpfter Pool (0 freie Tokens) ist kein Metrik-Ausfall**:
-  kontrollierter 400 (`kv-pool-exhausted`), niemals ein Rückfall auf den
+  kontrollierter 503 (`kv-pool-exhausted`), niemals ein Rückfall auf den
   gesamten Kontext-Horizont (R61).
-- Verbleibt kein positives Budget → kontrollierter 400
-  (`kv-budget-insufficient` bzw. `prompt-too-large`, je nachdem ob der
-  Prompt allein den Horizont sprengt), niemals ein künstliches Anheben auf
-  4096 (R62).
+- Verbleibt kein positives Budget → kontrollierter Fehler: `prompt-too-large`
+  (HTTP 400), wenn Prompt-Schätzung plus Marge den bekannten Horizont
+  erreicht oder überschreitet (R76 — dieselbe Klassifikation wie im dynamischen
+  Pfad), sonst `kv-budget-insufficient` (HTTP 503), niemals ein künstliches
+  Anheben auf 4096 (R62).
 - Eine teils lesbare Exposition (Kapazität ohne freie Bytes) gilt als
   fehlgeschlagener Refresh — „fehlend“ ist nicht „null“.
 
@@ -544,3 +546,97 @@ stdlib-only und dependency-frei; die Hilfsfunktionen `_count_prompt_value`
 und `_sanitize_requested` liegen im Modul, die Deadline-Fetch-Funktion
 `fetch_metrics_text` im Adapter (der ZKRD-Fork kann seine eigene
 Upstream-Anbindung behalten oder die Funktion direkt übernehmen).
+## 14. Task 15d.4: Verbindungssicherheit und Review-Korrekturen (R58–R60, R74–R77)
+
+Das Review nach Task 15d.2b identifizierte weitere Befunde; alle waren gegen
+den aktuellen Code verifiziert und sind korrigiert (R77 ist diese
+Dokumentation selbst).
+
+### 14.1 HTTP-Verbindungsbehandlung (R58–R60)
+
+**Grundregel (R60):** Wenn ein Request-Body nicht vollständig und eindeutig
+konsumiert wurde, darf die Verbindung nicht für weitere Requests
+wiederverwendet werden. Correctly verarbeitete Requests behalten ihr
+Keep-Alive unverändert.
+
+- **Zentrale Durchsetzung:** Ein `handle_one_request`-Override setzt nach
+  jedem Request das Flag `close_connection`, wenn ein deklarierter Body
+  nicht (vollständig und eindeutig) konsumiert wurde. Abgedeckt sind damit
+  alle frühen Pfade: `/healthz` und `/` mit Body (200 ohne Body-Lesen —
+  der Close wird jetzt zusätzlich im Header angekündigt), nicht unterstützte
+  Methoden (501, z. B. PATCH mit Body), unbekannte Routen (404),
+  Authentifizierungsfehler (401/403), 413 und 503, ungültige oder
+  mehrdeutige `Content-Length`-Angaben sowie `Transfer-Encoding`-Varianten.
+- **Transfer-Encoding:** Chunked und andere Framing-Varianten werden mit
+  einem kontrollierten 400 `invalid_request_error` abgelehnt, statt ohne
+  Body weitergeleitet zu werden (der Gateway sendet regulär
+  `Content-Length`; der ablehnende Pfad verhindert zusätzlich TE.CL-Smuggling).
+- **`Content-Length: 0`:** wird jetzt beantwortet, statt die Verbindung hängen zu lassen (der frühe
+  Return greift nur, wenn wirklich eine Fehlerantwort senden wurde —
+  `_reject_sent`-Flag).
+- **Begrenztes Drain (R58):** `_reject` sendet die Fehlerantwort ZUERST
+  (ein langsam sendender Client kann sie nie verzögern) und drainet danach
+  höchstens 65536 Bytes innerhalb von maximal 1.0 s (keine
+  Hintergrundthreads; Socket-Timeout wird pro Lesen neu scharfgestellt und
+  danach restauriert). Danach schließt die Verbindung immer. Ein
+  Größenlimit allein verhindert keine lange Blockierung — deshalb sind Byte-
+  und Zeitbudget beides begrenzt. Der B01-Desync-Schutz bleibt erhalten.
+
+**Regressionstests:** `ConnectionSafetyTests` (8) plus der verstärigte
+B01-Desync-Test (R59: erwarteter 404-Status und -Body, `Connection: close`,
+exakt eine Antwort, pipelinede Bytes werden nicht als weiterer Request
+verarbeitet, Folge-Request auf neuer Verbindung erfolgreich — der alte Test
+prüfte nur die Abwesenheit von „Bad request syntax").
+
+### 14.2 Konsistente Kontextgrenze in /props (R74)
+
+`/props` meldet jetzt dieselbe effektive maximale Kontextgröße wie die
+dynamische Budgetierung: Minimum aus explizitem `--ctx` (wenn positiv) und
+bekanntem physischem Horizont; ein expliziter `--ctx` kann den physischen
+Horizont nicht überschreiben. Die Quelle ist derselbe Cache wie bei den
+Budgetentscheidungen (`set_budget_cache`), es entstehen keine zusätzlichen
+Metrik-Abrufe; bei unbekanntem Horizont bleibt der bisherige verlorene
+Live-Fetch bzw. `--ctx-fallback` als Fallback erhalten. Die dynamisch freie
+KV-Reserve wird weiterhin nie als Kontextgröße gemeldet.
+
+### 14.3 Validierter Metrik-Abruf (R75)
+
+`fetch_metrics_text` prüft die Antwort-Framing, bevor der Body als Snapshot
+gilt: Chunked-Transfer-Encoding, `Content-Encoding`, widersprüchliche oder
+ungültige `Content-Length`-Header und vorzeitig abgebrochene Antworten
+(truncated) lösen `MetricsFetchError` auf und werden nie als Snapshots
+veröffentlicht. Die monotone Gesamt-Deadline (R70) und das 1-MiB-Limit
+bleiben erhalten.
+
+**Unterstützte Upstream-Annahmen (dokumentiert):** Gewells `/metrics`
+antwortet mit `Content-Length` + `Connection: close` (verifiziert
+2026-12-14); die Antwort endet entweder über die deklarierte Länge oder über
+den Verbindungsende-Zustand. **Bekannte Einschränkung:** Die DNS-Auflösung
+selbst wird von der Gesamt-Deadline nicht begrenzt — der Upstream muss eine
+IP-Literal sein (wird so konfiguriert). Eine vollständige allgemeine
+HTTP-Client-Implementierung wurde bewusst nicht entwickelt
+(unverhältnismäßig komplex für einen lokalen Endpoint); die verbleibende
+Einschränkung wird hiermit zurückgestellt und dokumentiert.
+
+### 14.4 Einheitliche Fehlerklassifikation an der Kontextgrenze (R76)
+
+Permanenter Kontextmangel ist jetzt überall derselbe Test:
+`prompt_tokens + margin >= bekannter maximaler Kontext` → HTTP 400
+`prompt-too-large` (der Prompt kann selbst mit vollem Pool nie passen).
+Ist der Prompt grundsätzlich zulässig, die momentane KV-Reserve aber nicht
+ausreichend → HTTP 503 (`kv-pool-exhausted`/`kv-budget-insufficient`).
+Die Klassifikation ist identisch, ob aktuelle Metriken verfügbar sind oder
+nicht, sofern dieselbe maximale Kontextgrenze bekannt ist (der Fallback
+brauchte dafür bereits `remaining <= 0`; der dynamische Pfad nutzte
+vorher `prompt >= horizon` ohne Marge). Grenzwert-Konvention:
+Prompt-Schätzung plus Marge, die exakt den Horizont erreicht, ist zu groß
+(null Rest). Die OpenAI-kompatible Fehlerstruktur bleibt unverändert.
+
+### 14.5 Testnachweis
+
+180 Tests grün (79 kv_budget + 101 Adapter). Nachgewiesen, dass die neuen
+Regressionstests vor den Korrekturen fehlschlagen: R58/R60 4 FAIL + 1 ERROR
+(der Slow-Body-Test blockierte im alten Drain-first-Code), R74/R75/R76
+8 FAIL + 2 ERROR (Unit) plus 2 FAIL (HTTP), R55 das Credential-Leck bei
+HTTPS-zu-HTTP-Downgrade im alten netloc-Handler belegt, R54 die fehlende
+authentifizierte WebUI-Prüfung belegt.

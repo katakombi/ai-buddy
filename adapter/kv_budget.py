@@ -496,6 +496,14 @@ def decide_budget(body, mode, ceiling=-1, margin=1024, fallback=4096,
     reasons distinguish client faults (prompt-too-large -> HTTP 400) from
     transient resource states (kv-pool-exhausted, kv-budget-insufficient ->
     HTTP 503; task 15d.2b R73).
+
+    R76 (task 15d.4): a prompt is permanently too large exactly when
+    ``prompt_tokens + margin >= known maximum context`` -- the same test the
+    metrics fallback applies (``remaining <= 0``). The classification is
+    therefore identical whether or not live metrics are available, as long as
+    the same maximum context limit is known. Boundary convention: a prompt
+    whose estimate plus margin exactly equals the horizon is too large
+    (zero remaining room).
     """
     if mode not in ("fill", "cap"):
         raise ValueError("mode must be 'fill' or 'cap', got %r" % (mode,))
@@ -585,7 +593,10 @@ def decide_budget(body, mode, ceiling=-1, margin=1024, fallback=4096,
     if free_tokens <= 0:
         # R61: the pool is genuinely exhausted. Never fall back to the full
         # horizon and never treat this as missing metrics.
-        reason = ("prompt-too-large" if horizon and prompt >= horizon
+        # R76: the permanent-shortage test is identical to the fallback's
+        # (prompt + margin >= horizon), so the 400-vs-503 classification
+        # never depends on whether live metrics happen to be available.
+        reason = ("prompt-too-large" if horizon and prompt + margin >= horizon
                   else "kv-pool-exhausted")
         return body, _decision(**common, action="error", reason=reason)
 
@@ -602,7 +613,10 @@ def decide_budget(body, mode, ceiling=-1, margin=1024, fallback=4096,
     if raw_cap <= 0:
         # R62: no artificial bump to the preferred minimum. Distinguish a
         # temporary KV shortage from a fundamentally too large prompt.
-        if horizon and prompt >= horizon:
+        # R76: prompt + margin >= horizon (the same test the fallback uses)
+        # marks a permanent context shortage (HTTP 400); anything else is a
+        # transient shortage (HTTP 503).
+        if horizon and prompt + margin >= horizon:
             reason = "prompt-too-large"
         else:
             reason = "kv-budget-insufficient"

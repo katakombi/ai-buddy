@@ -20,6 +20,9 @@ Design rules:
 - bounded per-request timeouts, bounded log files (tail-kept rotation)
 - no secrets in logs: keys are only used inside request headers and are
   never written to any log or state file
+- R43/R55: the Authorization credential is stripped before any redirect that
+  leaves the origin (foreign host, different port or an HTTPS-to-HTTP
+  downgrade), so a monitoring key can never reach another server
 - no HTTP endpoint is served by the monitor (no public surface)
 - state changes are logged as JSONL events; periodic samples and a JSON
   state snapshot support the later statistics page
@@ -40,6 +43,7 @@ import ssl
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 DEFAULT_CONFIG = {
@@ -68,6 +72,61 @@ REASONS = (
 )
 
 
+def _origin_parts(url):
+    """Return (scheme, host, effective port) of a URL, or None if unparseable.
+
+    R55: the effective port matters because an explicit :443 and an implicit
+    one are the same origin, while http:// and https:// are never the same
+    origin even for an identical host and port number.
+    """
+    try:
+        parts = urllib.parse.urlsplit(url)
+        scheme = (parts.scheme or "").lower()
+        host = (parts.hostname or "").lower()
+        port = parts.port
+    except ValueError:
+        return None
+    if not scheme or not host:
+        return None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return scheme, host, port
+
+
+class _CredentialSafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """R43/R55: never forward the Authorization credential across origins.
+
+    A redirect counts as same-origin only when scheme, host and effective
+    port all match (R55: a plain netloc comparison let an HTTPS-to-HTTP
+    downgrade to the same host through, because both netlocs lack an explicit
+    port). On any cross-origin redirect -- foreign host, different port or a
+    scheme downgrade -- the Authorization header is removed before the request
+    is re-issued, so a monitoring credential can never reach another origin
+    even if the origin or an intermediate hop misbehaves. Parse failures fail
+    safe: the credential is dropped. This handler is the shared R55 code
+    correction, kept identical to the staging monitor's copy; deploying it to
+    the production monitor requires separate approval.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        try:
+            newreq = super().redirect_request(req, fp, code, msg, headers, newurl)
+        except ValueError:
+            # unparseable redirect target: fail safe and do not continue
+            # with the credential attached (the caller sees an HTTP error)
+            return None
+        if newreq is None:
+            return None
+        target = _origin_parts(newurl)
+        source = _origin_parts(req.full_url)
+        if target is None or source is None or target != source:
+            # Fail safe: drop the credential whenever the origin differs or
+            # the comparison itself fails.
+            newreq.headers.pop("Authorization", None)
+            newreq.unredirected_hdrs.pop("Authorization", None)
+        return newreq
+
+
 class Monitor:
     def __init__(self, config_path, log_dir):
         self.config_path = config_path
@@ -78,6 +137,10 @@ class Monitor:
         self.last_sample = 0.0
         self.stop = False
         os.makedirs(log_dir, exist_ok=True)
+        self._opener = urllib.request.build_opener(
+            _CredentialSafeRedirectHandler,
+            urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+        )
 
     # ------------------------------------------------------------------ config
 
@@ -230,7 +293,7 @@ class Monitor:
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         started = time.monotonic()
         try:
-            with urllib.request.urlopen(req, timeout=timeout, context=ssl.create_default_context()) as resp:
+            with self._opener.open(req, timeout=timeout) as resp:
                 chunk = resp.read(65536)
                 latency_ms = int((time.monotonic() - started) * 1000)
                 return resp.status, chunk, {"latency_ms": latency_ms, "status_code": resp.status}

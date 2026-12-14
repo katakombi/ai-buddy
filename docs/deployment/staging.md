@@ -232,7 +232,7 @@ Task 15c macht Staging dauerhaft nutzbar und aktualisiert HyoAI auf v1.9.1
 | Staging-Backend (8887) | nur Statusseite hinter Bearer-Gate | statische HyoAI-WebUI (v1.9.1) unter `/` hinter Basic-Auth, Statusseite unter `/_status`, `/llm/*`-Weiterleitung zum Gateway, öffentliche `/healthz` |
 | Flint-2-Gateway (9100) | installiert, gestoppt, kein Autostart | dauerhafter procd-Dienst (nobody), Autostart (rc.d K10/S99), Auto-Restart (respawn), dauerhafter Key-Store |
 | gpu25-Adapter (8886) | validiert, Prozess beendet | dauerhafte systemd-User-Unit (Restart=always, MemoryMax 512M, TasksMax 64), Autostart (enable + Lingering) |
-| Staging-Monitor | — | `staging-monitor.py` (healthz/webui/llm/llm_gate, keine Inferenz), cron-Watchdog + @reboot |
+| Staging-Monitor | — | `staging-monitor.py` (healthz/webui/webui_auth/llm/llm_gate, keine Inferenz; R54: authentifizierter WebUI-Abruf, R55: origin-sichere Redirects), cron-Watchdog + @reboot |
 | HyoAI-Frontend | v1.9.0 | v1.9.1 (Produktion + Staging, gemeinsamer statischer Build, Blue-Green-Swap mit Rollback) |
 
 Der Zugriffsschutz ist jetzt dreistufig: WebUI und `/config.json` per HTTP-Basic
@@ -248,5 +248,10 @@ bei 21:14 war ein externer IPv4-BAN der Heim-IP gegenüber Uberspace, nicht durc
 15c verursacht.
 
 Backlog (dokumentiert, NICHT implementiert): siehe `docs/backlog/` —
-Dependency-Härtung, Gateway-Adapter-LAN-Verschlüsselung, vertrauenswürdige
-Client-IP-Weiterleitung von Uberspace, Gewell-SSE-Pufferung, CPU-Notfall-LLM.
+Dependency-Härtung, Gateway-Adapter-LAN-Verschlüsselung (R52-Bewertung
+2026-12-14: möglicher Migrationsblocker für Task 16a, Entscheidung offen),
+vertrauenswürdige Client-IP-Weiterleitung von Uberspace, CPU-Notfall-LLM.
+Die frühere Annahme „Gewell puffert die gesamte SSE-Antwort“ ist durch die
+Messungen aus Task 15d.3 korrigiert (inkrementelles Streaming nachgewiesen);
+B04 ist nicht mehr reproduzierbar (persönliche Abnahme erfolgreich, Ursache
+ungeklärt) — Details in `docs/backlog/staging-followups.md`.

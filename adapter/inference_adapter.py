@@ -172,13 +172,20 @@ BUDGET_ERROR_STATUS = {
 
 METRICS_READ_LIMIT = 1024 * 1024   # bound the /metrics exposition size (R64)
 
+# R58 (task 15d.4): bounds for the best-effort request-body drain that early
+# error responses may perform. A size limit alone does not bound the wait --
+# a slowly sending client could stall a full-body drain indefinitely -- so
+# both the drained bytes and the total drain time are capped.
+REJECT_DRAIN_LIMIT = 65536
+REJECT_DRAIN_SECONDS = 1.0
+
 
 class MetricsFetchError(Exception):
     """The /metrics fetch failed, exceeded its deadline or size limit (R70)."""
 
 
 def fetch_metrics_text(host, port, timeout, read_limit=METRICS_READ_LIMIT):
-    """GET /metrics with a hard TOTAL deadline (R70).
+    """GET /metrics with a hard TOTAL deadline (R70) and validated framing (R75).
 
     A per-recv socket timeout does not bound the total fetch duration: an
     upstream that dribbles small amounts of data keeps every individual read
@@ -188,6 +195,19 @@ def fetch_metrics_text(host, port, timeout, read_limit=METRICS_READ_LIMIT):
     connection is always closed. The fetch runs synchronously in the calling
     thread -- no background threads are created. Inference timeouts are not
     affected.
+
+    Framing validation (R75): only plain HTTP/1.x responses are accepted.
+    Chunked transfer encoding, content encodings, contradictory or invalid
+    Content-Length headers raise MetricsFetchError, and a body shorter than
+    the declared Content-Length (truncated response) is rejected instead of
+    being published as a snapshot. Supported upstream assumptions: the
+    endpoint terminates the response with either a correct Content-Length or
+    a connection close -- gewell's /metrics does both (Connection: close plus
+    Content-Length, verified 2026-12-14). DNS resolution itself is NOT
+    bounded by the deadline, so the upstream must be an IP literal (the
+    adapter is always configured that way). A fuller general HTTP client was
+    deliberately NOT implemented (disproportionate complexity for one local
+    endpoint); the remaining limitation is documented in adapter/README.md.
     """
     timeout = max(0.001, float(timeout))
     deadline = time.monotonic() + timeout
@@ -222,14 +242,62 @@ def fetch_metrics_text(host, port, timeout, read_limit=METRICS_READ_LIMIT):
             parts = status.split(" ", 2)
             if len(parts) < 2 or not parts[1].startswith("2"):
                 raise MetricsFetchError("unexpected metrics status: %s" % status.strip())
-            while True:
-                sock.settimeout(remaining())
-                chunk = sock.recv(65536)
-                if not chunk:
-                    break
-                body += chunk
-                if len(body) > read_limit:
+
+            # R75: validate the response framing before trusting the body
+            content_lengths = []
+            content_encoding = None
+            transfer_encoding = None
+            for line in header_blob.split(b"\r\n")[1:]:
+                name, _, value = line.partition(b":")
+                low = name.decode("ascii", "replace").strip().lower()
+                val = value.decode("ascii", "replace").strip()
+                if low == "content-length":
+                    content_lengths.append(val)
+                elif low == "content-encoding":
+                    content_encoding = val
+                elif low == "transfer-encoding":
+                    transfer_encoding = val
+            if transfer_encoding:
+                raise MetricsFetchError("unsupported transfer encoding: %s" % transfer_encoding)
+            if content_encoding:
+                raise MetricsFetchError(
+                    "compressed metrics responses are not supported: %s" % content_encoding)
+            declared_length = None
+            if content_lengths:
+                if len(set(content_lengths)) > 1:
+                    raise MetricsFetchError("contradictory content-length headers")
+                try:
+                    declared_length = int(content_lengths[0])
+                except ValueError:
+                    raise MetricsFetchError("invalid content-length: %s" % content_lengths[0])
+                if declared_length > read_limit:
                     raise MetricsFetchError("metrics response exceeds the read limit")
+
+            if declared_length is not None:
+                # read exactly the declared number of bytes; an early EOF is
+                # a truncated response and must never become a snapshot
+                while len(body) < declared_length:
+                    sock.settimeout(remaining())
+                    chunk = sock.recv(min(65536, declared_length - len(body)))
+                    if not chunk:
+                        raise MetricsFetchError(
+                            "truncated metrics response: %d of %d bytes"
+                            % (len(body), declared_length))
+                    body += chunk
+                    if len(body) > read_limit:
+                        raise MetricsFetchError("metrics response exceeds the read limit")
+            else:
+                # no Content-Length and no chunked framing: the response ends
+                # with the connection close (the request asked for it and
+                # gewell honours Connection: close)
+                while True:
+                    sock.settimeout(remaining())
+                    chunk = sock.recv(65536)
+                    if not chunk:
+                        break
+                    body += chunk
+                    if len(body) > read_limit:
+                        raise MetricsFetchError("metrics response exceeds the read limit")
             return body.decode("utf-8", "replace")
         except TimeoutError:
             # the per-operation socket timeout fired: the total deadline is up
@@ -310,11 +378,32 @@ class Props:
     modalities, tool support) from the server that is actually running instead
     of trusting a static config entry. Cached for props_ttl seconds."""
 
-    def __init__(self, upstream, options):
+    def __init__(self, upstream, options, budget_cache=None):
         self.upstream = upstream
         self.options = options
+        self.budget_cache = budget_cache
         self.cached = None
         self.fetched_at = 0.0
+
+    def set_budget_cache(self, budget_cache):
+        """R74: share the dynamic budget cache so /props and the budget
+        decisions agree on the physical context horizon without extra metric
+        fetches (static mode keeps no cache and derives as before)."""
+        self.budget_cache = budget_cache
+
+    def _physical_horizon(self):
+        """Best known physical context horizon, or None when unknown.
+
+        R74: prefers the dynamic budget cache's last known horizon (free, no
+        extra fetch); otherwise one bounded live fetch, the pre-existing
+        behaviour. The dynamic FREE reserve is never reported as a context
+        size -- only the pool capacity horizon.
+        """
+        if self.budget_cache is not None:
+            horizon = self.budget_cache.last_known_horizon()
+            if horizon > 0:
+                return horizon
+        return derive_context_tokens(self.upstream)
 
     def model_alias(self):
         conn, resp = self.upstream.exchange("GET", "/v1/models", {"accept": "application/json"}, None)
@@ -328,7 +417,18 @@ class Props:
     def snapshot(self):
         if self.cached and time.time() - self.fetched_at < self.options.props_ttl:
             return self.cached
-        n_ctx = self.options.ctx or derive_context_tokens(self.upstream) or self.options.ctx_fallback
+        # R74: the effective maximum context is the smaller of the explicit
+        # --ctx configuration and the known physical horizon; an explicit
+        # --ctx may never exceed what the KV pool can actually hold, and the
+        # dynamic budget (R69) uses the same minimum. Unknown capacity keeps
+        # the existing fallback to --ctx-fallback.
+        limits = []
+        if self.options.ctx > 0:
+            limits.append(self.options.ctx)
+        physical = self._physical_horizon()
+        if physical and physical > 0:
+            limits.append(physical)
+        n_ctx = min(limits) if limits else self.options.ctx_fallback
         try:
             alias = self.model_alias()
         except (OSError, ValueError):
@@ -523,6 +623,9 @@ def make_handler(options, upstream, props, system_prompt_text, gateway_secret=""
             _fetch_metrics, ttl=options.budget_ttl,
             max_age=options.budget_max_age,
             wait_timeout=options.budget_wait_timeout)
+        # R74: /props and the dynamic budget must agree on the maximum
+        # context; sharing the cache avoids a second metric fetch
+        props.set_budget_cache(budget_cache)
 
         def _known_context_limit():
             # R69: the best known maximum context size -- the explicit --ctx
@@ -574,44 +677,128 @@ def make_handler(options, upstream, props, system_prompt_text, gateway_secret=""
                     pass
 
         def _reject(self, status, body, ctype=ERROR_JSON, extra=None):
-            """Answer an error for a request that may carry a body. A bounded
-            body is drained first and the connection is then closed, so unread
-            request bytes can never be misread as the start of the next request
-            on a reused keep-alive socket. Without this an early error -- the
-            404 to HyoAI's POST /tokenize probe, for example -- left its body in
-            the socket and desynced the following /v1/chat/completions request
-            into a 'Bad request syntax' 400 (task 15d)."""
-            try:
-                length_int = int(self.headers.get("content-length") or 0)
-            except ValueError:
-                length_int = 0
-            if 0 < length_int <= max_body:
-                try:
-                    remaining = length_int
-                    while remaining > 0:
-                        chunk = self.rfile.read(min(65536, remaining))
-                        if not chunk:
-                            break
-                        remaining -= len(chunk)
-                except OSError:
-                    pass
+            """Answer an error for a request that may carry a body.
+
+            The error response is sent FIRST, so a slowly arriving request
+            body can never delay it (R58). Afterwards at most
+            REJECT_DRAIN_LIMIT bytes are drained within a total budget of
+            REJECT_DRAIN_SECONDS -- purely to keep the socket clean, with no
+            background threads -- and the connection is then closed, so unread
+            request bytes can never be misread as the start of the next
+            request on a reused keep-alive socket. Without this an early error
+            -- the 404 to HyoAI's POST /tokenize probe, for example -- left
+            its body in the socket and desynced the following
+            /v1/chat/completions request into a 'Bad request syntax' 400
+            (task 15d). The previous unbounded full-body drain could be stalled
+            by a slow client for the whole request timeout; both the drained
+            bytes and the total drain time are now capped.
+            """
+            self._reject_sent = True
             self.close_connection = True
             headers = {"connection": "close"}
             headers.update(extra or {})
             self._respond(status, body, ctype, extra=headers)
+            self._drain_request_bounded()
+
+        def _drain_request_bounded(self):
+            """Bounded best-effort drain of a rejected request body (R58).
+
+            Reads at most REJECT_DRAIN_LIMIT bytes within a total budget of
+            REJECT_DRAIN_SECONDS; the socket timeout is re-armed per read and
+            restored afterwards. Any timeout or reset simply ends the drain --
+            the connection is closed by the caller either way.
+            """
+            try:
+                length_int = int(self.headers.get("content-length") or 0)
+            except ValueError:
+                length_int = 0
+            if not (0 < length_int <= max_body):
+                return  # nothing sensible to drain (absent, invalid or oversized)
+            deadline = time.monotonic() + REJECT_DRAIN_SECONDS
+            remaining = min(length_int, REJECT_DRAIN_LIMIT)
+            saved_timeout = None
+            try:
+                saved_timeout = self.connection.gettimeout()
+                while remaining > 0:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        break
+                    try:
+                        self.connection.settimeout(left)
+                        chunk = self.rfile.read(min(65536, remaining))
+                    except OSError:
+                        break  # timeout or reset: the drain budget is spent
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+            finally:
+                try:
+                    self.connection.settimeout(saved_timeout)
+                except (OSError, TypeError, ValueError):
+                    pass
 
         def _read_body(self):
             """Read the request body, enforcing the size cap. Returns None and
-            sends 413 when the body is too large."""
-            length = self.headers.get("content-length")
+            sends 413 when the body is too large. The per-request consumed flag
+            (R60) is set only when the full declared body was actually read.
+            """
+            cl_values = self.headers.get_all("content-length") or []
+            if len(cl_values) > 1:
+                # ambiguous declaration (R60): the body extent is unknown; do
+                # not read, the R60 rule closes the connection afterwards
+                return None
+            length = cl_values[0] if cl_values else None
             try:
                 length_int = int(length) if length else 0
             except ValueError:
+                # invalid declaration (R60): treated as absent; the R60 rule
+                # closes the connection because the extent is unknown
                 length_int = 0
             if length_int > max_body:
                 self._reject(413, error_body("request body too large", "request_too_large"))
                 return None
-            return self.rfile.read(length_int) if length_int else None
+            if not length_int:
+                return None
+            body = self.rfile.read(length_int)
+            if len(body) == length_int:
+                self._request_body_consumed = True
+            return body
+
+        def _request_body_unconsumed(self):
+            """R60: True when a declared request body was not fully and
+            unambiguously consumed, so the connection must not be reused."""
+            if getattr(self, "_request_body_consumed", False):
+                return False
+            headers = getattr(self, "headers", None)
+            if headers is None:
+                return False  # request line never parsed; nothing declared
+            if headers.get_all("transfer-encoding"):
+                return True  # chunked or other framing that is not consumed here
+            cl_values = headers.get_all("content-length") or []
+            if not cl_values:
+                return False
+            if len(cl_values) > 1:
+                return True  # ambiguous declaration: the extent is unknown
+            try:
+                return int(cl_values[0]) > 0
+            except ValueError:
+                return True  # invalid declaration: the extent is unknown
+
+        def handle_one_request(self):
+            # R60: reset the per-request flags (the base implementation
+            # refreshes self.headers for every request on this connection)
+            self._request_body_consumed = False
+            self._reject_sent = False
+            try:
+                super().handle_one_request()
+            finally:
+                # R60 base rule: the connection may only be reused for further
+                # requests when any declared request body was fully and
+                # unambiguously consumed; otherwise leftover bytes would desync
+                # the next request on this keep-alive socket. Correctly
+                # processed requests keep their keep-alive unchanged.
+                if not self.close_connection and self._request_body_unconsumed():
+                    self.close_connection = True
 
         def _strip_internal_headers(self, headers):
             """Drop hop-by-hop, internal authorization and client-credential
@@ -632,6 +819,16 @@ def make_handler(options, upstream, props, system_prompt_text, gateway_secret=""
                 self.connection.settimeout(options.request_timeout)
             except OSError:
                 pass
+
+            # R60: this adapter consumes plain content-length request bodies
+            # only; chunked or other transfer encodings are rejected instead of
+            # being forwarded without their body (which would also desync a
+            # reused keep-alive connection)
+            if self.headers.get_all("transfer-encoding"):
+                self._reject(400, error_body("transfer-encoding is not supported",
+                                             "invalid_request_error"))
+                return
+
             path = self.path.split("?", 1)[0]
             if prefix and path.startswith(prefix + "/"):
                 rest = path[len(prefix):] or "/"
@@ -643,8 +840,13 @@ def make_handler(options, upstream, props, system_prompt_text, gateway_secret=""
             # the health probe stays answerable even when all request slots
             # are busy, so load never turns the adapter into a false-down
             if rest == "/healthz" or rest == "/":
+                # R60: a declared request body is not consumed here, so the
+                # close is announced instead of silently dropping keep-alive
+                extra = None
+                if self.headers.get("content-length") or self.headers.get("transfer-encoding"):
+                    extra = {"connection": "close"}
                 self._respond(200, json.dumps({"status": "ok", "service": "inference-adapter"}).encode(),
-                              ERROR_JSON)
+                              ERROR_JSON, extra=extra)
                 return
 
             if not conn_sem.acquire(blocking=False):
@@ -685,8 +887,12 @@ def make_handler(options, upstream, props, system_prompt_text, gateway_secret=""
             # on a (possibly malformed or absent) content-length
             if self.command == "POST":
                 body = self._read_body()
-                if body is None and self.headers.get("content-length"):
-                    return  # 413 already sent
+                if body is None and getattr(self, "_reject_sent", False):
+                    return  # the error response (413) was already sent
+                # a None body WITHOUT a sent rejection (absent, zero,
+                # ambiguous or invalid content-length) continues: the request
+                # is forwarded without a body and the R60 rule closes the
+                # connection afterwards when the extent was not unambiguous
             else:
                 body = None
 

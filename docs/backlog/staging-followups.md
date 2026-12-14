@@ -1,10 +1,12 @@
 <!-- pi-language: de -->
 # Backlog: Staging-/Infrastruktur-Follow-ups (dokumentiert, NICHT implementiert)
 
-Status: reine Dokumentation aus Task 14b–15c. **Keine Implementierung, kein
+Status: reine Dokumentation aus Task 14b–15d. **Keine Implementierung, kein
 Prototyp, keine Aktivierung** — diese Datei sammelt bewusst nicht umgesetzte
 Härtungs- und Optimierungspunkte für eine spätere, bedarfsgesteuerte Bewertung.
-Das CPU-Notfall-LLM ist separat dokumentiert (`cpu-emergency-llm.md`).
+Das CPU-Notfall-LLM ist separat dokumentiert (`cpu-emergency-llm.md`), die
+SSH-Tunnel-Härtung in `ssh-tunnel-hardening.md`. Abschnitte 5–7 ergänzen die
+Ergebnisse aus Task 15d.3 (B04-Diagnose) und Task 15d.4 (Review-Befunde).
 
 ## 1. Dependency-Härtung (Frontend)
 
@@ -37,6 +39,50 @@ Das CPU-Notfall-LLM ist separat dokumentiert (`cpu-emergency-llm.md`).
   Garantieleiste; siehe auch `adapter/README.md` (R52-Abschnitt) und
   `staging-gateway-adapter.md` § 10.9.
 
+**R52-Bewertung (Task 15d.4, 2026-12-14, ausschließlich Read-only):**
+
+- **Erreichbarkeit/Segmentierung:** Der Adapter bindet ausschließlich an
+  `192.168.0.37:8886` (LAN-Adresse, einziges NIC ens18); Gewell hängt nur an
+  `127.0.0.1:8889`. Flint 2 hat **keine** Portfreigaben (keine Redirects) und
+  die WAN-Zone steht auf Input DROP/Forward REJECT — von außen ist der Adapter
+  nicht erreichbar. Erreichbar ist er vom Modem-LAN (192.168.0.0/24) und —
+  über Flint 2 geroutet — von der Router-/WLAN-Seite (192.168.8.0/24).
+- **Masquerade empirisch bestätigt:** Ein Test von einem WLAN-Client
+  (192.168.8.217) erreichte den Adapter; die Antwort war „gateway secret
+  missing" — die Quell-IP-Prüfung war durch (Flint 2 masqueraded auf
+  192.168.0.76). Die Quell-IP ist damit keine zuverlässige Authentifizierung;
+  der Shared Secret ist die alleinige Garantieleiste.
+- **Abweisung unberechtigter Clients:** Ohne Secret wird zuverlässig abgelehnt
+  (401, empirisch bestätigt); gefälschte/mehrfache Secret-Header werden
+  abgelehnt (invalid/ambiguous).
+- **Risiko:** Secret, Prompts und Antworten laufen als unverschlüsseltes HTTP
+  über das LAN/WLAN-Segment. Wer diesen Segment mithören kann (kompromittierte
+  IoT-Geräte, ARP-Spoofing, WLAN-Reichweite), erlangt das Staging-Credential
+  und liest Staging-Daten mit. Ausnutzung beschränkt sich auf den LAN-Zugang
+  (private IPs) und den Staging-Umfang (eigener Key-Store, Pool-Limits).
+- **Optionsvergleich (minimalinvasiv):**
+  1. *Segmentierung/Zugriffsbeschränkung beibehalten* — Aufwand 0, kein
+     zusätzlicher Gewinn; für Staging-only vertretbar, für Produktionsverkehr
+     nicht ausreichend.
+  2. *Dediziertes Netzwerksegment (VLAN/eigene NIC)* — isolation auf L2,
+     hoher Sicherheitsgewinn; Aufwand mittel-hoch (gpu25 hat nur ein NIC,
+     802.1Q setzt Switch/AP-VLAN-Support voraus), dauerhafter Pflegeaufwand
+     mittel.
+  3. *Verschlüsselter Transport Gateway↔Adapter* — TLS am Adapter (Go-Gateway
+     kann TLS-Upstream; Adapter TLS via stdlib) oder WireGuard zwischen
+     Flint 2 und gpu25 (zweiter WG-Peer, kernel-level, mustergleich zum
+     bestehenden diphda-Tunnel, stellt die Quell-IP-Vertrauen über die WG-Peer-
+     Identität wieder her). Aufwand mittel; großer Sicherheitsgewinn; TLS mit
+     Zertifikatsrotation, WireGuard mit seltener Key-Rotation.
+  Empfehlung (nicht umgesetzt): Option 3 mit WireGuard als musterfreundlichste
+  Variante; Entscheidung beim Betreiber.
+- **Migrationsauswirkung:** Für Task 16a (Produktionsumschaltung auf die
+  Gateway/Adapter-Architektur) würde derselbe unverschlüsselte Pfad für
+  Produktionsdaten gelten. **R52 ist damit ein möglicher Migrationsblocker für
+  Task 16a** — es wird hier ausdrücklich gekennzeichnet und eine gesonderte
+  Betreiberentscheidung abgewartet. Keine Firewall-, VLAN-, WireGuard-, TLS-,
+  Routing- oder Infrastrukturänderung vorgenommen.
+
 ## 3. Vertrauenswürdige Client-IP-Weiterleitung von Uberspace
 
 - **Ist-Zustand:** Alle Staging-Anfragen erscheinen dem Flint-2-Gateway über den
@@ -52,16 +98,78 @@ Das CPU-Notfall-LLM ist separat dokumentiert (`cpu-emergency-llm.md`).
   Header-Takeover); dokumentiert in den 15b-Befunden
   (`staging-gateway-adapter.md` § 10.7) und hier konsolidiert.
 
-## 4. Gewell-SSE-Pufferung
+## 4. Gewell-SSE-Pufferung (korrigiert in Task 15d.3 — keine Pufferung)
 
-- **Ist-Zustand:** Gewell puffert die gesamte SSE-Antwort bis zum Ende der
-  Generierung (kein inkrementelles Token-Streaming). Folgen: eine
-  Client-Cancellation mitten im Stream ist nicht beobachtbar (dokumentierte
-  Einschränkung — die Abnahme stützt sich auf den Mock-`client_gone`-Beweis aus
-  Task 15b), und die Streaming-Granularität wird von Gewell bestimmt.
-- **Möglich (später):** Gewell auf inkrementelles Streaming umstellen
-  (Upstream-Änderung, außerhalb der AI-Buddy-Komponenten); erst dann echte
-  Mid-Stream-Cancellation und Token-Streaming.
-- **Warum nicht jetzt:** Gewell ist eine fremde Upstream-Komponente; die
-  Pufferung ist dokumentiert (`staging-gateway-adapter.md` § 5.1) und hat keine
-  Funktionskorrektheit zur Folge, nur Latenz- und Observierbarkeits-Einschränkungen.
+- **Korrektur (2026-12-14):** Die frühere Aussage „Gewell puffert die gesamte
+  SSE-Antwort bis zum Ende der Generierung (kein inkrementelles Token-Streaming)"
+  ist **falsch** und wurde durch die serverseitigen Messungen aus Task 15d.3
+  widerlegt: Gewell streamt inkrementell in Tokens-Bursts (MTP
+  Speculative-Decoding, ~5.7 Tokens pro Verifikationszyklus bei ~54 ms
+  Zykluszeit); gemessen direkt an Gewell ~108 Tokens/s bei maximal 54,9 ms
+  Gap, über die komplette Staging-Kette ~104 Tokens/s ( maximal 66,7 ms Gap).
+  Siehe Abschnitt 5.
+- **Verbleibende, reale Einschränkung:** Mid-Stream-Cancellation ist nur über
+  den Mock-`client_gone`-Beweis (Task 15b) belegt; ob Gewell die Generierung
+  bei Abbruch intern stoppt, ist nicht beobachtbar. Der Adapter stoppt beim
+  Client-Abbruch das Lesen vom Upstream und schließt die Verbindung
+  (Cancellation-Propagation).
+- **Möglich (später):** Nicht mehr als Pufferung nötig; falls Gewell die
+  Burst-Granularität optisch geglättet werden soll, gibt es den
+  `stream_paced`-Mechanismus des Produktionsproxys (derzeit deaktiviert,
+  `--stream-pace-ms 0`) — bewusst keine vorsorgliche Änderung (Auftrag
+  Task 15d.4, Abschnitt 6).
+## 5. B04: Periodische SSE-Streaming-Unterbrechungen (Task 15d.3, abgeschlossen)
+
+- **Ergebnis:** B04 ist bei erneuter persönlicher Abnahme **nicht mehr
+  reproduzierbar**: Produktion 55 t/s, Staging 57 t/s, beide Streams flüssig.
+  Die ursprüngliche Ursache bleibt ungeklärt. B04 ist **kein Migrationsblocker**.
+- **Serverseitige Messungen (Task 15d.3, 2026-12-14):** Sechs Messreihen über
+  drei Pfade (Gewell direkt gpu25-Loopback; komplette Staging-Kette inkl.
+  wireproxy/WireGuard/Gateway/Adapter/Uberspace-Edge in HTTP/1.1 und HTTP/2
+  sowie mit und ohne Kompressions-Aushandlung; komplette Produktions-Kette
+  inkl. autossh/Edge) — alles flüssig: maximal 111,8 ms Gap über alle
+  Messreihen, **keine** Pause über 500 ms. Die unterbrechungsfreie Kette
+  schließt alle serverseitigen Ursachen aus; die beobachteten 1–2 s-Pausen
+  und die halbierte Rate (48–54 t/s statt ~104 t/s serverseitig) entstehen
+  clientseitig (Browser-Rendering/Netzwerk) oder waren lastabhängig im
+  Abnahme-Fenster. Anonymisierte Rohdaten: `/tmp/probe-*.jsonl` auf gpu25
+  (nur Zeitstempel/Bytes/Kategorien, keine Prompts/Keys).
+- **Performenz:** Produktion ~103–106 t/s vs. Staging ~104 t/s serverseitig —
+  praktisch identisch. **Keine nachgewiesene Performance-Regression durch
+  WireGuard oder wireproxy.** Persönlicher Vergleich (Abnahme): Produktion
+  55 t/s, Staging 57 t/s, beide flüssig.
+- **Keine Änderungen** aus B04: keine vorsorglichen TCP_NODELAY-, MTU-,
+  Buffering-, Kompressions- oder SSE-Pacing-Änderungen (Auftragsbindung
+  Task 15d.4 Abschnitt 6).
+
+## 6. Befund-Status (B01–B04, R54–R77)
+
+| Befund | Status |
+|---|---|
+| B01 (Keep-Alive-Desync bei frühen Adapter-Fehlern, u. a. POST /tokenize) | **behoben** (Commit e01b8b2, Task 15d); R58/R59/R60 (Task 15d.4) härten die Fehlerpfade zusätzlich ab |
+| B03 (Staging-Ausgabe deckelte bei 2048 Tokens) | **behoben** — dynamische KV-Budgetierung aktiv (595e8e0 Service-Parameter, 3837d82 Modul, 2991df6 Review-Korrekturen, 15d.4 R74–R77) |
+| B04 (periodische Streaming-Unterbrechungen) | **nicht mehr reproduzierbar**, persönliche Abnahme erfolgreich, Ursache ungeklärt (Abschnitt 5) |
+| R54 (authentifizierter WebUI-Monitor) | **behoben** (Task 15d.4): Check `webui_auth` (200 + `<title>HYOAI`-Merkmal) neben dem 401-Check; Passwort nur aus der 0600-Datei, nie im Log/Repo/Args |
+| R55 (Credential-Leak bei Redirects) | **behoben** (Task 15d.4): origin-sichere Redirect-Handler (Schema/Host/effektiver Port) in beiden Monitoren; Staging live, Produktions-Monitor-Code vorbereitet und getestet, Deployment/Neustart ohne gesonderte Freigabe nicht |
+| R58 (blockierendes Body-Drain) | **behoben** (Task 15d.4): Fehlerantwort zuerst, Drain begrenzt (65536 Bytes / 1,0 s), Verbindung immer schließen |
+| R59 (schwacher B01-Regressionstest) | **behoben** (Task 15d.4): Test prüft jetzt Status, Fehler-Body, Connection: close, exakt eine Antwort und Folge-Request auf neuer Verbindung |
+| R60 (weitere Desync-Pfade) | **behoben** (Task 15d.4): zentrale Keep-Alive-Regel (`handle_one_request`), Transfer-Encoding-Ablehnung (400), Content-Length: 0/ungültig/mehrdutig behandelt, /healthz-Close-Ankündigung |
+| R74 (inkonsistente Kontextgrenze /props) | **behoben** (Task 15d.4): /props meldet min(--ctx, physischer Horizont), geteilter Cache ohne Zusatz-Abrufe |
+| R75 (Raw-Socket-Metrik-Abruf) | **behoben soweit angemessen** (Task 15d.4): Framing-Validierung (chunked/Encoding/widersprüchliche/ungültige Content-Length/truncated abgelehnt); verbleibende Einschränkung: DNS nicht deadline-gebunden (Upstream muss IP-Literal sein) — bewusst zurückgestellt und dokumentiert |
+| R76 (inkonsistente Fehlerklassifikation) | **behoben** (Task 15d.4): permanenter Kontextmangel einheitlich `prompt + margin >= Horizont` → 400, sonst transient → 503; identische Klassifikation mit und ohne Metriken |
+| R77 (veraltete HTTP-Fehlersemantik-Doku) | **behoben** (Task 15d.4): `adapter/README.md` 13.2/13.6 korrigiert, neuer Abschnitt 14 |
+| R52 (LAN-Vertrauensgrenze) | **bewertet** (Task 15d.4, Read-only): möglicher Migrationsblocker für Task 16a, Entscheidung offen (Abschnitt 2) |
+
+## 7. Weiterhin offene Backlog-Punkte (bewusst nicht umgesetzt)
+
+- **B02:** Slot-Metadaten (vom Gateway/Adapter gemeldete Slot-Belegung).
+- **R57:** Konsolidierung der Konfigurationsinjektion nach Rückbau des alten
+  Produktionsproxys.
+- **P01:** Prefill-/Decode-Interferenz bei parallelen Anfragen.
+- **SSH-Tunnel-Härtung:** siehe `ssh-tunnel-hardening.md` (Dokumentation
+  nur, autossh-Tunnel unverändert; Deprecation mit Task 16b).
+- **CPU-Notfall-LLM:** siehe `cpu-emergency-llm.md`.
+- **Statistik-Infrastruktur:** Monitor-Events (`events.jsonl`/`state.json`)
+  sind formatstabil; die Statistikseite selbst ist offen.
+- **Spätere Benutzerregistrierung und Cross-Key-IP-Limits:** offen; hängt mit
+  Abschnitt 3 (Vertrauen in Client-IPs) zusammen.

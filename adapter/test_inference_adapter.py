@@ -15,6 +15,7 @@ JSON type validation before system-prompt injection (R49).
 Run with:  python3 test_inference_adapter.py   (or python3 -m unittest -v)
 """
 
+import argparse
 import http.client
 import http.server
 import json
@@ -523,12 +524,13 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(status, 404)
 
     def test_unknown_path_post_with_body_does_not_desync(self):
-        # Regression task 15d: HyoAI's large-file map-reduce probes
-        # POST /llm/tokenize with a JSON body, which this adapter does not
-        # implement. The 404 must drain that body before answering, otherwise
-        # the bytes stay in the socket and a follow-up request on the reused
-        # keep-alive connection is misread and answered with a
-        # 'Bad request syntax' 400 -- the staging large-upload failure.
+        # Regression task 15d (R59 strengthened): HyoAI's large-file map-reduce
+        # probes POST /llm/tokenize with a JSON body, which this adapter does
+        # not implement. The 404 must actually be delivered as the expected
+        # error response on a connection that then ends, and the pipelined
+        # follow-up bytes must never be processed as another request. The old
+        # assertion only checked the absence of 'Bad request syntax', so an
+        # empty answer or a timeout would have passed as well.
         sock = socket.create_connection(("127.0.0.1", self.adapter_port), timeout=10)
         sock.settimeout(5)
         try:
@@ -548,9 +550,20 @@ class IntegrationTests(unittest.TestCase):
                     data += chunk
             except OSError:  # timeout or reset once the server closes
                 pass
-            # the unknown-path 404 must never corrupt the follow-up request
-            # into a 'Bad request syntax' 400 (undrained-body keep-alive desync)
+            # the expected 404 error response is actually delivered ...
+            self.assertIn(b"HTTP/1.1 404", data)
+            self.assertIn(b"not found", data)
+            # ... on a connection that announces the close
+            self.assertIn(b"connection: close", data.lower())
+            # the pipelined follow-up bytes are NOT processed as another
+            # valid request: exactly one response, never the desync signature
+            self.assertEqual(data.count(b"HTTP/1.1 "), 1)
             self.assertNotIn(b"Bad request syntax", data)
+            # a follow-up request on a NEW connection succeeds normally (the
+            # HyoAI /tokenize fallback path stays functional)
+            status, _, payload = chat_request(self.adapter_port, principal="test-user")
+            self.assertEqual(status, 200)
+            self.assertIn(b"mock answer", payload)
         finally:
             sock.close()
 
@@ -1438,8 +1451,11 @@ class RawMetricsMock:
     Modes: ok (immediate full response), delayed_headers (sleeps before the
     status line), drip_body (headers claim a large body, then one byte every
     0.25 s), huge (a body larger than the read limit), close (accept and close
-    without a response) and fail_then_ok (the first request behaves like
-    delayed_headers, later ones like ok).
+    without a response), fail_then_ok (the first request behaves like
+    delayed_headers, later ones like ok) and the R75 framing modes truncated
+    (declared body cut short), chunked (transfer-encoded body),
+    contradictory_cl (two different content-length headers), invalid_cl
+    (non-numeric content-length) and gzipped (content-encoding: gzip).
     """
 
     def __init__(self, mode, payload=b"# metrics\n", huge_bytes=0, drip_count=40):
@@ -1488,6 +1504,32 @@ class RawMetricsMock:
                     conn.sendall(b"x")
             elif mode == "huge":
                 self._send_response(conn, b"x" * self.huge_bytes)
+            elif mode == "truncated":
+                # R75: declare 1000 bytes, send only 100, then close (the
+                # handler's finally block ends the connection)
+                conn.sendall(b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\n"
+                             b"content-length: 1000\r\n\r\n" + b"x" * 100)
+            elif mode == "chunked":
+                # R75: chunked transfer encoding, which the fetch does not support
+                body = self.payload
+                conn.sendall(b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\n"
+                             b"transfer-encoding: chunked\r\n\r\n"
+                             + (b"%x\r\n" % len(body)) + body + b"\r\n0\r\n\r\n")
+            elif mode == "contradictory_cl":
+                # R75: two different content-length headers
+                conn.sendall(b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\n"
+                             b"content-length: 10\r\ncontent-length: 20\r\n\r\n"
+                             + self.payload)
+            elif mode == "invalid_cl":
+                # R75: non-numeric content-length
+                conn.sendall(b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\n"
+                             b"content-length: abc\r\n\r\n" + self.payload)
+            elif mode == "gzipped":
+                # R75: compressed response, which the fetch does not support
+                conn.sendall(b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\n"
+                             b"content-encoding: gzip\r\ncontent-length: "
+                             + str(len(self.payload)).encode() + b"\r\n\r\n"
+                             + self.payload)
             elif mode == "close":
                 pass
             else:
@@ -1569,6 +1611,58 @@ class MetricsFetchDeadlineTests(unittest.TestCase):
             mock._sock.close()
 
 
+class MetricsFetchFramingTests(unittest.TestCase):
+    """R75: incomplete or unsupported metrics responses are rejected and
+    never published as valid snapshots; supported framings keep working."""
+
+    PAYLOAD = b'gewell:kv_cache_free_bytes{tier="gpu"} 5\n'
+
+    def _fetch(self, mode, **kwargs):
+        mock = RawMetricsMock(mode, payload=self.PAYLOAD,
+                              huge_bytes=kwargs.get("huge_bytes", 0))
+        try:
+            return ia.fetch_metrics_text("127.0.0.1", mock.port,
+                                         kwargs.get("timeout", 2.0),
+                                         read_limit=kwargs.get("read_limit",
+                                                               ia.METRICS_READ_LIMIT))
+        finally:
+            mock._sock.close()
+
+    def test_truncated_response_rejected(self):
+        with self.assertRaises(ia.MetricsFetchError):
+            self._fetch("truncated")
+
+    def test_chunked_response_rejected(self):
+        with self.assertRaises(ia.MetricsFetchError):
+            self._fetch("chunked")
+
+    def test_contradictory_content_length_rejected(self):
+        with self.assertRaises(ia.MetricsFetchError):
+            self._fetch("contradictory_cl")
+
+    def test_invalid_content_length_rejected(self):
+        with self.assertRaises(ia.MetricsFetchError):
+            self._fetch("invalid_cl")
+
+    def test_content_encoding_rejected(self):
+        with self.assertRaises(ia.MetricsFetchError):
+            self._fetch("gzipped")
+
+    def test_valid_content_length_response_accepted(self):
+        # the normal gewell framing (Content-Length + connection close)
+        text = self._fetch("ok")
+        self.assertEqual(text, self.PAYLOAD.decode())
+
+    def test_declared_size_above_read_limit_rejected(self):
+        # a huge declared body is rejected without reading it all
+        mock = RawMetricsMock("drip_body")
+        try:
+            with self.assertRaises(ia.MetricsFetchError):
+                ia.fetch_metrics_text("127.0.0.1", mock.port, 2.0, read_limit=1024)
+        finally:
+            mock._sock.close()
+
+
 class R69ContextLimitTests(unittest.TestCase):
     """R69: the explicit --ctx limit bounds the dynamic budget consistently."""
 
@@ -1643,6 +1737,263 @@ class R69ContextLimitTests(unittest.TestCase):
         # room = min(64_768, 50_000) = 50_000; cap = 50_000 - 10_000 - 1024
         self.assertEqual(headers.get("x-adapter-max-tokens", ""),
                          "38976 (injected)")
+
+    def test_props_caps_explicit_ctx_by_physical_horizon(self):
+        # R74: --ctx 200000 exceeds the mock physical horizon (64768);
+        # /props must report the horizon, never the oversized configuration
+        status, _, body = chat_request(self.large_port, path="/llm/props",
+                                       method="GET", principal="test-user")
+        self.assertEqual(status, 200)
+        data = json.loads(body)
+        self.assertEqual(data["default_generation_settings"]["n_ctx"], 64768)
+
+    def test_props_smaller_explicit_ctx_still_wins(self):
+        # R74: an explicit --ctx below the physical horizon is respected
+        status, _, body = chat_request(self.small_port, path="/llm/props",
+                                       method="GET", principal="test-user")
+        self.assertEqual(status, 200)
+        data = json.loads(body)
+        self.assertEqual(data["default_generation_settings"]["n_ctx"], 4096)
+
+    def test_props_consistent_with_budget_horizon(self):
+        # R74: /props and the dynamic budget use the same maximum context --
+        # the injected cap is derived from the same horizon /props reports
+        with self.mock.state.lock:
+            self.mock.state.metrics_free_bytes = 70_000 * ia.GLOBAL_BYTES_PER_TOKEN
+        time.sleep(0.03)
+        status, _, body = chat_request(self.large_port, path="/llm/props",
+                                       method="GET", principal="test-user")
+        self.assertEqual(status, 200)
+        n_ctx = json.loads(body)["default_generation_settings"]["n_ctx"]
+        status, headers, _ = chat_request(self.large_port)
+        self.assertEqual(status, 200)
+        cap = int(headers.get("x-adapter-max-tokens", "").split()[0])
+        # cap = horizon - prompt(12) - margin(1024) with the same horizon
+        self.assertEqual(cap, n_ctx - 12 - 1024)
+
+
+# ---------------------------------------------------------------------------
+# task 15d.4 R74: /props reports the minimum of explicit --ctx and the known
+# physical horizon, consistent with the dynamic budget decision
+# ---------------------------------------------------------------------------
+
+class R74PropsUnitTests(unittest.TestCase):
+    """R74 unit level: the effective context limit and its fallbacks."""
+
+    class FailingUpstream:
+        """An upstream whose exchange always fails: proves that no live
+        fetch happens when the budget cache already knows the horizon."""
+
+        timeout = 5
+
+        def exchange(self, *args, **kwargs):
+            raise OSError("metrics unavailable")
+
+    class FakeCache:
+        def __init__(self, horizon):
+            self.horizon = horizon
+
+        def last_known_horizon(self):
+            return self.horizon
+
+    def _options(self, **overrides):
+        opts = argparse.Namespace(ctx=0, ctx_fallback=65536, props_ttl=0.0,
+                                  model="fallback-model", model_path="/models/m",
+                                  slots=1, build_info="test", tools=False,
+                                  vision=False, audio=False)
+        for key, value in overrides.items():
+            setattr(opts, key, value)
+        return opts
+
+    def test_unknown_physical_horizon_uses_fallback(self):
+        props = ia.Props(self.FailingUpstream(), self._options())
+        snapshot = props.snapshot()
+        self.assertEqual(snapshot["default_generation_settings"]["n_ctx"], 65536)
+
+    def test_unknown_physical_horizon_respects_explicit_ctx(self):
+        props = ia.Props(self.FailingUpstream(), self._options(ctx=4096))
+        snapshot = props.snapshot()
+        self.assertEqual(snapshot["default_generation_settings"]["n_ctx"], 4096)
+
+    def test_budget_cache_horizon_used_without_extra_fetch(self):
+        props = ia.Props(self.FailingUpstream(), self._options())
+        props.set_budget_cache(self.FakeCache(12345))
+        snapshot = props.snapshot()
+        # the failing upstream proves the horizon came from the cache alone
+        self.assertEqual(snapshot["default_generation_settings"]["n_ctx"], 12345)
+
+    def test_explicit_ctx_cannot_exceed_physical_horizon(self):
+        props = ia.Props(self.FailingUpstream(), self._options(ctx=200000))
+        props.set_budget_cache(self.FakeCache(12345))
+        snapshot = props.snapshot()
+        self.assertEqual(snapshot["default_generation_settings"]["n_ctx"], 12345)
+
+
+# ---------------------------------------------------------------------------
+# connection safety (task 15d.4 R58/R60): early error responses must not
+# desync keep-alive connections, and a slowly arriving body must never delay
+# them. All tests run against isolated local adapter instances only.
+# ---------------------------------------------------------------------------
+
+class ConnectionSafetyTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.mock = MockUpstream()
+        cls.adapter_port = free_port()
+        cls.adapter = AdapterProcess(cls.mock.port, cls.adapter_port)
+        cls.small_body_port = free_port()
+        cls.small_body_adapter = AdapterProcess(cls.mock.port, cls.small_body_port,
+                                                extra_args=["--max-body-bytes", "1024"])
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.adapter.stop()
+        cls.small_body_adapter.stop()
+        cls.mock.stop()
+
+    def setUp(self):
+        s = self.mock.state
+        with s.lock:
+            s.received_headers = []
+            s.received_max_tokens = []
+            s.client_gone = 0
+            s.delay = 0.0
+            s.reject_above_max_tokens = 0
+            s.error_status = 0
+            s.stream_events = 3
+            s.stream_interval = 0.2
+
+    @staticmethod
+    def _raw(port, raw_bytes, recv_timeout=5):
+        """Send raw bytes and return everything received until close/timeout."""
+        sock = socket.create_connection(("127.0.0.1", port), timeout=10)
+        sock.settimeout(recv_timeout)
+        data = b""
+        try:
+            try:
+                sock.sendall(raw_bytes)
+            except OSError:
+                pass  # the peer may reject early; the response can still arrive
+            while len(data) < 1000000:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+        except OSError:
+            pass
+        finally:
+            sock.close()
+        return data
+
+    def test_healthz_with_body_closes_connection(self):
+        # R60: /healthz answers 200 without consuming a request body; the
+        # close must be announced and the pipelined follow-up must not be
+        # processed as another request
+        data = self._raw(self.adapter_port,
+                         b"POST /llm/healthz HTTP/1.1\r\nHost: localhost\r\n"
+                         b"Content-Length: 50\r\n\r\n" + b"z" * 50 +
+                         b"GET /llm/v1/models HTTP/1.1\r\nHost: localhost\r\n"
+                         b"X-AI-Buddy-Principal: test-user\r\n\r\n")
+        self.assertIn(b"HTTP/1.1 200", data)
+        self.assertIn(b"connection: close", data.lower())
+        self.assertEqual(data.count(b"HTTP/1.1 "), 1)
+
+    def test_unsupported_method_with_body_closes_connection(self):
+        # R60: a method without a handler (501) must not leave its body behind
+        data = self._raw(self.adapter_port,
+                         b"PATCH /llm/v1/models HTTP/1.1\r\nHost: localhost\r\n"
+                         b"X-AI-Buddy-Principal: test-user\r\n"
+                         b"Content-Length: 50\r\n\r\n" + b"y" * 50 +
+                         b"GET /llm/v1/models HTTP/1.1\r\nHost: localhost\r\n"
+                         b"X-AI-Buddy-Principal: test-user\r\n\r\n")
+        self.assertIn(b"HTTP/1.1 501", data)
+        self.assertEqual(data.count(b"HTTP/1.1 "), 1)
+        # a follow-up request on a NEW connection succeeds
+        status, _, _ = chat_request(self.adapter_port, path="/llm/v1/models",
+                                    method="GET", principal="test-user")
+        self.assertEqual(status, 200)
+
+    def test_invalid_content_length_does_not_desync(self):
+        # R60: an invalid content-length declaration is not trusted; the
+        # connection is closed instead of reusing leftover bytes
+        data = self._raw(self.adapter_port,
+                         b"POST /llm/v1/models HTTP/1.1\r\nHost: localhost\r\n"
+                         b"X-AI-Buddy-Principal: test-user\r\n"
+                         b"Content-Length: abc\r\n\r\n" + b"junk" * 20 +
+                         b"GET /llm/v1/models HTTP/1.1\r\nHost: localhost\r\n"
+                         b"X-AI-Buddy-Principal: test-user\r\n\r\n")
+        self.assertIn(b"HTTP/1.1 405", data)  # POST on /v1/models is rejected
+        self.assertEqual(data.count(b"HTTP/1.1 "), 1)
+        status, _, _ = chat_request(self.adapter_port, path="/llm/v1/models",
+                                    method="GET", principal="test-user")
+        self.assertEqual(status, 200)
+
+    def test_zero_content_length_gets_a_response(self):
+        # R60 edge: Content-Length: 0 must be answered, never hang (the old
+        # code returned without a response because the truthy "0" looked like
+        # "413 already sent")
+        data = self._raw(self.adapter_port,
+                         b"POST /llm/v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                         b"X-AI-Buddy-Principal: test-user\r\n"
+                         b"Content-Type: application/json\r\n"
+                         b"Content-Length: 0\r\n\r\n", recv_timeout=8)
+        self.assertIn(b"HTTP/1.1 200", data)
+
+    def test_chunked_transfer_encoding_rejected(self):
+        # R60: transfer encodings that are not consumed are rejected with a
+        # controlled 400 instead of being forwarded without their body
+        data = self._raw(self.adapter_port,
+                         b"POST /llm/v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                         b"X-AI-Buddy-Principal: test-user\r\n"
+                         b"Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+        self.assertIn(b"HTTP/1.1 400", data)
+        self.assertIn(b"transfer-encoding", data)
+        self.assertEqual(data.count(b"HTTP/1.1 "), 1)
+
+    def test_oversized_body_rejected_with_close(self):
+        # R60/R58: a body over the cap is rejected with 413 and a closed
+        # connection; the error is actually delivered
+        data = self._raw(self.small_body_port,
+                         b"POST /llm/v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                         b"X-AI-Buddy-Principal: test-user\r\n"
+                         b"Content-Type: application/json\r\n"
+                         b"Content-Length: 5000\r\n\r\n" + b"q" * 5000)
+        self.assertIn(b"HTTP/1.1 413", data)
+        self.assertIn(b"too large", data)
+        self.assertIn(b"connection: close", data.lower())
+
+    def test_slow_body_does_not_delay_error_response(self):
+        # R58: the error response is sent before any drain, so a slowly
+        # arriving body (200 KB declared, only 100 bytes sent) cannot delay
+        # it; the old drain-first code blocked for the whole request timeout
+        sock = socket.create_connection(("127.0.0.1", self.adapter_port), timeout=10)
+        sock.settimeout(5)
+        try:
+            head = (b"POST /llm/tokenize HTTP/1.1\r\nHost: localhost\r\n"
+                    b"Content-Length: 200000\r\n\r\n")
+            started = time.monotonic()
+            sock.sendall(head + b"x" * 100)
+            first = sock.recv(65536)
+            elapsed = time.monotonic() - started
+            self.assertLess(elapsed, 3.0)  # drain budget is 1 s, response first
+            self.assertIn(b"HTTP/1.1 404", first)
+            self.assertIn(b"not found", first)
+        finally:
+            sock.close()
+
+    def test_keep_alive_still_works_for_normal_requests(self):
+        # R60 base rule: correctly processed requests keep their keep-alive
+        conn = http.client.HTTPConnection("127.0.0.1", self.adapter_port, timeout=10)
+        try:
+            for _ in range(2):
+                conn.request("GET", "/llm/v1/models",
+                             headers={"x-ai-buddy-principal": "test-user"})
+                resp = conn.getresponse()
+                payload = resp.read()
+                self.assertEqual(resp.status, 200)
+                self.assertIn(b"gemma-4-31b-g32", payload)
+        finally:
+            conn.close()
 
 
 if __name__ == "__main__":

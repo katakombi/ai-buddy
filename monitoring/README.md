@@ -18,6 +18,28 @@ begrenzte Timeouts (15 s Anfrage / 90 s Inferenz), TLS-Verifikation über
 `ssl.create_default_context()`, keine Overlap-Dauerläufer, kein HTTP-Endpoint
 (keine öffentliche Oberfläche), keine Neustarts.
 
+## Redirect-Sicherheit (R43/R55, Task 15d.4)
+
+Beide Monitore (Produktion und Staging) folgen Redirects nur mit einer
+origin-sicheren Handler-Korrektur: Ein Redirect zählt nur dann als
+same-origin, wenn Schema, Host und effektiver Port übereinstimmen. Bei
+jeder Cross-Origin-Umleitung (fremder Host, abweichender Port oder ein
+HTTPS-zu-HTTP-Downgrade) wird der `Authorization`-Header entfernt, bevor der
+Request erneut gesendet wird — ein Monitoring-Credential kann so nie an eine
+andere Origin gelangen. Parse-Fehler fallen safe aus (Credential verwerfen).
+Der Staging-Monitor ist damit live; die Korrektur für den Produktionsmonitor
+ist im Code vorbereitet und getestet, die Aktualisierung bzw. der Neustart
+des Produktions-Monitors erfordert aber eine gesonderte Freigabe.
+
+Der Staging-Monitor hat zusätzlich den authentifizierten WebUI-Check
+`webui_auth` (R54): GET `/` mit dem hinterlegten Basic-Passwort (Datei
+`~/etc/ai-buddy-staging/webui-auth`, 0600, nie im Log), Erwartung 200 +
+stabiles `<title>HYOAI`-Merkmal — ein defektes oder fehlendes WebUI hinter
+funktionierender Authentifizierung bleibt so nicht unentdeckt. Der
+unauthentifizierte 401-Check (`webui`) bleibt erhalten. Keine zusätzlichen
+Zugangsdaten im Repository, in Kommandozeilenargumenten oder Logs; keine
+Inferenzanfragen durchs Monitoring.
+
 ## Key-Politik (wichtige Entscheidung, task-Konformität)
 
 Der Monitor läuft auf diphda; die produktiven API-Keys liegen auf gpu25.

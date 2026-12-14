@@ -765,5 +765,78 @@ class R69DynamicHorizonTests(unittest.TestCase):
         self.assertEqual(decision.effective, FREE_TOKENS - decision.prompt_tokens - 1024)
 
 
+class R76ClassificationTests(unittest.TestCase):
+    """R76: a permanent context shortage (HTTP 400) is classified identically
+    with and without live metrics; a transient shortage stays HTTP 503."""
+
+    HORIZON = 10_000
+    MARGIN = 1_024
+    # maximum admissible prompt estimate: HORIZON - MARGIN = 8_976
+
+    @staticmethod
+    def _body_for_prompt_tokens(tokens):
+        # one message: prompt = int(chars / 4) + 12 framing tokens
+        chars = (tokens - kb.FRAMING_TOKENS_PER_MESSAGE) * 4
+        return make_body(messages=[{"role": "user", "content": "x" * chars}],
+                         max_tokens=-1)
+
+    def _assert_classified(self, tokens, expect_too_large):
+        body = self._body_for_prompt_tokens(tokens)
+        self.assertEqual(kb.estimate_prompt_tokens(json.loads(body)), tokens)
+        # dynamic path with plenty of free KV room
+        _, decision = kb.decide_budget(body, "cap", margin=self.MARGIN,
+                                       snapshot=make_snapshot(
+                                           free_bytes=50_000 * kb.GLOBAL_BYTES_PER_TOKEN),
+                                       known_horizon=self.HORIZON)
+        if expect_too_large:
+            self.assertEqual(decision.action, "error")
+            self.assertEqual(decision.reason, "prompt-too-large")
+        else:
+            self.assertNotEqual(decision.action, "error")
+        # fallback path without metrics: identical classification
+        _, decision = kb.decide_budget(body, "cap", margin=self.MARGIN,
+                                       snapshot=None, known_horizon=self.HORIZON)
+        if expect_too_large:
+            self.assertEqual(decision.action, "error")
+            self.assertEqual(decision.reason, "prompt-too-large")
+        else:
+            self.assertNotEqual(decision.action, "error")
+
+    def test_below_boundary_is_not_permanent(self):
+        self._assert_classified(self.HORIZON - self.MARGIN - 1, False)
+
+    def test_on_boundary_is_permanent(self):
+        self._assert_classified(self.HORIZON - self.MARGIN, True)
+
+    def test_above_boundary_is_permanent(self):
+        self._assert_classified(self.HORIZON - self.MARGIN + 1, True)
+
+    def test_exhausted_pool_large_prompt_is_too_large(self):
+        body = self._body_for_prompt_tokens(self.HORIZON - self.MARGIN)
+        _, decision = kb.decide_budget(body, "cap", margin=self.MARGIN,
+                                       snapshot=make_snapshot(free_bytes=0),
+                                       known_horizon=self.HORIZON)
+        self.assertEqual(decision.action, "error")
+        self.assertEqual(decision.reason, "prompt-too-large")
+
+    def test_exhausted_pool_small_prompt_is_transient(self):
+        body = self._body_for_prompt_tokens(5_000)
+        _, decision = kb.decide_budget(body, "cap", margin=self.MARGIN,
+                                       snapshot=make_snapshot(free_bytes=0),
+                                       known_horizon=self.HORIZON)
+        self.assertEqual(decision.action, "error")
+        self.assertEqual(decision.reason, "kv-pool-exhausted")
+
+    def test_transient_shortage_with_room_stays_insufficient(self):
+        # the prompt fits the horizon but the current pool is too small
+        body = self._body_for_prompt_tokens(5_000)
+        _, decision = kb.decide_budget(body, "cap", margin=self.MARGIN,
+                                       snapshot=make_snapshot(
+                                           free_bytes=1_000 * kb.GLOBAL_BYTES_PER_TOKEN),
+                                       known_horizon=self.HORIZON)
+        self.assertEqual(decision.action, "error")
+        self.assertEqual(decision.reason, "kv-budget-insufficient")
+
+
 if __name__ == "__main__":
     unittest.main()
