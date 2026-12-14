@@ -23,7 +23,7 @@ const jetbrainsMono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
-    title: "HYOAI - Host Your Own AI",
+    title: "AI-Buddy",
     description:
         "HYOAI: a server-less, browser-only chat client for llama.cpp, vLLM, Ollama and OpenAI-compatible LLMs.",
 };

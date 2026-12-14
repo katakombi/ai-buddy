@@ -202,7 +202,11 @@ der Generierung stoppt der Dienst und strata bekommt sein VRAM zurück.
 - [ ] 2. `git subtree pull --prefix=frontend hyoai-upstream <tag> --squash`;
       Konflikte im Locale-Overlay auflösen (Overlay ist klein: `messages/de.json`
       plus fünf kleine Edits in `types/settings.ts`, `lib/i18n.ts`,
-      `types/plugin.ts`, `lib/url.ts`, `app/layout.tsx`).
+      `types/plugin.ts`, `lib/url.ts`, `app/layout.tsx`), danach den Title-Patch
+      `config/patches/ai-buddy-title.patch` erneut anwenden (aus `frontend/` mit
+      `git apply -p1 ../config/patches/ai-buddy-title.patch`; er ändert den
+      Metadata-Block in `app/layout.tsx`, einen anderen Bereich als die
+      Locale-Overlay-Edits).
 - [ ] 3. **Locale-Audit (Pflichtschritt, kein Weglassen):**
       a. Key-Parität prüfen: jede neue Upstream-Key muss in
          `frontend/messages/de.json` vorhanden sein (Skript: flache Keys von

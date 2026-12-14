@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: katakombi <5052427+katakombi@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 20:30:00 +0100
+Subject: [PATCH] Brand: Set the page title to AI-Buddy
+
+Replace the fixed HyoAI page title in the Next.js metadata with the
+AI-Buddy branding. Kept as a separate patch next to german-locale.patch
+so it can be re-applied after each hyoai version sync; apply from the
+frontend/ directory with: git apply -p1 ../config/patches/ai-buddy-title.patch
+---
+ app/layout.tsx | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/app/layout.tsx b/app/layout.tsx
+index 504fc26..f47ab9c 100644
+--- a/app/layout.tsx
++++ b/app/layout.tsx
+@@ -23,7 +23,7 @@ const jetbrainsMono = JetBrains_Mono({
+ });
+ 
+ export const metadata: Metadata = {
+-    title: "HYOAI - Host Your Own AI",
++    title: "AI-Buddy",
+     description:
+         "HYOAI: a server-less, browser-only chat client for llama.cpp, vLLM, Ollama and OpenAI-compatible LLMs.",
+ };
