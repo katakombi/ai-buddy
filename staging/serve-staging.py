@@ -61,6 +61,11 @@ DEFAULT_CONFIG_FILE = os.path.expanduser("~/ai-buddy-staging/hyoai-config.json")
 # Local wireproxy tunnel forward to the Flint 2 gateway (task 15b). An empty
 # value disables /llm/* forwarding (used while the gateway is not running).
 DEFAULT_LLM_UPSTREAM = "127.0.0.1:18889"
+# task 15e.2: voice input (STT). mic.js is served from the mic directory and
+# injected into the WebUI; /asr/* is forwarded to the gateway, which routes it
+# to the Parakeet ASR service over the WireGuard backend network.
+DEFAULT_MIC_DIR = os.path.expanduser("~/ai-buddy-staging/mic")
+MIC_MAX_SECONDS_DEFAULT = 60
 MAX_LLM_BODY = 32 * 1024 * 1024
 LLM_CONNECT_TIMEOUT = 10.0
 LLM_READ_TIMEOUT = 300.0
@@ -84,8 +89,9 @@ HOP_BY_HOP = {"connection", "keep-alive", "proxy-authenticate",
 # Ported verbatim from proxy/hyoai-serve.py. The static HyoAI build does not
 # read uiDefaults or systemPrompt from config.json itself, so this process seeds
 # each browser session with them (locale, skin, tool policies, sampling and the
-# global system prompt) the same way the production proxy does, minus the
-# production-only mic/imggen wiring the staging chain does not have.
+# global system prompt) the same way the production proxy does. The staging
+# chain adds the mic/voice-input wiring (task 15e.2); image generation stays
+# production-only.
 TOOL_POLICIES = ("ask", "allow", "deny")
 
 # A generation label: digits, or a short human label such as 2026-12-03-sampling.
@@ -473,6 +479,10 @@ class StagingServer(ThreadingHTTPServer):
     # task 15c: HyoAI static delivery (wired in main()).
     hyoai_dir = None
     config_path = None
+    # task 15e.2: voice-input wiring (wired in main()): a dict with the mic
+    # asset directory and the injection script tag, or None when mic.js is
+    # absent so the mic feature stays disabled.
+    mic = None
 
     def process_request(self, request, client_address):
         with StagingServer._conn_lock:
@@ -586,7 +596,18 @@ class Handler(BaseHTTPRequestHandler):
         # performs API-key authentication and privilege enforcement. The
         # backend applies no key gate here (no second LLM key store).
         if path == "/llm" or path.startswith("/llm/"):
-            self._proxy_llm()
+            self._proxy_gateway()
+            return
+        # task 15e.2: /asr/* is forwarded to the gateway (which routes it to the
+        # Parakeet ASR service over the backend network); /mic/* serves the
+        # injected voice-input assets. Both require the mic feature wired
+        # (mic.js present in the mic directory).
+        mic = self.server.mic
+        if mic and (path == "/asr" or path.startswith("/asr/")):
+            self._proxy_gateway()
+            return
+        if mic and path.startswith("/mic/"):
+            self._mic_static()
             return
         # task 15c: the status page keeps its Bearer key gate but moves off the
         # site root so the HyoAI build can own /; it stays a curl/monitor surface.
@@ -627,6 +648,44 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._send(200, body, "application/json; charset=utf-8")
 
+    def _seed_html(self, body):
+        """Seed an HTML body with the browser defaults plus the mic tag.
+
+        The mic script tag is appended only when the voice-input feature is
+        wired (task 15e.2), matching the production proxy's injection.
+        """
+        script = ui_defaults(self.server.config_path)
+        if self.server.mic:
+            script = (script or "") + self.server.mic["tag"]
+        return inject_defaults(body.decode("utf-8", "replace"), script).encode("utf-8")
+
+    def _mic_static(self):
+        """Serve the injected mic assets: mic.js plus locale catalogs.
+
+        Task 15e.2. Only mic.js and the localisation catalogs are served; the
+        assets come from the mic directory wired in main().
+        """
+        name = self.path[len("/mic/"):].split("?", 1)[0]
+        allowed = (name == "mic.js" or
+                   re.fullmatch(r"strings\.[A-Za-z]{2}(-[A-Za-z0-9]+)?\.json", name))
+        if self.command not in ("GET", "HEAD") or not allowed:
+            self._error(404, "not found", "not_found")
+            return
+        target = os.path.join(self.server.mic["dir"], name)
+        if not os.path.isfile(target):
+            self._error(404, "not found", "not_found")
+            return
+        try:
+            with open(target, "rb") as fh:
+                data = fh.read()
+        except OSError:
+            self._error(404, "not found", "not_found")
+            return
+        ctype = mimetypes.guess_type(name)[0] or "application/octet-stream"
+        if ctype in TEXT_TYPES and "charset" not in ctype:
+            ctype += "; charset=utf-8"
+        self._send(200, data, ctype, cache_control="no-store")
+
     def _send_static(self, path):
         """Serve a file from the HyoAI static build under the site root."""
         root = os.path.abspath(self.server.hyoai_dir)
@@ -661,8 +720,7 @@ class Handler(BaseHTTPRequestHandler):
         else:
             cache = "no-store"
         if target.endswith(".html"):
-            script = ui_defaults(self.server.config_path)
-            body = inject_defaults(body.decode("utf-8", "replace"), script).encode("utf-8")
+            body = self._seed_html(body)
         self._send(200, body, ctype, cache_control=cache)
 
     def _send_404_page(self):
@@ -673,12 +731,12 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             self._error(404, "not found", "invalid_request_error")
             return
-        script = ui_defaults(self.server.config_path)
-        body = inject_defaults(body.decode("utf-8", "replace"), script).encode("utf-8")
+        body = self._seed_html(body)
         self._send(404, body, "text/html; charset=utf-8")
 
-    def _proxy_llm(self):
-        """Forward /llm/* to the gateway through the local wireproxy tunnel.
+    def _proxy_gateway(self):
+        """Forward a gateway-routed path (/llm/* or /asr/*) to the gateway
+        through the local wireproxy tunnel.
 
         Streams the response back without extra buffering (SSE line by line),
         propagates client cancellation by closing the upstream connection, and
@@ -686,7 +744,7 @@ class Handler(BaseHTTPRequestHandler):
         """
         upstream = self.server.llm_upstream
         if not upstream:
-            self._error(503, "llm forwarding disabled", "server_error")
+            self._error(503, "gateway forwarding disabled", "server_error")
             return
         host, port = upstream
         length_header = self.headers.get("content-length")
@@ -790,6 +848,10 @@ def main():
     ap.add_argument("--config-file", default=DEFAULT_CONFIG_FILE,
                     help="HyoAI config.json served at /config.json and used to seed "
                          "browser defaults (task 15c)")
+    ap.add_argument("--mic-dir", default=DEFAULT_MIC_DIR,
+                    help="directory holding mic.js + locale catalogs (task 15e.2)")
+    ap.add_argument("--mic-max-seconds", type=int, default=MIC_MAX_SECONDS_DEFAULT,
+                    help="max recording seconds advertised to mic.js (task 15e.2)")
     args = ap.parse_args()
     if args.host not in ALLOWED_HOSTS:
         sys.exit("refusing to bind host %r (allowed: %s)" % (args.host, ", ".join(ALLOWED_HOSTS)))
@@ -807,6 +869,13 @@ def main():
     httpd.llm_upstream = llm_upstream
     httpd.hyoai_dir = args.hyoai_dir
     httpd.config_path = args.config_file
+    mic = None
+    if os.path.isfile(os.path.join(args.mic_dir, "mic.js")):
+        mic = {"dir": args.mic_dir,
+               "tag": '<script src="/mic/mic.js" defer '
+                      'data-asr="/asr/v1/audio/transcriptions" '
+                      'data-max-seconds="%d"></script>\n' % max(5, args.mic_max_seconds)}
+    httpd.mic = mic
 
     def terminate(signum, frame):
         # shutdown() must not run inside the signal handler's thread

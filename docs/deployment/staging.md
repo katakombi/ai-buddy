@@ -642,3 +642,55 @@ Die finale Produktionshärtung muss abgeschlossen sein, bevor AI-Buddy für
 externe Nutzer geöffnet wird. Nicht Bestandteil von Task 15d.5c: kein
 Produktions-Switch, keine Änderungen am Produktionsproxy, autossh-Tunnel,
 gewell/strata-Konfigurationen, Proxmox oder WoL-Infrastruktur.
+
+## 11. Task 15e.2: STT-Integration für Staging (2026-12-15)
+
+Task 15e.2 aktiviert Speech-to-Text in der Staging-WebUI
+(`https://ai-dev.kombrink.page`) durch Wiederverwendung der bestehenden
+Parakeet-Installation auf gpu25 über das Go-Gateway und das Backend-Netz.
+Die Produktion bleibt unverändert. Alle Arbeiten auf dem Develop-Zweig
+(Referenz-Commit `1f6e48f`).
+
+### 11.1 Architektur und Request-Kette
+
+Die Staging-STT-Kette: HyoAI-Browser → ai-dev.kombrink.page → Uberspace-Edge
+→ serve-staging.py (diphda) → WireProxy-Tunnel (18889) → Go-Gateway
+(Flint 2, 10.77.0.2:9100) → Backend-Netz (WireGuard, 10.78.0.0/24) →
+Parakeet (gpu25, 10.78.0.10:5092).
+
+- **Go-Gateway /asr-Route:** prefix `/asr`, upstream `http://10.78.0.10:5092`,
+  strip_prefix true, required_privilege `service.asr`, resource_pool
+  `stt-staging`, max_body_bytes 16 MiB, upload_timeout_seconds 30,
+  response_header_timeout_seconds 120. Bewusst OHNE upstream_secret_file,
+  da Parakeet unauthentifiziert ist (Absicherung über die Firewall-Isolation).
+- **stt-staging-Resource-Pool:** max_concurrent 1 (dediziert, begrenzte
+  Queue), requests_per_minute 30, burst 2, max_queue_size 2, max_wait_seconds 30.
+- **service.asr-Privilege:** zum Profil `llm-user` hinzugefügt; nur der
+  Test-Key `staging-llm` nutzt dieses Profil, `staging-bare` bleibt unverändert.
+- **gpu25 Parakeet-Isolation:** TCP 5092 isoliert analog R81 (Port 8886) —
+  nur über das Backend-Netz von 10.78.0.1 plus Loopback erreichbar; Loopback
+  erhält den Produktionsproxy-Zugriff. Keine zweite Parakeet-Instanz, kein
+  neues WireGuard-Link.
+
+### 11.2 serve-staging.py Mic-Wiring
+
+- `serve-staging.py` erhielt Mic-Wiring: `/asr/*`-Weiterleitung (über
+  `_proxy_gateway`, umbenannt von `_proxy_llm`) + `/mic/*`-Auslieferung
+  (mic.js + strings.de.json) + Script-Tag-Injection in die WebUI.
+- Mic-Aktivierung über die Existenz von mic.js im Mic-Verzeichnis
+  (`~/ai-buddy-staging/mic`) statt über ein CLI-Flag, weil der diphda-Cron-
+  Watchdog serve-staging.py nur mit `--llm-upstream` neu startet.
+- mic.js + strings.de.json aus dem Repo (`proxy/mic/`) nach diphda deployt.
+
+### 11.3 Tests (alle bestanden)
+
+- **Parakeet direkt + öffentliche Route:** dieselbe deutsche Aufnahme
+  (10.5 s) wurde akkurat transkribiert; direkt 0.25 s (~42x Realtime-Faktor),
+  öffentliche Route 0.98 s (~10.8x), Transport-Overhead ~0.73 s.
+- **Zwei parallele STT:** Pool-Serialisierung verifiziert (max_concurrent 1;
+  einer lief ~0.9 s, der andere wartete und lief danach).
+- **STT parallel zu LLM:** beide erfolgreich; Decode-Impact ~0.09 s (gering,
+  STT auf CPU/Parakeet, LLM auf GPU/gewell).
+- **Key-Handling:** Key fehlt/ungültig 401, Basic-Auth-alone 401 (kein
+  API-Zugriff), gültiger Key ohne service.asr 403.
+- **Monitore:** beide vollständig grün (staging 4 Checks, prod 3 Checks).

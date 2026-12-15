@@ -692,3 +692,64 @@ IPv6 healthy). Backlog (dokumentiert, NICHT implementiert — siehe
 `docs/backlog/`): Dependency-Härtung, LAN-Verschlüsselung Gateway↔Adapter,
 vertrauenswürdige Client-IP-Weiterleitung von Uberspace, Gewell-SSE-Pufferung und
 CPU-Notfall-LLM (`docs/backlog/cpu-emergency-llm.md`).
+## 12. Task 15e.2: STT-Route /asr für Staging (2026-12-15)
+
+Task 15e.2 fügt dem Go-Gateway eine /asr-Route für die Staging-STT-Integration
+hinzu (Speech-to-Text in der Staging-WebUI). Details in `staging.md` § 11.
+
+### 12.1 /asr-Route (Gateway-Config)
+
+Die /asr-Route auf dem Flint-2-Staging-Gateway:
+
+```json
+{
+  "prefix": "/asr",
+  "upstream": "http://10.78.0.10:5092",
+  "strip_prefix": true,
+  "required_privilege": "service.asr",
+  "resource_pool": "stt-staging",
+  "max_body_bytes": 16777216,
+  "upload_timeout_seconds": 30,
+  "response_header_timeout_seconds": 120
+}
+```
+
+- `strip_prefix: true` wandelt `/asr/v1/audio/transcriptions` zu
+  `/v1/audio/transcriptions` auf Parakeet (gpu25) um.
+- `required_privilege: service.asr` beantwortet 403, wenn der Key die
+  Privileg fehlt.
+- Bewusst OHNE `upstream_secret_file`, da Parakeet unauthentifiziert ist;
+  die Absicherung erfolgt über die gpu25-Firewall-Isolation (TCP 5092 nur
+  über das Backend-Netz von 10.78.0.1 plus Loopback).
+
+### 12.2 stt-staging-Resource-Pool
+
+```json
+{
+  "requests_per_minute": 30,
+  "burst": 2,
+  "max_concurrent": 1,
+  "max_queue_size": 2,
+  "max_wait_seconds": 30
+}
+```
+
+Dedizierter Pool für STT (max_concurrent 1, begrenzte Queue). Grenzen aus
+gemessenen Fakten gewählt (60-s-webm/opus-Aufnahme ~1 MB), nicht das
+64-MiB-Limit des Produktionsproxies.
+
+### 12.3 service.asr-Privilege
+
+Das Profil `llm-user` in `keys-staging.json` erhält `service.asr` zusätzlich
+zu `service.llm` und `tool.time`. Nur der Test-Key `staging-llm` nutzt dieses
+Profil; `staging-bare` (ohne Profil) bleibt unverändert.
+
+### 12.4 Tests (alle bestanden)
+
+- Parakeet direkt + öffentliche Route: dieselbe deutsche Aufnahme akkurat
+  transkribiert (direkt 0.25 s, öffentlich 0.98 s).
+- Zwei parallele STT: Pool-Serialisierung (max_concurrent 1) verifiziert.
+- STT parallel zu LLM: beide OK, Decode-Impact ~0.09 s.
+- Key-Handling: fehlt/ungültig 401, Basic-Auth-alone 401, gültiger Key
+  ohne service.asr 403.
+- Monitore: beide vollständig grün.
