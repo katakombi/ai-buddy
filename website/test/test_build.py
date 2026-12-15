@@ -328,6 +328,20 @@ class Task172Tests(unittest.TestCase):
         self.assertIn("M126 15 C64 8 15 48 15 108", html)  # original geometry
         self.assertIn("rotate(-10 132 140)", html)
 
+    def test_logo_use_references_resolve_within_each_svg(self):
+        # Regression: an unsubstituted placeholder (missing f-prefix) left a
+        # literal "{instance_id}" in the use hrefs, so the second bubble and
+        # the blend layer rendered nothing.
+        html = (self.out / "layout-test.html").read_text(encoding="utf-8")
+        self.assertNotIn("{instance_id}", html)
+        for svg in re.findall(r"<svg\b.*?</svg>", html, re.S):
+            ids = set(re.findall(r'id="([^"]+)"', svg))
+            refs = re.findall(r'href="#([^"]+)"', svg)
+            refs += re.findall(r"url\(#([^)]+)\)", svg)
+            self.assertTrue(refs)
+            for ref in refs:
+                self.assertIn(ref, ids)
+
     def test_favicon_uses_native_oklch_and_color_mix(self):
         svg = (self.out / "assets" / "favicon.svg").read_text(encoding="utf-8")
         self.assertIn("color-mix(in oklab", svg)
