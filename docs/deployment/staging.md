@@ -820,3 +820,102 @@ Dienst-Neustarts (der Live-Zustand war bereits korrekt):
 Rollback: die Artefakte aus dem Backup-Verzeichnis wiederherstellen und die
 Isolation-Unit neu starten; die Adapter-Unit aus der `.pre-15f1`-Sicherung
 wiederherstellen und per `daemon-reload --user` übernehmen.
+
+## 13. Task 15f.1a: Firewall-Lifecycle-Korrektur (R101–R104) (2026-12-15)
+
+### 13.1 Befunde und Korrekturen
+
+**R101 — Atomare Firewall-Updates:** Das Apply-Skript aus Task 15f.1
+arbeitete atomar, aber `ExecStop` der Unit löschte die Tabelle bei
+`systemctl restart` VOR dem Apply — ein ungeschütztes Zeitfenster blieb.
+Korrektur: `ExecStop` entfernt nur den Marker `/run/aibuddy-isolation.active`,
+die Schutzregeln bleiben bei Stop und Restart aktiv; explizites
+`ExecReload=/usr/local/sbin/aibuddy-isolation-apply` für das atomare Apply;
+ein fehlgeschlagener Reload erhält die vorher gültigen Regeln (die nft-
+Transaktion ist all-or-nothing) und lässt den Marker fehlen (Fail-Closed-
+Signal). Bewusstes Entfernen der Isolation ist nur als separater
+administrativer Schritt dokumentiert (`systemctl disable --now` +
+explizites `nft delete table inet aibuddy_isolation`), nie als Teil des
+Unit-Lebenszyklus.
+
+**R102 — Regelverifikation:** Die bisherige grep-basierte Prüfung von fünf
+Regel-Signaturen war kein vollständiger Nachweis. Die Verifikation prüft
+jetzt: Tabelle und Base-Chain (das List-Kommando selbst schlägt fehl, wenn
+sie fehlen oder umbenannt wurden), die exakte Chain-Zeile
+(`type filter hook input priority filter - 10; policy accept;` — Typ, Hook,
+Priorität und Policy), sowie die exakte Regelreihenfolge, -anzahl und das
+Fehlen zusätzlicher Regeln, die die Isolation aushebeln könnten (Strengvergleich
+der normalisierten Regelliste). Nur vorhandene nftables-Ausgabemöglichkeiten
+(sh+awk+grep), keine neue Dependency.
+
+**R103 — Gateway-Konfigurationsbeispiel:** Der veraltete LLM-Upstream
+`192.168.0.37:8886` (vor R52) wurde auf den verifizierten Live-Wert
+`10.78.0.10:8886` korrigiert. Die laufende Gateway-Konfiguration auf
+Flint 2 wurde nicht geändert.
+
+**R104 — Boot-Reihenfolge:** Die Kombination `After=network-pre.target` +
+`Wants=network-pre.target` gab keine Reihenfolge-Garantie gegenüber den
+geschützten Diensten (Parakeet und Adapter laufen unter `user@1000.service`,
+das bei Boot unabhängig in die Transaktion einsteigt). Ersetzt durch
+`Before=user@1000.service` — die Isolation ist jetzt explizit vor dem User-
+Manager geordnet, der beide geschützten Services hostet.
+`WantedBy=multi-user.target` bleibt (bewährte Boot-Aktivierung). Empirische
+Boot-Timing-Messung (Task 15f.1a): die Regeln waren ~1.5 s nach Boot aktiv,
+vor jedem geschützten Port-Binder; die Reihenfolge ist jetzt deterministisch
+statt timing-basiert. Es wird keine weitergehende Garantie behauptet: ein
+manuelles `nft delete table` bei aktiver Unit wird weiterhin nicht erkannt
+(kein Polling-Daemon by design). Für die Parakeet-Instanz (gemeinsame
+Produktionsnutzung) waren keine Änderungen oder Neustarts erforderlich.
+
+### 13.2 Tests
+
+`scripts/test_isolation_deploy.py` wurde gezielt erweitert (42 Tests, grün):
+
+- **Lifecycle-Semantik (R101):** die echten ExecStop/ExecReload-Skripte aus
+  der Unit extrahiert und gegen einen zustandsbehafteten nft-Shim ausgeführt,
+  der transaktionale All-or-Nothing-Semantik modelliert: Stop entfernt nur
+  den Marker und ruft nft nie auf; Restart behält die Regeln während der
+  gesamten Phase bei; fehlgeschlagener Reload erhält die vorherigen Regeln;
+  erfolgreicher Reload ist atomar (delete+create in EINER Transaktionsdatei).
+- **Verifikation (R102):** falsche Priorität, geänderte Policy, falsche
+  Regelreihenfolge und zusätzliche Aushebelungs-Regeln werden jeweils
+  erkannt (Exit ungleich Null, kein Marker); nur das exakte Ruleset besteht.
+- **Unit-Syntax/Boot-Reihenfolge (R104):** `systemd-analyze verify` für
+  beide Units (Umgebungswarnungen über nicht installierte Deployment-Pfade
+  gefiltert); Direktiven-Assertions auf `Before=user@1000.service`,
+  `WantedBy=multi-user.target` und die Entfernung der
+  network-pre-Kombination.
+- **Gateway-Beispiel (R103):** Backend-Adressen `10.78.0.10:8886`/`:5092`,
+  kein `192.168.0.37` mehr in der Datei.
+- **Pre-Fix-Beweis:** Im temporären Worktree bei 52e0e29 schlagen 12 von 42
+  Tests fehl — alle den Befunden R101–R104 zurechenbar (ExecStop/ExecReload/
+  Lifecycle, vier Verifikations-Varianten, Backend-Adresse, Boot-Reihenfolge).
+
+### 13.3 Live-Änderungen und Verifikation (gpu25, 2026-12-15)
+
+Deployte Artefakte (Backups `*.pre-15f1a-20261215-083957` in
+`/root/backups-aibuddy-20261215/`):
+
+- `/usr/local/sbin/aibuddy-isolation-apply` (neu, 0755)
+- `/etc/systemd/system/aibuddy-isolation.service` (neu, 0644)
+- `/etc/aibuddy-isolation.nft` unverändert (md5 identisch mit der Repo-Kopie)
+
+Installation nur mit `daemon-reload` — die Unit blieb aktiv, ein Neustart war
+nicht nötig. Anschließend der kontrollierte Restart-Test als Live-Nachweis
+für R101: `systemctl restart aibuddy-isolation.service` → Exit 0, Ruleset
+vorher/nachher byte-identisch (kein ungeschütztes Fenster, im Gegensatz zum
+alten ExecStop), Marker neu gesetzt, adapter und parakeet jeweils healthz 200.
+
+Weitere Live-Prüfungen nach dem Deployment:
+
+- Adapter `10.78.0.10:8886` healthz 200, Parakeet `127.0.0.1:5092` healthz 200
+- öffentliche Kette: `/llm/v1/models` 200 (`gemma-4-31b-g32`), Chat 200,
+  `/asr`-Transkription 200 in 0.65 s (korrekter deutscher Text)
+- fehlender und ungültiger Key: je 401 auf `/llm` und `/asr`
+- LAN-/WLAN-Sonden auf TCP 8886 und 5092 blockiert (Timeout)
+- beide Monitore vollständig grün (Staging 4/4, Produktion 3/3)
+
+Der temporäre sudo-Grant wurde am Task-Ende entfernt, alle Testdateien
+(generierte Sprachaufnahme, Staging-Key-Kopie) auf gpu25 und Latitude
+vernichtet. Rollback: Backups zurückkopieren + `daemon-reload`, kein
+Neustart der geschützten Dienste erforderlich.

@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Isolated tests for the task 15f.1 deployment artifacts.
+"""Isolated tests for the task 15f.1/15f.1a deployment artifacts.
 
 Covers the versioned gpu25 isolation artifacts (adapter/deploy/isolation/),
 the adapter start gate (adapter/deploy/ai-buddy-adapter.service, R85) and the
 staging gateway config example (gateway/deploy/staging/gateway-config.example.json,
-R96). All tests run locally without root and without touching the live
-ruleset: the apply script is exercised through a fake nft shim in a temp
-directory, the gate through a fake ip command. Destructive firewall scenarios
-are only simulated here, never against the live table.
+R96/R103). All tests run locally without root and without touching the live
+ruleset: the apply script is exercised through a stateful fake nft shim in a
+temp directory that models transactional all-or-nothing semantics, the unit
+lifecycle (ExecStop/ExecReload) through the real scripts extracted from the
+unit file, and the gate through a fake ip command. Destructive firewall
+scenarios are only simulated here, never against the live table.
 
 Run with: python3 scripts/test_isolation_deploy.py
 """
@@ -18,7 +20,6 @@ import re
 import shutil
 import stat
 import subprocess
-import sys
 import tempfile
 import unittest
 
@@ -38,34 +39,103 @@ EXPECTED_RULES = [
     'tcp dport 5092 ip saddr != 10.78.0.1 drop',
 ]
 
-# Fake nft shim: simulates list table / -f / list chain. Behaviour is driven
-# by the SHIM_STATE environment variable (fresh|table-exists|install-fail|
-# verify-incomplete) and the transaction file is dumped to $TX_DUMP.
+# Full chain dump as rendered by "nft list chain" (normalized: no "meta").
+_CHAIN_HEAD = ('table inet aibuddy_isolation {\n'
+               '\tchain input {\n'
+               '\t\ttype filter hook input priority filter - 10; policy accept;\n')
+_RULE_LO = '\t\tiifname "lo" accept\n'
+_RULES_FULL = (
+    '\t\tiifname "lo" accept\n'
+    '\t\ttcp dport 8886 iifname != "aibuddy-backend" drop\n'
+    '\t\ttcp dport 8886 ip saddr != 10.78.0.1 drop\n'
+    '\t\ttcp dport 5092 iifname != "aibuddy-backend" drop\n'
+    '\t\ttcp dport 5092 ip saddr != 10.78.0.1 drop\n'
+    '\t}\n}\n')
+_CHAIN_TAIL = '\t}\n}\n'
+
+CHAIN_VARIANTS = {
+    # The happy path: exactly the five expected rules in order.
+    "full": _CHAIN_HEAD + _RULES_FULL,
+    # Only the loopback rule present (incomplete installation).
+    "incomplete": _CHAIN_HEAD + _RULE_LO + _CHAIN_TAIL,
+    # Wrong chain priority.
+    "wrong-priority": _CHAIN_HEAD.replace("filter - 10", "filter - 20") + _RULES_FULL,
+    # Wrong policy (would turn the chain into a default deny).
+    "policy-drop": _CHAIN_HEAD.replace("policy accept", "policy drop") + _RULES_FULL,
+    # All five rules present but the loopback accept moved to position two.
+    "wrong-order": (_CHAIN_HEAD
+                    + '\t\ttcp dport 8886 iifname != "aibuddy-backend" drop\n'
+                    + _RULE_LO
+                    + '\t\ttcp dport 8886 ip saddr != 10.78.0.1 drop\n'
+                      '\t\ttcp dport 5092 iifname != "aibuddy-backend" drop\n'
+                      '\t\ttcp dport 5092 ip saddr != 10.78.0.1 drop\n'
+                      + _CHAIN_TAIL),
+    # An extra rule that would bypass the isolation (accept before drops).
+    "extra-rule": (_CHAIN_HEAD
+                   + '\t\ttcp dport 8886 accept\n'
+                   + _RULES_FULL),
+}
+
+# Stateful fake nft shim modelling transactional semantics:
+# - SHIM_STATE_FILE: existence of this file means "the table exists".
+# - SHIM_MODE=install-fail: "nft -f" fails and the state file is untouched
+#   (a rejected transaction leaves the previous rules in place).
+# - SHIM_CHAIN selects the chain dump variant (see CHAIN_VARIANTS).
+# - SHIM_LOG: when set, every nft invocation is appended as one line, so
+#   tests can prove that a lifecycle script never calls nft at all.
 NFT_SHIM = r"""#!/bin/sh
 set -eu
-STATE="${SHIM_STATE:-fresh}"
+LOG="${SHIM_LOG:-}"
+if [ -n "$LOG" ]; then printf '%s\n' "$1" >> "$LOG"; fi
+SF="${SHIM_STATE_FILE:-}"
+MODE="${SHIM_MODE:-normal}"
+CHAIN="${SHIM_CHAIN:-full}"
 case "$1" in
     list)
         if [ "$2" = "table" ]; then
-            if [ "$STATE" = "fresh" ]; then
-                exit 1
+            if [ -n "$SF" ] && [ -e "$SF" ]; then
+                exit 0
             fi
-            exit 0
+            exit 1
         fi
         # list chain inet aibuddy_isolation input
-        if [ "$STATE" = "verify-incomplete" ]; then
-            printf 'table inet aibuddy_isolation {\n\tchain input {\n\t\ttype filter hook input priority filter - 10; policy accept;\n\t\tiifname "lo" accept\n\t}\n}\n'
-            exit 0
-        fi
-        printf 'table inet aibuddy_isolation {\n\tchain input {\n\t\ttype filter hook input priority filter - 10; policy accept;\n\t\tiifname "lo" accept\n\t\ttcp dport 8886 iifname != "aibuddy-backend" drop\n\t\ttcp dport 8886 ip saddr != 10.78.0.1 drop\n\t\ttcp dport 5092 iifname != "aibuddy-backend" drop\n\t\ttcp dport 5092 ip saddr != 10.78.0.1 drop\n\t}\n}\n'
+        case "$CHAIN" in
+            full)
+                printf '%s\n' "$SHIM_CHAIN_FULL"
+                ;;
+            incomplete)
+                printf '%s\n' "$SHIM_CHAIN_INCOMPLETE"
+                ;;
+            wrong-priority)
+                printf '%s\n' "$SHIM_CHAIN_WRONG_PRIORITY"
+                ;;
+            policy-drop)
+                printf '%s\n' "$SHIM_CHAIN_POLICY_DROP"
+                ;;
+            wrong-order)
+                printf '%s\n' "$SHIM_CHAIN_WRONG_ORDER"
+                ;;
+            extra-rule)
+                printf '%s\n' "$SHIM_CHAIN_EXTRA_RULE"
+                ;;
+            *)
+                exit 2
+                ;;
+        esac
         ;;
     -f)
         # "$2" is the transaction file
         if [ -n "${TX_DUMP:-}" ]; then
             cat "$2" > "$TX_DUMP"
         fi
-        if [ "$STATE" = "install-fail" ]; then
+        if [ "$MODE" = "install-fail" ]; then
+            # Rejected transaction: state file untouched (previous rules
+            # remain exactly as they were).
             exit 1
+        fi
+        # Transaction applied: the table now exists.
+        if [ -n "$SF" ]; then
+            touch "$SF"
         fi
         ;;
     *)
@@ -116,6 +186,78 @@ def unquote_exec_value(value):
     return "".join(out)
 
 
+def extract_exec_script(unit_text, name):
+    """Extract the /bin/sh -c script argument of an Exec* line."""
+    line = [l for l in unit_text.splitlines() if l.startswith(name + "=")][0]
+    value = line[len(name) + 1:]
+    _, _, rest = value.partition("/bin/sh -c ")
+    return unquote_exec_value(rest)
+
+
+class SandboxMixin:
+    """Shared temp-dir sandbox: rules file, marker, state file, nft shim and
+    a parameterized copy of the apply script."""
+
+    def make_sandbox(self, prefix):
+        tmp = tempfile.mkdtemp(prefix=prefix)
+        self.tmp = tmp
+        self.rules_file = os.path.join(tmp, "rules.nft")
+        shutil.copy(NFT_FILE, self.rules_file)
+        self.marker = os.path.join(tmp, "marker")
+        self.state_file = os.path.join(tmp, "nft-state")
+        self.tx_dump = os.path.join(tmp, "tx-dump")
+        self.nft_log = os.path.join(tmp, "nft-log")
+        shim_dir = os.path.join(tmp, "bin")
+        os.makedirs(shim_dir)
+        shim_path = os.path.join(shim_dir, "nft")
+        with open(shim_path, "w", encoding="utf-8") as handle:
+            handle.write(NFT_SHIM)
+        os.chmod(shim_path, stat.S_IRWXU)
+        script = read(APPLY_SCRIPT)
+        script = script.replace("RULES_FILE=/etc/aibuddy-isolation.nft",
+                                "RULES_FILE=%s" % self.rules_file)
+        script = script.replace("MARKER=/run/aibuddy-isolation.active",
+                                "MARKER=%s" % self.marker)
+        script = script.replace("NFT=/usr/sbin/nft",
+                                "NFT=%s" % shim_path)
+        self.script = os.path.join(tmp, "apply")
+        with open(self.script, "w", encoding="utf-8") as handle:
+            handle.write(script)
+        os.chmod(self.script, stat.S_IRWXU)
+        return tmp
+
+    def _chain_env(self):
+        env = {}
+        for variant, text in CHAIN_VARIANTS.items():
+            env["SHIM_CHAIN_" + variant.upper().replace("-", "_")] = text
+        return env
+
+    def run_apply(self, table_exists, mode="normal", chain="full", log=False):
+        env = dict(os.environ,
+                   SHIM_STATE_FILE=self.state_file if table_exists else "",
+                   SHIM_MODE=mode,
+                   SHIM_CHAIN=chain,
+                   TX_DUMP=self.tx_dump,
+                   PATH=os.path.join(self.tmp, "bin") + ":" + os.environ["PATH"])
+        env.update(self._chain_env())
+        if log:
+            env["SHIM_LOG"] = self.nft_log
+        else:
+            env.pop("SHIM_LOG", None)
+        return subprocess.run(["/bin/sh", self.script], env=env,
+                              capture_output=True, text=True)
+
+    def shim_env(self, log=True):
+        env = dict(os.environ,
+                   SHIM_STATE_FILE=self.state_file,
+                   TX_DUMP=self.tx_dump,
+                   PATH=os.path.join(self.tmp, "bin") + ":" + os.environ["PATH"])
+        env.update(self._chain_env())
+        if log:
+            env["SHIM_LOG"] = self.nft_log
+        return env
+
+
 class NftArtifactTests(unittest.TestCase):
     """Structural validity of the versioned rules file (no root needed)."""
 
@@ -154,96 +296,104 @@ class NftArtifactTests(unittest.TestCase):
         self.assertEqual(tables, [("inet", "aibuddy_isolation")])
 
 
-class ApplyScriptTests(unittest.TestCase):
-    """Idempotency, atomicity and failure behaviour via a fake nft shim."""
+class ApplyScriptTests(SandboxMixin, unittest.TestCase):
+    """Idempotency, atomicity, failure behaviour and the extended rule
+    verification (R102) via the stateful fake nft shim."""
 
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="isolation-test-")
-        self.rules_file = os.path.join(self.tmp, "rules.nft")
-        shutil.copy(NFT_FILE, self.rules_file)
-        self.marker = os.path.join(self.tmp, "marker")
-        self.tx_dump = os.path.join(self.tmp, "tx-dump")
-        shim_dir = os.path.join(self.tmp, "bin")
-        os.makedirs(shim_dir)
-        shim_path = os.path.join(shim_dir, "nft")
-        with open(shim_path, "w", encoding="utf-8") as handle:
-            handle.write(NFT_SHIM)
-        os.chmod(shim_path, stat.S_IRWXU)
-        # Build a test copy of the apply script with parameterized paths.
-        script = read(APPLY_SCRIPT)
-        script = script.replace("RULES_FILE=/etc/aibuddy-isolation.nft",
-                                "RULES_FILE=%s" % self.rules_file)
-        script = script.replace("MARKER=/run/aibuddy-isolation.active",
-                                "MARKER=%s" % self.marker)
-        script = script.replace("NFT=/usr/sbin/nft",
-                                "NFT=%s" % shim_path)
-        self.script = os.path.join(self.tmp, "apply")
-        with open(self.script, "w", encoding="utf-8") as handle:
-            handle.write(script)
-        os.chmod(self.script, stat.S_IRWXU)
+        self.make_sandbox("isolation-test-")
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def run_apply(self, state):
-        env = dict(os.environ, SHIM_STATE=state, TX_DUMP=self.tx_dump, PATH=self.tmp + "/bin:" + os.environ["PATH"])
-        return subprocess.run(["/bin/sh", self.script], env=env,
-                              capture_output=True, text=True)
-
     def test_fresh_install_sets_marker(self):
-        result = self.run_apply("fresh")
+        result = self.run_apply(table_exists=False)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(os.path.exists(self.marker))
 
     def test_reinstall_transaction_is_atomic_delete_plus_create(self):
-        self.run_apply("table-exists")
-        self.assertEqual(result_ok(self.run_apply("table-exists")), 0)
+        # A pre-existing table: the transaction must contain the delete AND
+        # the table definition in ONE file, applied with a single "nft -f".
+        open(self.state_file, "w").close()
+        result = self.run_apply(table_exists=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
         tx = read(self.tx_dump)
-        # One transaction file must contain the delete AND the table
-        # definition, so a single "nft -f" call applies both atomically.
         self.assertIn("delete table inet aibuddy_isolation;", tx)
         self.assertIn("table inet aibuddy_isolation {", tx)
-        self.assertLess(tx.index("delete table"), tx.index("table inet aibuddy_isolation {"))
+        self.assertLess(tx.index("delete table"),
+                        tx.index("table inet aibuddy_isolation {"))
 
     def test_first_install_transaction_has_no_delete(self):
-        self.run_apply("fresh")
+        self.run_apply(table_exists=False)
         tx = read(self.tx_dump)
         self.assertNotIn("delete table", tx)
         self.assertIn("table inet aibuddy_isolation {", tx)
 
     def test_failed_install_leaves_no_marker(self):
-        # A stale marker must not survive a failed installation.
-        with open(self.marker, "w") as handle:
-            handle.write("")
-        result = self.run_apply("install-fail")
+        # A stale marker must not survive a failed installation, and the
+        # rejected transaction must leave the previous state untouched.
+        open(self.marker, "w").close()
+        open(self.state_file, "w").close()
+        result = self.run_apply(table_exists=True, mode="install-fail")
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(os.path.exists(self.marker))
+        self.assertTrue(os.path.exists(self.state_file))
 
     def test_verification_failure_leaves_no_marker(self):
-        with open(self.marker, "w") as handle:
-            handle.write("")
-        result = self.run_apply("verify-incomplete")
+        open(self.marker, "w").close()
+        open(self.state_file, "w").close()
+        result = self.run_apply(table_exists=True, chain="incomplete")
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(os.path.exists(self.marker))
         self.assertIn("verification failed", result.stderr)
 
+    # --- R102: the verification must detect structural deviations ---
+
+    def test_verification_detects_wrong_priority(self):
+        result = self.run_apply(table_exists=True, chain="wrong-priority")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(os.path.exists(self.marker))
+        self.assertIn("verification failed", result.stderr)
+
+    def test_verification_detects_policy_change(self):
+        result = self.run_apply(table_exists=True, chain="policy-drop")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(os.path.exists(self.marker))
+        self.assertIn("verification failed", result.stderr)
+
+    def test_verification_detects_wrong_rule_order(self):
+        result = self.run_apply(table_exists=True, chain="wrong-order")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(os.path.exists(self.marker))
+        self.assertIn("verification failed", result.stderr)
+
+    def test_verification_detects_extra_bypass_rule(self):
+        result = self.run_apply(table_exists=True, chain="extra-rule")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(os.path.exists(self.marker))
+        self.assertIn("verification failed", result.stderr)
+
+    def test_verification_passes_only_for_exact_ruleset(self):
+        # Sanity: the "full" variant is the one that must pass.
+        result = self.run_apply(table_exists=True, chain="full")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(os.path.exists(self.marker))
+
     def test_idempotent_double_install(self):
-        first = self.run_apply("fresh")
+        first = self.run_apply(table_exists=False)
         self.assertEqual(first.returncode, 0, first.stderr)
-        second = self.run_apply("table-exists")
+        # After the first install the shim's state file exists, so the
+        # second run sees a pre-existing table and must still succeed.
+        second = self.run_apply(table_exists=True)
         self.assertEqual(second.returncode, 0, second.stderr)
         self.assertTrue(os.path.exists(self.marker))
 
     def test_temp_transaction_file_cleaned_up(self):
         pattern = re.compile(r"^aibuddy-isolation\.[A-Za-z0-9]{6}$")
         before = {name for name in os.listdir("/tmp") if pattern.match(name)}
-        self.run_apply("fresh")
+        self.run_apply(table_exists=False)
         after = {name for name in os.listdir("/tmp") if pattern.match(name)}
         self.assertEqual(after - before, set())
-
-
-def result_ok(result):
-    return result.returncode
 
 
 class AdapterGateTests(unittest.TestCase):
@@ -254,8 +404,7 @@ class AdapterGateTests(unittest.TestCase):
         line = [l for l in unit.splitlines() if l.startswith("ExecStartPre=")][0]
         value = line[len("ExecStartPre="):]
         # The value is "/bin/sh -c '<script>'"; extract the script argument.
-        prefix, _, rest = value.partition("/bin/sh -c ")
-        script = unquote_exec_value(rest)
+        script = unquote_exec_value(value.partition("/bin/sh -c ")[2])
         # Keep the real gate logic but make it fast and sandboxed.
         script = script.replace("seq 1 30", "seq 1 2")
         script = script.replace("sleep 1", "true")
@@ -325,7 +474,7 @@ class AdapterGateTests(unittest.TestCase):
 
 
 class IsolationUnitTests(unittest.TestCase):
-    """Lifecycle semantics of the hardened isolation unit."""
+    """Lifecycle semantics of the hardened isolation unit (R101/R104)."""
 
     def setUp(self):
         self.text = read(ISOLATION_UNIT)
@@ -341,16 +490,153 @@ class IsolationUnitTests(unittest.TestCase):
         self.assertNotIn("ExecStartPost=/bin/touch", self.text)
         self.assertIn("test -e /run/aibuddy-isolation.active", self.text)
 
-    def test_execstop_removes_table_and_marker(self):
-        self.assertIn("delete table inet aibuddy_isolation", self.text)
-        self.assertIn("rm -f /run/aibuddy-isolation.active", self.text)
+    def test_execreload_is_apply_script(self):
+        # R101: explicit reload re-applies the rules atomically.
+        self.assertIn("ExecReload=/usr/local/sbin/aibuddy-isolation-apply", self.text)
 
-    def test_wanted_by_multi_user(self):
-        self.assertIn("WantedBy=multi-user.target", self.text)
+    def test_execstop_removes_only_marker_never_table(self):
+        # R101: ExecStop must not touch the nftables table at all.
+        line = [l for l in self.text.splitlines() if l.startswith("ExecStop=")][0]
+        self.assertIn("rm -f /run/aibuddy-isolation.active", line)
+        self.assertNotIn("nft", line)
+        self.assertNotIn("delete table", line)
+
+    def test_boot_ordering_before_user_manager(self):
+        # R104: explicit ordering before the lingering user manager that
+        # hosts parakeet.service and ai-buddy-adapter.service. Only the
+        # directive lines are checked (comments may mention the old form).
+        directives = "\n".join(l for l in self.text.splitlines()
+                               if not l.lstrip().startswith("#"))
+        self.assertIn("Before=user@1000.service", directives)
+        self.assertIn("WantedBy=multi-user.target", directives)
+        self.assertNotIn("Wants=network-pre.target", directives)
+        self.assertNotIn("After=network-pre.target", directives)
+
+
+class LifecycleSemanticsTests(SandboxMixin, unittest.TestCase):
+    """R101: the unit lifecycle must never remove the protection rules.
+
+    The real ExecStop/ExecReload scripts are extracted from the unit file
+    and executed against the stateful nft shim, so the tests model the
+    systemd lifecycle semantics (stop/reload/restart) without systemd.
+    """
+
+    def setUp(self):
+        self.make_sandbox("isolation-lifecycle-")
+        self.unit = read(ISOLATION_UNIT)
+        self.execstop = extract_exec_script(self.unit, "ExecStop")
+        self.execstop = self.execstop.replace(
+            "/run/aibuddy-isolation.active", self.marker)
+        reload_line = [l for l in self.unit.splitlines()
+                       if l.startswith("ExecReload=")][0]
+        self.reload_target = reload_line[len("ExecReload="):].replace(
+            "/usr/local/sbin/aibuddy-isolation-apply", self.script)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def run_execstop(self):
+        script_path = os.path.join(self.tmp, "execstop.sh")
+        with open(script_path, "w", encoding="utf-8") as handle:
+            handle.write(self.execstop)
+        env = self.shim_env()
+        return subprocess.run(["/bin/sh", script_path], env=env,
+                              capture_output=True, text=True)
+
+    def run_execreload(self, mode="normal"):
+        script_path = os.path.join(self.tmp, "execreload.sh")
+        with open(script_path, "w", encoding="utf-8") as handle:
+            handle.write("#!/bin/sh\nexec %s\n" % self.reload_target)
+        os.chmod(script_path, stat.S_IRWXU)
+        env = dict(self.shim_env(), SHIM_MODE=mode)
+        return subprocess.run(["/bin/sh", script_path], env=env,
+                              capture_output=True, text=True)
+
+    def test_stop_removes_marker_but_never_calls_nft(self):
+        # Rules active, marker present: stop must remove ONLY the marker.
+        open(self.state_file, "w").close()
+        open(self.marker, "w").close()
+        result = self.run_execstop()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(os.path.exists(self.marker))
+        # The rules (state file) must still be there...
+        self.assertTrue(os.path.exists(self.state_file))
+        # ...and the stop script must not have invoked nft at all.
+        logged = read(self.nft_log) if os.path.exists(self.nft_log) else ""
+        self.assertEqual(logged.strip(), "")
+
+    def test_restart_keeps_rules_active_throughout(self):
+        # A restart is ExecStop followed by ExecStart: after the stop phase
+        # the rules must still be active, and the start phase must succeed.
+        open(self.state_file, "w").close()
+        open(self.marker, "w").close()
+        stop = self.run_execstop()
+        self.assertEqual(stop.returncode, 0, stop.stderr)
+        self.assertTrue(os.path.exists(self.state_file),
+                        "rules must survive the stop phase")
+        self.assertFalse(os.path.exists(self.marker))
+        start = self.run_apply(table_exists=True)
+        self.assertEqual(start.returncode, 0, start.stderr)
+        self.assertTrue(os.path.exists(self.marker))
+        self.assertTrue(os.path.exists(self.state_file))
+
+    def test_failed_reload_keeps_previous_rules(self):
+        # A rejected reload transaction must leave the previous valid rules
+        # in place; only the marker is (re)moved (fail-closed signal).
+        open(self.state_file, "w").close()
+        open(self.marker, "w").close()
+        result = self.run_execreload(mode="install-fail")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(os.path.exists(self.state_file),
+                        "previous rules must survive a failed reload")
+        self.assertFalse(os.path.exists(self.marker))
+
+    def test_successful_reload_is_atomic_and_sets_marker(self):
+        open(self.state_file, "w").close()
+        result = self.run_execreload()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(os.path.exists(self.marker))
+        tx = read(self.tx_dump)
+        # One transaction file: delete + create together (atomic).
+        self.assertIn("delete table inet aibuddy_isolation;", tx)
+        self.assertIn("table inet aibuddy_isolation {", tx)
+        self.assertLess(tx.index("delete table"),
+                        tx.index("table inet aibuddy_isolation {"))
+
+
+class UnitSyntaxTests(unittest.TestCase):
+    """systemd-level syntax verification of the versioned unit files."""
+
+    def _verify(self, unit_path, unit_name):
+        if not shutil.which("systemd-analyze"):
+            self.skipTest("systemd-analyze not available")
+        result = subprocess.run(
+            ["systemd-analyze", "verify", unit_path],
+            capture_output=True, text=True)
+        # Filter the output down to real problems of the unit under test:
+        # unrelated system units and the "Command ... is not executable"
+        # warnings (deployment artifacts are not installed on the test host)
+        # are environmental noise and must not fail the test.
+        problems = []
+        for line in (result.stdout + result.stderr).splitlines():
+            if unit_name not in line:
+                continue
+            if "is not executable" in line:
+                continue
+            problems.append(line)
+        self.assertEqual(problems, [],
+                         "systemd-analyze verify problems for %s:\n%s"
+                         % (unit_name, "\n".join(problems)))
+
+    def test_isolation_unit_syntax(self):
+        self._verify(ISOLATION_UNIT, "aibuddy-isolation.service")
+
+    def test_adapter_unit_syntax(self):
+        self._verify(ADAPTER_UNIT, "ai-buddy-adapter.service")
 
 
 class GatewayExampleTests(unittest.TestCase):
-    """R96: the staging gateway example matches the live STT configuration."""
+    """R96/R103: the staging gateway example matches the live configuration."""
 
     def setUp(self):
         with open(GATEWAY_EXAMPLE, encoding="utf-8") as handle:
@@ -387,9 +673,14 @@ class GatewayExampleTests(unittest.TestCase):
             "max_wait_seconds": 30,
         })
 
-    def test_llm_route_and_pool_unchanged(self):
-        self.assertEqual(self.routes["/llm"]["upstream"], "http://192.168.0.37:8886")
+    def test_llm_route_uses_backend_address(self):
+        # R103: the example must carry the live WireGuard backend address
+        # for the LLM route (the stale pre-R52 LAN address is gone).
+        self.assertEqual(self.routes["/llm"]["upstream"], "http://10.78.0.10:8886")
         self.assertEqual(self.routes["/llm"]["required_privilege"], "service.llm")
+        self.assertNotIn("192.168.0.37", read(GATEWAY_EXAMPLE))
+
+    def test_llm_pool_unchanged(self):
         self.assertEqual(self.pools["llm-staging"], {
             "requests_per_minute": 60,
             "burst": 4,

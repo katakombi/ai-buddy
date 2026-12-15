@@ -4,7 +4,7 @@
   "routes": [
     {
       "prefix": "/llm",
-      "upstream": "http://192.168.0.37:8886",
+      "upstream": "http://10.78.0.10:8886",
       "strip_prefix": true,
       "required_privilege": "service.llm",
       "resource_pool": "llm-staging",

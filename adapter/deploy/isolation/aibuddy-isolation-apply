@@ -44,21 +44,45 @@ cat "$RULES_FILE" >> "$TX_FILE"
 # One transaction: everything is applied together or not at all.
 $NFT -f "$TX_FILE"
 
-# Verify the rules are actually active before declaring success. If this
-# fails the marker stays absent and the unit fails (fail-closed).
-INSTALLED=$($NFT list chain inet aibuddy_isolation input)
-for RULE in \
-	'iifname "lo" accept' \
-	'tcp dport 8886 iifname != "aibuddy-backend" drop' \
-	'tcp dport 8886 ip saddr != 10.78.0.1 drop' \
-	'tcp dport 5092 iifname != "aibuddy-backend" drop' \
-	'tcp dport 5092 ip saddr != 10.78.0.1 drop'
-do
-	printf '%s\n' "$INSTALLED" | grep -qF "$RULE" || {
-		echo "isolation verification failed: missing rule: $RULE" >&2
-		exit 1
+# Verify the rules are actually active before declaring success (task
+# 15f.1a, R102). The check goes beyond individual rule signatures and
+# covers:
+# - the table and base chain (the list command itself fails if they are
+#   missing or renamed),
+# - the chain type, hook, priority and policy (exact line match),
+# - the expected rule ORDER and COUNT, and the absence of any additional
+#   rule that could bypass the isolation: the normalized rule list must
+#   match the expected list exactly.
+# If this fails the marker stays absent and the unit fails (fail-closed).
+CHAIN=$($NFT list chain inet aibuddy_isolation input)
+printf '%s\n' "$CHAIN" | grep -qF \
+	'type filter hook input priority filter - 10; policy accept;' || {
+	echo "isolation verification failed: chain type/hook/priority/policy mismatch" >&2
+	exit 1
+}
+ACTUAL=$(printf '%s\n' "$CHAIN" | awk '
+	/^[ \t]*chain input \{/ { inchain = 1; next }
+	inchain && /^[ \t]*\}/ { exit }
+	inchain && /type filter hook/ { next }
+	inchain && /^[ \t]*$/ { next }
+	inchain {
+		line = $0
+		sub(/[ \t]+$/, "", line)
+		sub(/;[ \t]*$/, "", line)
+		sub(/^[ \t]+/, "", line)
+		print line
 	}
-done
+')
+EXPECTED='iifname "lo" accept
+tcp dport 8886 iifname != "aibuddy-backend" drop
+tcp dport 8886 ip saddr != 10.78.0.1 drop
+tcp dport 5092 iifname != "aibuddy-backend" drop
+tcp dport 5092 ip saddr != 10.78.0.1 drop'
+if [ "$ACTUAL" != "$EXPECTED" ]; then
+	echo "isolation verification failed: active rule list does not match the expected ruleset (order, count or extra rules):" >&2
+	printf '%s\n' "$ACTUAL" >&2
+	exit 1
+fi
 
 # Rules verified active: set the marker the adapter start gate waits for.
 touch "$MARKER"

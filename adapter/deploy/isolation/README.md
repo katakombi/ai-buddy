@@ -41,25 +41,59 @@ sudo cp -p /etc/aibuddy-isolation.nft /root/backups-<date>/
 sudo cp -p /usr/local/sbin/aibuddy-isolation-apply /root/backups-<date>/
 sudo cp -p /etc/systemd/system/aibuddy-isolation.service /root/backups-<date>/
 # Then install the new versions as above and:
-sudo systemctl restart aibuddy-isolation.service
+sudo systemctl daemon-reload
+sudo systemctl reload-or-restart aibuddy-isolation.service
 ```
 
-The restart reloads the rules as ONE atomic nft transaction (the apply script
-concatenates `delete table` and the table definition into a single `nft -f`
-call), so the protected ports are never briefly unprotected. The marker
-`/run/aibuddy-isolation.active` is removed before the change and only set
-after the active rules are verified, so a failed installation leaves no stale
-marker (fail-closed adapter start gate).
+`ExecReload` runs the apply script, which installs the rules as ONE atomic nft
+transaction (it concatenates `delete table` and the table definition into a
+single `nft -f` call). The transaction is all-or-nothing: a FAILED reload
+leaves the previous valid rules in place and only removes the marker
+(fail-closed signal), it never leaves the table half-updated. `restart` is
+equally safe since task 15f.1a (R101): `ExecStop` no longer deletes the table,
+so the stop phase of a restart cannot open an unprotected window either.
+
+The marker `/run/aibuddy-isolation.active` is removed before the change and
+only set after the active rules are verified (task 15f.1a R102: table/chain,
+hook/priority/policy line, and the exact rule order, count and absence of
+extra rules), so a failed installation leaves no stale marker (fail-closed
+adapter start gate).
 
 ## Rollback
 
 ```sh
-sudo systemctl stop aibuddy-isolation.service   # drops table + marker
-# Restore the previous artifacts from the backup directory, then restart.
+# Stopping the unit removes ONLY the marker; the protection rules stay
+# active (task 15f.1a, R101), so a rollback never exposes the ports.
+sudo systemctl stop aibuddy-isolation.service
+# Restore the previous artifacts from the backup directory, then:
+sudo systemctl daemon-reload
+sudo systemctl reload-or-restart aibuddy-isolation.service
 ```
 
-Stopping the unit removes the table and the marker; the adapter unit then
-fails its start gate (it never starts unprotected) and keeps retrying.
+With the marker absent the adapter unit fails its start gate (it never starts
+unprotected) and keeps retrying; the rules keep protecting the ports meanwhile.
+
+## Uninstall (explicit administrative step, NOT part of the unit lifecycle)
+
+Removing the isolation deliberately is a separate administrative action and
+is never triggered by stopping or restarting the unit (task 15f.1a, R101):
+
+```sh
+sudo systemctl disable --now aibuddy-isolation.service   # marker removed, rules stay
+sudo nft delete table inet aibuddy_isolation             # explicit rule removal
+sudo rm /etc/systemd/system/aibuddy-isolation.service /usr/local/sbin/aibuddy-isolation-apply /etc/aibuddy-isolation.nft
+sudo systemctl daemon-reload
+```
+
+## Boot ordering (task 15f.1a, R104)
+
+The unit is `WantedBy=multi-user.target` and ordered `Before=user@1000.service`
+— the lingering user manager that hosts both protected services
+(`parakeet.service` and `ai-buddy-adapter.service`). The earlier
+`After=network-pre.target` + `Wants=network-pre.target` combination provided
+no ordering guarantee relative to those services and has been replaced. No
+broader claim is made: a manual `nft delete table` while the unit stays active
+is still not detected (no polling daemon by design).
 
 ## Known limits (task 15f.1, R84)
 
@@ -68,5 +102,7 @@ fails its start gate (it never starts unprotected) and keeps retrying.
   the unit stays active, nothing detects it — there is deliberately no
   polling daemon. Re-applying the unit restores the rules.
 - The marker file is a lifecycle signal, not a live proof of the ruleset
-  after the fact; the apply script's verification step is what guarantees the
-  marker reflects verified rules at installation time.
+  after the fact; the apply script's verification step (R102) is what
+  guarantees the marker reflects verified rules at installation time.
+- Boot ordering is verified statically and by empirical boot timing, not by
+  a reboot test (reboots are out of scope for the task).
