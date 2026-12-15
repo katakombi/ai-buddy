@@ -680,6 +680,9 @@ Parakeet (gpu25, 10.78.0.10:5092).
 - Mic-Aktivierung über die Existenz von mic.js im Mic-Verzeichnis
   (`~/ai-buddy-staging/mic`) statt über ein CLI-Flag, weil der diphda-Cron-
   Watchdog serve-staging.py nur mit `--llm-upstream` neu startet.
+  (Task 15f.4/R100: die `/asr/*`-Weiterleitung ist seitdem bedingungslos;
+  mic.js steuert nur die Mic-UI-Injektion und die `/mic/*`-Asset-Auslieferung
+  — siehe Abschnitt 15.4.)
 - mic.js + strings.de.json aus dem Repo (`proxy/mic/`) nach diphda deployt.
 
 ### 11.3 Tests (alle bestanden)
@@ -1052,3 +1055,173 @@ Grenzen der Lösung:
   gelesen (vorbestehende Lücke, bewusst außerhalb von R98).
 - Die Uberspace-Plattformproxy puffert nicht vollständig, behält aber eine kleine
   Chunked-Granularität (im Nachweis rund 100 KiB) bei.
+## 15. Task 15f.4: Proxy-Korrekturen (R107–R109), ASR-Entkopplung (R100), Mic-Wiring-Tests (R97), ASR-Monitor-Check (R99) (2026-12-15)
+
+Bezug: Commit 82a5b49 (Task 15f.3), Branch `develop`. Keine neuen Features;
+minimal korrigierende Implementation, vorhandene Tests/Infrastruktur
+weiterverwendet.
+
+### 15.1 R107: Upload-Übertragungspausen über zwei Sekunden brachen den Upload ab
+
+**Befund:** `_stream_request_body` begrenzt das Client-Lese Timeout auf
+`PROXY_CHECK_CAP` (2 s) und macht nach `socket.timeout` einen neuen
+Leseversuch — aber CPython-Socket-
+Dateiobjekte tragen ein sticky `_timeout_occurred`-Flag: nach dem ersten
+Read-Timeout wirft `read1` auf demselben Dateiobjekt dauerhaft `OSError`
+(`cannot read from timed out object`). Empirisch auf einem echten Socket
+reproduziert: jede Übertragungspause über 2 s brach den Upload mit
+`OSError 107` (ENOTCONN) bzw. `BrokenPipeError` ab, obwohl weit innerhalb
+von `UPLOAD_TIMEOUT` (120 s); der Upstream sah nur den ersten Chunk.
+
+**Fix (minimal):** Im `socket.timeout`-Zweig wird das Client-Dateiobjekt neu
+erzeugt (`self.rfile = self.connection.makefile('rb')`), wodurch das Flag
+gelöscht wird. Das ist korrekt, weil ein `read1`-Timeout bedeutet, dass der
+`BufferedReader`-Puffer leer war — kein Body-Byte geht verloren und es läuft
+kein paralleler Raw-Socket-Lesen. Verworfen: direktes Lesen vom Raw-Socket
+(verliert gepufferte Bytes), `select()` auf dem Client-Socket (gepufferte
+Bytes sind unsichtbar), Zurücksetzen des privaten `_timeout_occurred`-Attributs
+(CPython-Internals).
+
+### 15.2 R108: Strikte Gesamtdeadline beim Gateway-Schreiben
+
+Die Restzeit wurde vor dem Client-Read berechnet und der veraltete Wert für
+`gw.settimeout` vor dem Gateway-Schreiben wiederverwendet — ein Gateway-Stall
+konnte die tatsächlich verbleibende Deadline überschreiten. Jetzt wird
+unmittelbar vor jedem `settimeout`/`sendall` eine frische `send_left`
+berechnet; bei Ablauf wird ein kontrolliertes `socket.timeout` (→ 504)
+geworfen, Ressourcen werden im `finally` freigegeben. Hinweis: Der veraltete Wert ist
+nur nach einem Timeout-Zyklus (also nach R107) observierbar, daher existiert
+kein eigenständiger Pre-Fix-Nachweis; abgedeckt als Regression.
+
+### 15.3 R109: Konsistente `Expect`-Behandlung und Interim-Antworten
+
+Zwei Defekte, beide bestätigt: Der `Expect`-Header wurde an das Gateway
+weitergeleitet (unbeabsichtigte 100-continue-Negotiation), und jede wartende Antwort am Gateway-Socket wurde als finale Ablehnung
+interpretiert —
+ein Interim-`100 Continue` plus eine Body-Pause über 2 s stoppte die
+Body-Weiterleitung (empirisch reproduziert: der Client erhielt keine Antwort,
+der Mock sah nie `body_done`). Fix: `expect` wird aus den weitergeleiteten
+Headern gefiltert (100-continue wird bewusst nie verhandelt; curl fällt nach
+kurzer Wartezeit auf das Senden des Bodys zurück, Browser senden `Expect`
+nie); der neue MSG_PEEK-basierte Guard `_pending_response_is_interim` gibt
+`True` nur für 1xx-Statuszeilen zurück (der Peek verbraucht nichts,
+unvollständige Statuszeilen werden in der nächsten Runde erneut gepeekt,
+Parse-Fehler werden konservativ als final behandelt). Die Relay-Seite war
+bereits safe (`http.client` überspringt Interim-100 in `begin()`).
+
+### 15.4 R100: ASR-Routing vom mic.js Vorhandensein entkoppelt
+
+`/asr` und `/asr/*` werden jetzt bedingungslos zum Gateway weitergeleitet
+(analog zu `/llm/*`); das Gateway bleibt die einzige Instanz für
+Authentifizierung, Berechtigungen und Admission. Das mic.js-Vorhandensein
+steuert nur die Mic-UI-Injektion und die `/mic/*`-Asset-Auslieferung. Keine
+zusätzliche Konfiguration.
+
+### 15.5 R97: Mic-Wiring-Regressionstests
+
+`TestMicWiring` (4 Tests) deckt ab: Script-Tag-Injektion genau einmal, wenn
+mic.js existiert, keine Injektion, wenn es fehlt, korrekte `data-asr`- und
+`data-max-seconds`-Attribute, Auslieferung von mic.js und Locale-Katalogen,
+Ablehnung unzulässiger Asset-Pfade (`/mic/evil.js`, `/mic/strings.de.xml`,
+`/mic/../keys.json` → 404) und unveränderte normale WebUI-Auslieferung.
+Zwei Subprozess-Läufe von `main()` beweisen das mic.js-Vorhandensein-Gate
+real. Keine Frontend-Patches.
+
+### 15.6 R99: ASR-Ketten-Check im Staging-Monitor
+
+Neuer Check `asr_health` (Intervall 60 s): Authentifiziertes GET
+`/asr/health` läuft über die /asr-Route des Gateways (`strip_prefix`) zu
+Parakeets bestehendem GET `/health`, Erwartung 200 +
+`{"status":"healthy","ready":true}`. Ein kleine Request beweist die ganze
+Kette (Uberspace-Edge → serve-staging → wireproxy → Gateway-Route +
+`service.asr`-Berechtigung → WireGuard-Backend → geladenes Modell) ohne
+periodische Transkriptionen und ohne neue Health-API. Ein erwartetes 401
+ohne Key ist ausdrücklich kein Verfügbarkeitsbeweis für Parakeet, daher
+trägt der Check immer den Key und schlägt ohne Key-Datei mit
+`config_error` fehl (fail closed). Der Produktionsmonitor bleibt unverändert.
+6 neue Tests (`monitoring/test_monitors.py`, Suite: 20). Live nach dem
+Deployment: Status ok (200, 323 ms).
+
+**Coverage:** Erkannt werden — Kettenausfall an jeder Station, fehlende oder
+falsche Gateway-Route, fehlende `service.asr`-Berechtigung, Parakeet-
+Prozessausfall, nicht geladenes Modell (`ready:false`), defekte JSON-
+Antwort. Nicht erkannt wird — ob eine Transkription tatsächlich funktioniert
+(keine Audio-Verarbeitung, kein Modell-Lauf).
+
+### 15.7 Tests und Pre-Fix-Nachweis
+
+`staging/test_serve_staging.py` von 21 auf 36 Tests erweitert (neu:
+`TestUploadPauses` 3, `TestDeadlineStrictness` 3, `TestExpectAndInterim` 2,
+`TestAsrRoutingDecoupling` 3, `TestMicWiring` 4). Pre-Fix-Nachweis in einem
+temporären Worktree bei 82a5b49 (alter Stand verifiziert): 8 von 36
+fehlgeschlagen, alle R107/R108/R109/R100 zurechenbar (2× R107-Pause, 2×
+Deadline-504-Tests vor dem Fix dominiert von R107, 2× R109 Expect/Interim,
+2× R100 ASR-Entkopplung); der Stall-Gateway-Deadline-Test besteht auch
+pre-fix (der veraltete Wert ist erst nach einem Timeout-Zyklus observierbar).
+Nach dem Fix: 36/36 grün. Alle übrigen Suiten erneut grün: Monitoring 20,
+Config-Deploy 96, Isolation-Deploy 42, Inference-Adapter 117, KV-Budget 79.
+
+### 15.8 Offene Sicherheitsnachweise (Abschnitt 5 des Auftrags)
+
+- **ASR-16-MiB-Limit (live):** Raw-Socket-Request mit deklariertem
+  `Content-Length: 17000000` und ~1 KB Body → 413 nach 0,05 s
+  (`Server: aibuddy-staging/0.1`, `request_too_large`), d. h. das Limit
+  wird anhand der deklarierten Länge vor jedem Body-Read erzwungen; kein Key nötig
+  (das Limit läuft vor dem Gateway).
+- **Ungültige Audiodatei (live):** Multipart-Upload mit Blindtext → 415
+  `{"detail":"Audio could not be decoded"}` (kontrollierte Ablehnung),
+  `/asr/health` danach weiterhin `healthy, ready=true` (kein Crash).
+- **Öffentliche `config.json` (live):** 3895 Bytes gegen Secret-Muster
+  geprüft (64-Hex-Digests, lange Hex-Folgen, `sk-`-Keys, Base64-Blobs,
+  Bearer-Literale, Private-Key-Blöcke, secret-nahe Werte): null Treffer;
+  einziger secret-naher Schlüsselname ist `uiDefaults/sampling/maxTokens`
+  (ein Sampling-Parameter). Werte wurden nie ausgegeben.
+- Bereits dokumentiert (nicht wiederholt): fehlende/ungültige Keys 401,
+  gültiger Key ohne `service.asr` 403, Basic-Auth-alone 401 (Abschnitte
+  11/14).
+- **Deutsche STT (live, nach Deployment):** frisches espeak-Deutsch-
+  Beispiel (5,1 s) → 200 in 0,43 s, exakter Text. Die beiden 15e.2-
+  Beispieldateien in `/tmp` zeigten sich als ein fast stiller 6-s- und eine
+  englische 10-s-Datei — Inhaltsfragen, keine Ketten-Regression.
+
+### 15.9 Deployment und Rollback
+
+Deployment (nur Staging, über den bestehenden Watchdog-Mechanismus),
+2026-12-15 13:00: Sicherungen `serve-staging.py.pre-15f4-20261215-125959`
+und `staging-monitor.py.pre-15f4-20261215-125959` (beide 0600, an Ort und
+Stelle); neue `serve-staging.py` (md5 `9830f415`, 0755) und
+`staging-monitor.py` (md5 `7c133540`, 0644) installiert, beide Prozesse
+über ihre Watchdogs mit unveränderten CLI-Args neu gestartet. Rollback:
+Sicherungen zurückspielen (md5-Prüfung), Prozesse beenden; die Watchdogs
+starten die alten Stände automatisch.
+
+Live-Smokes (alle grün): öffentliche WebUI + `config.json` + `/mic/mic.js`
+200; LLM-Chat 200; SSE 200 (10 Events); deutsche STT 200 in 0,43 s (exakter
+Text); paralleles LLM+STT beide 200 in 0,62 s; Early-Rejection-Baseline
+(1 MiB, ungültiger Key, `--limit-rate 50K`) 401 nach 2,00 s / 102400 B
+hochgeladen — identisch zu den 15f.3-Zahlen; R107-Pause-Variante (32 KB,
+3 s Pause, ungültiger Key) 401 nach 3,15 s (pre-fix: 502/RST bei ~2,05 s);
+beide Monitore grün (Staging 5/5 inkl. `asr_health` ok 200; Produktion 3/3
+ok); Produktion unverändert (`config.json` und WebUI 200). Temporäre
+Testdateien auf beiden Hosts entfernt.
+
+### 15.10 R110: dokumentierte Grenze (keine Code-Änderung)
+
+Der Proxy antwortet HTTP/1.0 (der Handler setzt `protocol_version` nie) und
+nutzt trotzdem `Transfer-Encoding: chunked` für Antworten ohne deklariertes
+Content-Length (SSE-Pfad) — HTTP/1.0 mit Chunked-Framing ist nicht
+normkonform. Ein isolierter HTTP/1.1-Switch wurde in dieser Aufgabe bewusst
+nicht vorgenommen (er würde die Verbindungs-Lebenszyklus- und Keep-Alive-
+Semantik komplett neu validieren lassen); bleibt als dokumentierte Grenze.
+
+### 15.11 Verbleibende Grenzen
+
+- `Expect: 100-continue` wird bewusst nie zum Gateway verhandelt (R109 macht
+  die Behandlung konsistent, keine volle 100-continue-Unterstützung).
+- Der MSG_PEEK-Interim-Guard behandelt nicht parsebare wartende Daten
+  konservativ als finale Antwort (fail safe Richtung Weiterleitung, nicht
+  Richtung Authentifizierung).
+- R110 wie oben; POST-Bodies an Nicht-Proxy-Routen bleiben ungelesen
+  (vorbestehend, seit R98 bewusst außerhalb).
+- Der Staging-Monitor-Check `asr_health` beweist keine Transkriptionsqualität
+  (siehe 15.6).

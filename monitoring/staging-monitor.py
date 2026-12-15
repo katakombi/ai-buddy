@@ -16,6 +16,15 @@ against the staging origin and records results as structured data.
                          200 + a models list. This exercises the FULL chain:
                          backend -> wireproxy -> Flint 2 gateway -> gpu25
                          inference adapter -> gewell.
+  asr_health every 60 s  GET /asr/health with the staging key, expect 200
+                         + {"status":"healthy","ready":true}. This is the
+                         lightweight R99 ASR chain check: the request runs
+                         through the gateway's strip_prefix /asr route to
+                         Parakeet's pre-existing GET /health (no audio
+                         transcription, no inference, no new health API),
+                         so one small authenticated request proves edge ->
+                         backend -> wireproxy -> gateway route + service.asr
+                         privilege -> WireGuard backend -> loaded model.
   llm_gate  every 300 s  GET /llm/v1/models without a key, expect 401
                          (the gateway enforces authentication end to end)
 
@@ -27,7 +36,8 @@ Differences to the production monitor (task 15c):
     that leaves the origin (foreign host, different port or an HTTPS-to-HTTP
     downgrade), so a monitoring key can never leak to another server
   - there is NO inference check here at all: the staging monitor must never
-    cost GPU time periodically
+    cost GPU time periodically (asr_health is a lightweight health probe,
+    not an inference request)
 
 Design rules (inherited from the production monitor):
   - stdlib only, single-threaded sequential loop -> checks can never overlap
@@ -60,7 +70,7 @@ import urllib.request
 DEFAULT_CONFIG = {
     "target_base": "https://ai-dev.kombrink.page",
     "intervals_seconds": {"healthz": 30, "webui": 60,
-                          "llm": 60, "llm_gate": 300},
+                          "llm": 60, "asr_health": 60, "llm_gate": 300},
     "timeouts_seconds": {"request": 15},
     # The protected staging key (llm-user profile). Read into memory only and
     # never logged. Reusing the backend's staging key avoids a second key.
@@ -71,7 +81,7 @@ DEFAULT_CONFIG = {
     "tick_seconds": 5,
 }
 
-CHECK_NAMES = ("healthz", "webui", "llm", "llm_gate")
+CHECK_NAMES = ("healthz", "webui", "llm", "asr_health", "llm_gate")
 REASONS = (
     "timeout",
     "conn_error",
@@ -380,6 +390,33 @@ class Monitor:
         detail.setdefault("reason", "http_status")
         return "fail", detail
 
+    def check_asr_health(self, key):
+        # R99: lightweight ASR chain check without any audio transcription.
+        # GET /asr/health with the staging key runs through the gateway's
+        # strip_prefix /asr route to Parakeet's pre-existing GET /health and
+        # requires status "healthy" plus ready true, so one small request
+        # proves the whole chain (edge -> staging backend -> wireproxy ->
+        # gateway route + service.asr privilege -> WireGuard backend ->
+        # loaded model). This check always carries the key: an expected 401
+        # without a key is NOT proof that Parakeet is available, and no new
+        # health API or adapter is involved.
+        if not key:
+            detail = {"reason": "config_error", "detail": "no staging key file"}
+            return "fail", detail
+        status, body, detail = self._request("GET", "/asr/health", key=key)
+        if status == 200:
+            try:
+                payload = json.loads(body.decode("utf-8", "replace"))
+            except ValueError:
+                detail.update({"reason": "json_error"})
+                return "fail", detail
+            if payload.get("status") == "healthy" and payload.get("ready") is True:
+                return "ok", detail
+            detail.update({"reason": "body_error", "detail": "asr health not ready"})
+            return "fail", detail
+        detail.setdefault("reason", "http_status")
+        return "fail", detail
+
     def check_llm_gate(self, key):
         # Unauthenticated request through the full chain must be rejected 401
         # by the gateway (proves the gateway authenticates end to end).
@@ -418,6 +455,7 @@ class Monitor:
             "healthz": lambda: self.check_healthz(key),
             "webui": lambda: self.check_webui(key),
             "llm": lambda: self.check_llm(key),
+            "asr_health": lambda: self.check_asr_health(key),
             "llm_gate": lambda: self.check_llm_gate(key),
         }
 

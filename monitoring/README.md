@@ -40,6 +40,28 @@ Check `webui_auth` (R54) entfiel mit der Basic-Auth-Sperre. Keine zusätzlichen
 Zugangsdaten im Repository, in Kommandozeilenargumenten oder Logs; keine
 Inferenzanfragen durchs Monitoring.
 
+## Staging-Check `asr_health` (R99, Task 15f.4)
+
+Der Staging-Monitor (`staging-monitor.py`) führt mit `asr_health` (Intervall
+60 s wie `llm`) einen ressourcenschonenden ASR-Kettencheck aus: GET
+`/asr/health` mit dem Staging-Key, Erwartung 200 +
+`{"status":"healthy","ready":true}`. Der Request läuft über die /asr-Route
+des Gateways (`strip_prefix`) zu Parakeets bestehendem GET `/health` — es
+wird keine Audiodatei transkribiert, keine Inferenz ausgelöst und keine neue
+Health-API installiert.
+
+**Erkannte Fehler:** Ausfall der Kette Uberspace-Edge, serve-staging,
+wireproxy, gateway oder WireGuard-Backend; fehlende oder falsche Gateway-Route;
+fehlende `service.asr`-Berechtigung des Keys; Parakeet-Prozessausfall; nicht
+geladenes Modell (`ready:false`); defekte JSON-Antwort.
+
+**Nicht erkannte Fehler:** Der Check beweist nicht, dass eine Transkription
+tatsächlich funktioniert (keine Audio-Verarbeitung, kein Modell-Lauf). Ein
+erwartetes 401 ohne Key ist ausdrücklich **kein** Verfügbarkeitsbeweis für
+Parakeet — der Check verwendet deshalb immer den Key und schlägt ohne
+Key-Datei mit `config_error` fehl (fail closed). Der Produktionsmonitor
+bleibt unverändert.
+
 ## Key-Politik (wichtige Entscheidung, task-Konformität)
 
 Der Monitor läuft auf diphda; die produktiven API-Keys liegen auf gpu25.

@@ -610,14 +610,16 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/llm" or path.startswith("/llm/"):
             self._proxy_gateway()
             return
-        # task 15e.2: /asr/* is forwarded to the gateway (which routes it to the
-        # Parakeet ASR service over the backend network); /mic/* serves the
-        # injected voice-input assets. Both require the mic feature wired
-        # (mic.js present in the mic directory).
-        mic = self.server.mic
-        if mic and (path == "/asr" or path.startswith("/asr/")):
+        # task 15e.2: /asr/* is forwarded to the gateway (which routes it to
+        # the Parakeet ASR service over the backend network). Task 15f.4 R100:
+        # the ASR API routing is independent of the mic assets; only the mic
+        # UI injection and the /mic/* asset serving depend on mic.js being
+        # present (server.mic). The gateway remains the only authentication,
+        # privilege and admission instance for /asr/*.
+        if path == "/asr" or path.startswith("/asr/"):
             self._proxy_gateway()
             return
+        mic = self.server.mic
         if mic and path.startswith("/mic/"):
             self._mic_static()
             return
@@ -870,12 +872,16 @@ class Handler(BaseHTTPRequestHandler):
         # fully in RAM. The client's Content-Length is replaced by the single
         # validated length so no duplicate or ambiguously framed header is
         # ever forwarded; the gateway stays the only authentication instance.
+        # R109: the client's Expect header is dropped as well, because
+        # 100-continue is deliberately never negotiated with the gateway; no
+        # interim 100 answer can be provoked (clients such as curl fall back
+        # to sending the body after a short wait; browsers never send Expect).
         headers = {}
         for name, value in self.headers.items():
             low = name.lower()
             if low in HOP_BY_HOP or low.startswith("x-ai-buddy-") \
                     or low.startswith("x-forwarded-") or low == "x-real-ip" \
-                    or low == "content-length":
+                    or low == "content-length" or low == "expect":
                 continue
             headers[name] = value
         if length:
@@ -923,6 +929,11 @@ class Handler(BaseHTTPRequestHandler):
         each client read is capped at PROXY_CHECK_CAP so a stalled client
         cannot hide a pending gateway rejection for long, and a send that
         blocks beyond the remaining deadline fails the upload (gateway stall).
+        A client read that times out recreates the request file object
+        (R107: CPython's SocketIO refuses further reads after one timeout),
+        the gateway-send timeout is recomputed immediately before every write
+        (R108), and a pending 1xx interim response never stops the transfer
+        (R109).
         """
         if length == 0:
             return "relay"
@@ -934,11 +945,16 @@ class Handler(BaseHTTPRequestHandler):
             while remaining > 0:
                 # early gateway response? non-blocking, checked every round
                 if select.select([gw], [], [], 0)[0]:
-                    # the gateway answered before the body was complete (an
-                    # early 401/403/413/429/503 or its own upload timeout):
-                    # stop forwarding and let the caller relay that response
-                    self.close_connection = True
-                    return "relay"
+                    if not self._pending_response_is_interim(gw):
+                        # the gateway answered before the body was complete
+                        # (an early 401/403/413/429/503 or its own upload
+                        # timeout): stop forwarding and let the caller relay
+                        # that response
+                        self.close_connection = True
+                        return "relay"
+                    # R109: the pending bytes are a 1xx interim answer and
+                    # the peek did not consume them; fall through and keep
+                    # streaming the body (re-checking next round)
                 left = deadline - time.monotonic()
                 if left <= 0:
                     raise socket.timeout("upload deadline exceeded")
@@ -946,6 +962,13 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     chunk = self.rfile.read1(min(PROXY_CHUNK, remaining))
                 except socket.timeout:
+                    # R107: CPython's SocketIO permanently refuses further
+                    # reads after a timeout ("cannot read from timed out
+                    # object"), so the file object is replaced to keep
+                    # streaming. A read1 timeout implies the BufferedReader
+                    # buffer was empty, so recreating it loses no buffered
+                    # data, and no raw-socket read ever runs in parallel.
+                    self.rfile = self.connection.makefile("rb")
                     continue  # no client data yet: re-check the gateway
                 except (BrokenPipeError, ConnectionResetError):
                     self.close_connection = True
@@ -954,7 +977,13 @@ class Handler(BaseHTTPRequestHandler):
                     self.close_connection = True
                     return "abort"  # client closed mid-upload
                 try:
-                    gw.settimeout(left)
+                    # R108: recompute the remaining time right before the
+                    # write; reusing the pre-read value would let the client
+                    # read extend the total deadline
+                    send_left = deadline - time.monotonic()
+                    if send_left <= 0:
+                        raise socket.timeout("upload deadline exceeded")
+                    gw.settimeout(send_left)
                     gw.sendall(chunk)
                 except socket.timeout:
                     raise  # gateway stopped reading: bounded overall failure
@@ -971,6 +1000,33 @@ class Handler(BaseHTTPRequestHandler):
                     self.connection.settimeout(saved_timeout)
                 except (OSError, TypeError, ValueError):
                     pass
+
+    @staticmethod
+    def _pending_response_is_interim(gw):
+        """True when the gateway's pending response is a 1xx interim answer.
+
+        R109: the peek does not consume the bytes, so the relay can still
+        parse them later; only a final (non-1xx) response stops the upload.
+        An incomplete status line counts as interim so the next round
+        re-peeks and the decision self-corrects.
+        """
+        try:
+            data = gw.recv(64, socket.MSG_PEEK)
+        except (OSError, AttributeError, ValueError):
+            return False
+        if not data.startswith(b"HTTP/"):
+            return False
+        line, sep, _rest = data.partition(b"\r\n")
+        if not sep:
+            return True  # status line incomplete: keep streaming, re-check
+        parts = line.split()
+        if len(parts) < 2:
+            return False
+        try:
+            code = int(parts[1])
+        except ValueError:
+            return False
+        return 100 <= code < 200
 
     def _relay_gateway_response(self, gw):
         """Read the gateway response from the raw socket and stream it to the

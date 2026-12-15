@@ -43,6 +43,18 @@ prod = _load_module("prod_monitor_under_test", "prod-monitor.py")
 AI_BUDDY_MARKER_BODY = (b"<html><head><title>AI-Buddy</title></head>"
                      b"<body>webui</body></html>")
 
+# Parakeet-style health payload as returned by its pre-existing GET /health,
+# which the gateway's strip_prefix /asr route forwards to (R99).
+ASR_HEALTH_BODY = json.dumps(
+    {
+        "status": "healthy",
+        "ready": True,
+        "models": ["parakeet-primeline-de"],
+        "loaded": ["parakeet-primeline-de"],
+        "default_model": "parakeet-primeline-de",
+    }
+).encode()
+
 
 class _MockHandler(BaseHTTPRequestHandler):
     """Configurable local mock endpoint.
@@ -57,6 +69,8 @@ class _MockHandler(BaseHTTPRequestHandler):
     redirect_location = None
     webui_body = AI_BUDDY_MARKER_BODY
     webui_status = 200
+    asr_health_body = ASR_HEALTH_BODY
+    asr_health_status = 200
 
     def log_message(self, fmt, *args):
         pass  # keep test output clean
@@ -87,6 +101,15 @@ class _MockHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(self.webui_body)))
             self.end_headers()
             self.wfile.write(self.webui_body)
+            return
+        if self.path == "/asr/health":
+            # Stands in for Parakeet's pre-existing GET /health reached
+            # through the gateway's strip_prefix /asr route (R99).
+            self.send_response(self.asr_health_status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(self.asr_health_body)))
+            self.end_headers()
+            self.wfile.write(self.asr_health_body)
             return
         self.send_response(404)
         self.send_header("Content-Length", "0")
@@ -290,6 +313,85 @@ class WebuiCheckTests(_MonitorTestCase):
         monitor.record("llm", status, detail)
         blob = self.read_outputs(log_dir)
         self.assertNotIn(key.encode(), blob)
+
+
+class AsrCheckTests(_MonitorTestCase):
+    """R99 lightweight ASR chain check against a local mock endpoint.
+
+    The mock serves /asr/health, standing in for Parakeet's pre-existing
+    GET /health reached through the gateway's strip_prefix route. The check
+    needs no audio transcription and no inference: one small authenticated
+    GET proves edge -> backend -> wireproxy -> gateway route + service.asr
+    privilege -> WireGuard backend -> loaded model.
+    """
+
+    def make_monitor(self, base):
+        config = self.write_config(staging, target_base=base)
+        log_dir = os.path.join(self.tmp, "logs-asr")
+        monitor = staging.Monitor(config, log_dir)
+        monitor.load_config()
+        monitor.load_state()
+        return monitor, log_dir
+
+    def test_healthy_ready_payload_is_ok(self):
+        server, base = _start_mock()
+        self.addCleanup(server.server_close)
+        monitor, _ = self.make_monitor(base)
+        status, detail = monitor.check_asr_health("test-key")
+        self.assertEqual(status, "ok")
+        self.assertEqual(detail.get("status_code"), 200)
+        # the staging key must actually travel as a bearer token
+        self.assertIn("Bearer test-key", server.seen_auth)
+
+    def test_not_ready_payload_is_body_error(self):
+        body = json.dumps({"status": "healthy", "ready": False}).encode()
+        server, base = _start_mock(asr_health_body=body)
+        self.addCleanup(server.server_close)
+        monitor, _ = self.make_monitor(base)
+        status, detail = monitor.check_asr_health("test-key")
+        self.assertEqual(status, "fail")
+        self.assertEqual(detail.get("reason"), "body_error")
+
+    def test_non_200_status_fails(self):
+        server, base = _start_mock(asr_health_status=503)
+        self.addCleanup(server.server_close)
+        monitor, _ = self.make_monitor(base)
+        status, detail = monitor.check_asr_health("test-key")
+        self.assertEqual(status, "fail")
+        self.assertEqual(detail.get("status_code"), 503)
+
+    def test_missing_key_is_config_error(self):
+        # Without a key the check fails closed with config_error: an expected
+        # 401 would NOT prove that Parakeet is available (R99).
+        server, base = _start_mock()
+        self.addCleanup(server.server_close)
+        monitor, _ = self.make_monitor(base)
+        status, detail = monitor.check_asr_health(None)
+        self.assertEqual(status, "fail")
+        self.assertEqual(detail.get("reason"), "config_error")
+
+    def test_key_never_reaches_logs_or_state(self):
+        server, base = _start_mock()
+        self.addCleanup(server.server_close)
+        key_file = os.path.join(self.tmp, "staging-asr.key")
+        with open(key_file, "w", encoding="utf-8") as fh:
+            fh.write("test-staging-key-88\n")
+        config = self.write_config(staging, target_base=base, key_file=key_file)
+        log_dir = os.path.join(self.tmp, "logs-asr")
+        monitor = staging.Monitor(config, log_dir)
+        monitor.load_config()
+        monitor.load_state()
+        key = monitor.load_key()
+        status, detail = monitor.check_asr_health(key)
+        monitor.record("asr_health", status, detail)
+        blob = self.read_outputs(log_dir)
+        self.assertNotIn(key.encode(), blob)
+
+    def test_asr_health_registered_with_default_interval(self):
+        self.assertIn("asr_health", staging.CHECK_NAMES)
+        self.assertEqual(
+            staging.DEFAULT_CONFIG["intervals_seconds"].get("asr_health"), 60
+        )
 
 
 if __name__ == "__main__":

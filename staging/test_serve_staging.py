@@ -1,10 +1,14 @@
-"""Tests for staging/serve-staging.py gateway proxy hardening (task 15f.3, R98).
+"""Tests for staging/serve-staging.py gateway proxy hardening (tasks 15f.3
+and 15f.4: R98, R100, R107-R109, R97).
 
 Every test uses a local mock upstream and real HTTP connections only — no
 external services and no load against the shared inference backends. The suite
 covers the bounded streaming request forward, early gateway rejection handling,
 request-framing validation, per-service size limits, connection release after
-errors, the unchanged SSE response relay and client cancellation.
+errors, the unchanged SSE response relay and client cancellation, upload
+pauses over the check cap (R107), the strict total deadline (R108), Expect and
+interim-response handling (R109), the ASR routing decoupling (R100) and the
+mic-wiring regressions (R97).
 
 Run with:  python3 staging/test_serve_staging.py
 """
@@ -13,6 +17,9 @@ import importlib.util
 import json
 import os
 import socket
+import subprocess
+import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -55,18 +62,32 @@ class MockUpstream:
       sse          stream chunked SSE lines with a delay between each
       early_error  reply with `status` straight after the headers, never read
                    the body (simulates an early gateway 401/403/413/429/503)
+      error_after_body  read `error_after_bytes`, then reply with `status`
+                   while the client may still be paused mid-upload (R107)
+      interim_then_ok   send an interim 100 Continue after the headers, then
+                   read the body and reply 200 {"echo": <body>} (R109)
+      stall        never read the body (tiny receive window), so the proxy
+                   send blocks until the upload deadline expires (R108)
     """
 
-    def __init__(self, mode="echo", status=200, sse_events=None, sse_delay=0.0):
+    def __init__(self, mode="echo", status=200, sse_events=None, sse_delay=0.0,
+                 error_after_bytes=0):
         self.mode = mode
         self.status = status
         self.sse_events = sse_events or []
         self.sse_delay = sse_delay
+        self.error_after_bytes = error_after_bytes
         self.received = []
         self.connections = 0
         self._running = True
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if mode == "stall":
+            # tiny advertised receive window so the proxy send blocks quickly
+            try:
+                self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            except OSError:
+                pass
         self._sock.bind(("127.0.0.1", 0))
         self._sock.listen(16)
         self.port = self._sock.getsockname()[1]
@@ -118,11 +139,47 @@ class MockUpstream:
                 rec["body_fully_read"] = False
                 return
 
+            if self.mode == "error_after_body":
+                # R107 coverage: read only the first bytes, then reject while
+                # the client may still be paused mid-upload
+                want = self.error_after_bytes
+                got = 0
+                while got < want:
+                    chunk = f.read1(min(65536, want - got))
+                    if not chunk:
+                        break
+                    got += len(chunk)
+                    now = time.monotonic()
+                    if rec["t_first"] is None:
+                        rec["t_first"] = now
+                    rec["t_last"] = now
+                self._send_simple(conn, self.status,
+                                  b'{"error":{"message":"rejected","type":"'
+                                  b'invalid_request_error","code":"x"}}')
+                rec["body"] = b""
+                rec["body_fully_read"] = False
+                return
+
+            if self.mode == "interim_then_ok":
+                # R109: an interim 1xx answer precedes the final response;
+                # the proxy must keep streaming the body and skip the interim
+                conn.sendall(b"HTTP/1.1 100 Continue\r\n\r\n")
+                rec["sent_interim"] = True
+
+            if self.mode == "stall":
+                # R108: never read the body, so the proxy send blocks until
+                # the upload deadline expires; the connection closes with it
+                rec["body_fully_read"] = False
+                end = time.monotonic() + 10.0
+                while time.monotonic() < end and self._running:
+                    time.sleep(0.1)
+                return
+
             # read the body in bounded chunks, recording arrival timing; only
             # the echo mode retains it, so the discard mode keeps the mock's
             # own memory bounded (the memory test then measures the proxy)
             remaining = length
-            retain = (self.mode == "echo")
+            retain = self.mode in ("echo", "interim_then_ok")
             chunks = []
             while remaining > 0:
                 chunk = f.read1(min(65536, remaining))
@@ -151,7 +208,7 @@ class MockUpstream:
                 conn.sendall(b"0\r\n\r\n")
                 return
 
-            if self.mode == "echo":
+            if self.mode in ("echo", "interim_then_ok"):
                 resp = json.dumps({"echo": rec["body"].decode("utf-8", "replace")}
                                   ).encode("utf-8")
             else:  # discard
@@ -224,8 +281,11 @@ class ProxyTestBase(unittest.TestCase):
         self.server = ss.StagingServer(("127.0.0.1", 0), ss.Handler)
         self.server.llm_upstream = ("127.0.0.1", self.mock.port)
         if mic:
-            # /asr routes only forward when the mic feature is wired
+            # the mic wiring only controls the UI tag and the /mic/* assets;
+            # /asr/* always forwards to the gateway (task 15f.4, R100)
             self.server.mic = {"dir": "unused", "tag": "<script></script>"}
+        else:
+            self.server.mic = None
         self.server_thread = threading.Thread(target=self.server.serve_forever,
                                               daemon=True)
         self.server_thread.start()
@@ -662,6 +722,369 @@ class TestSseRelay(ProxyTestBase):
                         "upstream kept generating after client cancellation "
                         "(events_sent=%d)" % rec["events_sent"])
         self.assertGreaterEqual(rec["events_sent"], 1)
+
+
+def _drip_post(port, chunks, pause=0.0, settle=0.0,
+               path="/llm/v1/chat/completions", expect=None, declare=None,
+               defer_shutdown=False, observe=8.0):
+    """Raw-socket POST that drips chunks with pauses between them.
+
+    Returns a dict with status/headers/body/sent/error and t_resp (seconds
+    from start until the response was fully read). Send errors after the
+    first chunk are tolerated so a test can still read an early gateway
+    answer that arrived while the client was paused.
+    """
+    total = sum(len(c) for c in chunks)
+    body_length = total if declare is None else declare
+    out = {"status": None, "headers": {}, "body": b"", "sent": 0,
+           "error": None, "t_resp": None, "send_error": None}
+    sock = socket.create_connection(("127.0.0.1", port), timeout=observe + 5)
+    t0 = time.monotonic()
+    try:
+        head = ("POST %s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n"
+                "Content-Type: application/octet-stream\r\n"
+                "Content-Length: %d\r\n" % (path, port, body_length))
+        if expect:
+            head += "Expect: %s\r\n" % expect
+        head += "\r\n"
+        sock.sendall(head.encode())
+        for i, chunk in enumerate(chunks):
+            try:
+                sock.sendall(chunk)
+                out["sent"] += len(chunk)
+            except OSError as exc:
+                out["send_error"] = repr(exc)
+            if i < len(chunks) - 1 and pause:
+                time.sleep(pause)
+        if settle:
+            time.sleep(settle)
+        if not defer_shutdown:
+            try:
+                sock.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+        status, headers, body = _read_simple_response(sock, timeout=observe)
+        out["status"], out["headers"], out["body"] = status, headers, body
+        out["t_resp"] = time.monotonic() - t0
+    except OSError as exc:
+        out["error"] = repr(exc)
+        out["t_resp"] = time.monotonic() - t0
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+    return out
+
+
+def _free_port():
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    return port
+
+
+def _get(port, path, timeout=5.0):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        conn.request("GET", path)
+        resp = conn.getresponse()
+        return resp.status, resp.read()
+    finally:
+        conn.close()
+
+
+def _wait_healthy(port, timeout=10.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        try:
+            status, _body = _get(port, "/healthz", timeout=1.0)
+            if status == 200:
+                return True
+        except OSError:
+            time.sleep(0.1)
+    return False
+
+
+MIC_TAG = ('<script src="/mic/mic.js" defer '
+           'data-asr="/asr/v1/audio/transcriptions" '
+           'data-max-seconds="60"></script>\n')
+
+
+class TestUploadPauses(ProxyTestBase):
+    """R107: uploads with pauses over the 2 s check cap must complete."""
+
+    def test_upload_with_pause_over_check_cap_completes(self):
+        port = self.start()
+        chunks = [b"A" * 2000, b"B" * 2000]
+        out = _drip_post(port, chunks, pause=3.0, observe=8.0)
+        self.assertIsNone(out["error"], "upload failed: %s" % out["error"])
+        self.assertEqual(out["status"], 200)
+        rec = self.mock.received[0]
+        self.assertTrue(rec["body_fully_read"])
+        self.assertEqual(rec["body"], chunks[0] + chunks[1])
+
+    def test_upload_with_repeated_timeouts_completes(self):
+        port = self.start()
+        chunks = [b"A" * 2000, b"B" * 2000, b"C" * 2000]
+        out = _drip_post(port, chunks, pause=2.5, observe=10.0)
+        self.assertIsNone(out["error"], "upload failed: %s" % out["error"])
+        self.assertEqual(out["status"], 200)
+        rec = self.mock.received[0]
+        self.assertTrue(rec["body_fully_read"])
+        self.assertEqual(len(rec["body"]), 6000)
+
+    def test_early_rejection_during_upload_pause(self):
+        mock = MockUpstream(mode="error_after_body", status=401,
+                            error_after_bytes=2000)
+        port = self.start(mock=mock)
+        # the client sends one chunk and then pauses; the gateway rejects
+        # after the first chunk, so the 401 must arrive without any full
+        # upload and the mock must never see the rest of the body
+        out = _drip_post(port, [b"A" * 2000], settle=3.0,
+                         defer_shutdown=True, observe=6.0)
+        self.assertIsNone(out["error"], "upload failed: %s" % out["error"])
+        self.assertEqual(out["status"], 401)
+        rec = mock.received[0]
+        self.assertFalse(rec["body_fully_read"])
+
+
+class TestDeadlineStrictness(ProxyTestBase):
+    """R108: the total upload deadline is enforced strictly."""
+
+    def setUp(self):
+        super().setUp()
+        self._saved_upload_timeout = ss.UPLOAD_TIMEOUT
+
+    def tearDown(self):
+        ss.UPLOAD_TIMEOUT = self._saved_upload_timeout
+        super().tearDown()
+
+    def test_incomplete_upload_aborts_with_504_at_deadline(self):
+        ss.UPLOAD_TIMEOUT = 3.0
+        port = self.start()
+        # 2000 bytes declared, only 1000 sent: the deadline must fire while
+        # the client waits, answered with a controlled 504
+        out = _drip_post(port, [b"A" * 1000], declare=2000,
+                         defer_shutdown=True, observe=6.0)
+        self.assertIsNone(out["error"], "upload failed: %s" % out["error"])
+        self.assertEqual(out["status"], 504)
+        self.assertGreater(out["t_resp"], 1.5)
+        self.assertLess(out["t_resp"], 5.0)
+        rec = self.mock.received[0]
+        self.assertFalse(rec["body_fully_read"])
+
+    def test_followup_request_succeeds_after_deadline_abort(self):
+        ss.UPLOAD_TIMEOUT = 3.0
+        port = self.start()
+        out = _drip_post(port, [b"A" * 1000], declare=2000,
+                         defer_shutdown=True, observe=6.0)
+        self.assertEqual(out["status"], 504)
+        conn = self.http_conn(port)
+        payload = b'{"ping": true}'
+        conn.request("POST", "/llm/v1/chat/completions", body=payload,
+                     headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        body = resp.read()
+        conn.close()
+        self.assertEqual(resp.status, 200)
+        self.assertIn(b"ping", body)
+
+    def test_stalled_gateway_aborts_at_deadline(self):
+        ss.UPLOAD_TIMEOUT = 4.0
+        mock = MockUpstream(mode="stall")
+        port = self.start(mock=mock)
+        out = _drip_post(port, [bytes(65536)], observe=9.0)
+        # controlled abort: no success, the deadline was enforced (not an
+        # instant failure) and the mock never got the full body
+        self.assertNotEqual(out["status"], 200)
+        self.assertGreaterEqual(out["t_resp"], 3.0)
+        rec = mock.received[0]
+        self.assertFalse(rec["body_fully_read"])
+
+
+class TestExpectAndInterim(ProxyTestBase):
+    """R109: Expect is not forwarded; interim 1xx never aborts an upload."""
+
+    def test_expect_header_not_forwarded(self):
+        port = self.start()
+        out = _drip_post(port, [b"X" * 500], expect="100-continue",
+                         observe=6.0)
+        self.assertIsNone(out["error"], "upload failed: %s" % out["error"])
+        self.assertEqual(out["status"], 200)
+        headers = self.mock.received[0]["headers"]
+        self.assertNotIn("expect", headers,
+                         "Expect must not be negotiated with the gateway")
+        self.assertTrue(self.mock.received[0]["body_fully_read"])
+
+    def test_interim_100_during_paused_upload_completes(self):
+        mock = MockUpstream(mode="interim_then_ok")
+        port = self.start(mock=mock)
+        chunks = [b"A" * 2000, b"B" * 2000]
+        out = _drip_post(port, chunks, pause=3.0, observe=9.0)
+        self.assertIsNone(out["error"], "upload failed: %s" % out["error"])
+        self.assertEqual(out["status"], 200)
+        rec = mock.received[0]
+        self.assertTrue(rec.get("sent_interim"), "mock did not send the 100")
+        self.assertTrue(rec["body_fully_read"])
+        self.assertEqual(rec["body"], chunks[0] + chunks[1])
+
+
+class TestAsrRoutingDecoupling(ProxyTestBase):
+    """R100: /asr/* forwards independently of the mic wiring."""
+
+    def test_asr_proxied_without_mic_wiring(self):
+        port = self.start(mic=False)
+        out = _drip_post(port, [b"audio-bytes"],
+                         path="/asr/v1/audio/transcriptions", observe=6.0)
+        self.assertIsNone(out["error"], "upload failed: %s" % out["error"])
+        self.assertEqual(out["status"], 200)
+        self.assertTrue(self.mock.received[0]["body_fully_read"])
+        self.assertTrue(self.mock.received[0]["head"]
+                        .startswith(b"POST /asr/v1/audio/transcriptions"))
+
+    def test_asr_oversize_rejected_without_mic_wiring(self):
+        port = self.start(mic=False)
+        out = _drip_post(port, [], path="/asr/v1/audio/transcriptions",
+                         declare=17 * 1024 * 1024, observe=6.0)
+        self.assertIsNone(out["error"], "request failed: %s" % out["error"])
+        self.assertEqual(out["status"], 413)
+
+    def test_mic_assets_gated_without_mic_wiring(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            port = self.start(mic=False)
+            self.server.hyoai_dir = tmp
+            status, _body = _get(port, "/mic/mic.js")
+            self.assertEqual(status, 404)
+
+
+class TestMicWiring(ProxyTestBase):
+    """R97: mic tag injection, asset serving and the main() mic.js gate."""
+
+    def setUp(self):
+        super().setUp()
+        self._tmp = tempfile.TemporaryDirectory()
+        self.hyoai = os.path.join(self._tmp.name, "hyoai")
+        os.makedirs(self.hyoai)
+        with open(os.path.join(self.hyoai, "index.html"), "w",
+                  encoding="utf-8") as handle:
+            handle.write("<!DOCTYPE html><html><head>"
+                         "<title>AI-Buddy Test</title></head>"
+                         "<body><p>content</p></body></html>\n")
+        self.config = os.path.join(self._tmp.name, "config.json")
+        with open(self.config, "w", encoding="utf-8") as handle:
+            json.dump({"appName": "AIBuddy"}, handle)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+        super().tearDown()
+
+    def _wire(self, port, mic):
+        self.server.hyoai_dir = self.hyoai
+        self.server.config_path = self.config
+        self.server.mic = mic
+        return port
+
+    def test_mic_tag_injected_exactly_once(self):
+        port = self._wire(self.start(mic=False),
+                          {"dir": self.hyoai, "tag": MIC_TAG})
+        status, body = _get(port, "/")
+        self.assertEqual(status, 200)
+        text = body.decode("utf-8")
+        self.assertEqual(text.count("/mic/mic.js"), 1,
+                         "the mic tag must appear exactly once")
+        self.assertIn('data-asr="/asr/v1/audio/transcriptions"', text)
+        self.assertIn("<title>AI-Buddy Test</title>", text)
+
+    def test_no_mic_tag_without_wiring(self):
+        port = self._wire(self.start(mic=False), None)
+        status, body = _get(port, "/")
+        self.assertEqual(status, 200)
+        text = body.decode("utf-8")
+        self.assertNotIn("/mic/mic.js", text)
+        self.assertIn("<title>AI-Buddy Test</title>", text)
+
+    def test_normal_webui_delivery_unchanged(self):
+        port = self._wire(self.start(mic=False), None)
+        conn = self.http_conn(port)
+        conn.request("GET", "/")
+        resp = conn.getresponse()
+        self.assertEqual(resp.status, 200)
+        self.assertIn("text/html", resp.getheader("Content-Type") or "")
+        resp.read()
+        conn.request("GET", "/config.json")
+        resp = conn.getresponse()
+        self.assertEqual(resp.status, 200)
+        payload = json.loads(resp.read().decode("utf-8"))
+        conn.close()
+        self.assertEqual(payload.get("appName"), "AIBuddy")
+
+    def test_main_mic_gate_and_asset_serving(self):
+        mic_with = os.path.join(self._tmp.name, "mic_with")
+        mic_without = os.path.join(self._tmp.name, "mic_without")
+        os.makedirs(mic_with)
+        os.makedirs(mic_without)
+        with open(os.path.join(mic_with, "mic.js"), "w",
+                  encoding="utf-8") as handle:
+            handle.write("// test mic.js marker\n")
+        with open(os.path.join(mic_with, "strings.de.json"), "w",
+                  encoding="utf-8") as handle:
+            handle.write('{"demo": "value"}')
+        keys = os.path.join(self._tmp.name, "keys.json")
+        with open(keys, "w", encoding="utf-8") as handle:
+            json.dump({"keys": [{"value": "test-key"}]}, handle)
+        status_dir = os.path.join(self._tmp.name, "status")
+        os.makedirs(status_dir)
+        procs = []
+
+        def run(mic_dir):
+            port = _free_port()
+            proc = subprocess.Popen(
+                [sys.executable, MODULE_PATH, "--host", "127.0.0.1",
+                 "--port", str(port), "--llm-upstream", "",
+                 "--hyoai-dir", self.hyoai,
+                 "--config-file", os.path.join(self._tmp.name, "absent.json"),
+                 "--mic-dir", mic_dir, "--mic-max-seconds", "45",
+                 "--keys-file", keys, "--status-dir", status_dir],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            procs.append(proc)
+            self.assertTrue(_wait_healthy(port), "server did not start")
+            return port, proc
+
+        try:
+            # run 1: mic.js present -> tag injected, assets served, bad
+            # paths rejected
+            port, proc = run(mic_with)
+            status, body = _get(port, "/")
+            self.assertEqual(status, 200)
+            text = body.decode("utf-8")
+            self.assertEqual(text.count("/mic/mic.js"), 1)
+            self.assertIn('data-asr="/asr/v1/audio/transcriptions"', text)
+            self.assertIn('data-max-seconds="45"', text)
+            status, body = _get(port, "/mic/mic.js")
+            self.assertEqual(status, 200)
+            self.assertIn(b"test mic.js marker", body)
+            self.assertEqual(_get(port, "/mic/strings.de.json")[0], 200)
+            self.assertEqual(_get(port, "/mic/evil.js")[0], 404)
+            self.assertEqual(_get(port, "/mic/strings.de.xml")[0], 404)
+            self.assertEqual(_get(port, "/mic/../keys.json")[0], 404)
+            proc.terminate()
+            proc.wait(timeout=5)
+
+            # run 2: no mic.js -> no injection, assets not served
+            port2, proc2 = run(mic_without)
+            status, body = _get(port2, "/")
+            self.assertEqual(status, 200)
+            self.assertNotIn("/mic/mic.js", body.decode("utf-8"))
+            self.assertEqual(_get(port2, "/mic/mic.js")[0], 404)
+            proc2.terminate()
+            proc2.wait(timeout=5)
+        finally:
+            for proc in procs:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
 
 
 if __name__ == "__main__":

@@ -624,8 +624,9 @@ Webserver nötig):
   unbrauchbar); die Basic-Auth-Sperre wurde später entfernt. HyoAI muss unter `/`
   liegen (statischer Export ohne `basePath`).
 - **Statusseite** verschoben nach `/_status` (behält den Bearer-Key-Gate);
-  `/healthz` bleibt öffentlich; `/llm/*` bleibt ungegate (Authentifizierung
-  zentral am Gateway); `/config.json` wird Basic-geschützt ausgeliefert.
+  `/healthz` bleibt öffentlich; `/llm/*` und `/asr/*` bleiben ungegate
+  (Authentifizierung zentral am Gateway); `/config.json` wird öffentlich
+  ausgeliefert (wie die WebUI; die frühere Basic-Auth-Sperre entfiel).
 - **Injektion:** Die Injektionslogik des Produktions-Proxys (uiDefaults,
   systemPrompt, Generierungs-Seeding, `lc:`-localStorage-Schlüssel) wurde wörtlich
   portiert, damit Sprache/Skin/Tool-Policies/Sampling wirksam sind (HyoAI konsumiert
