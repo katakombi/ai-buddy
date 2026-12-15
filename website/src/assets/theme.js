@@ -222,9 +222,22 @@
         });
     }
 
-    /* Cross-tab synchronization: any localStorage change re-resolves. */
+    /* Cross-tab synchronization (R122): re-resolve only when a relevant
+     * HyoAI setting changed, or when the whole storage was cleared
+     * (event.key === null). Changes in sessionStorage or irrelevant
+     * localStorage keys are ignored. */
+    var RELEVANT_STORAGE_KEYS = ["lc:skin", "theme", "lc:locale", "lc:motion"];
     try {
-        window.addEventListener("storage", function () {
+        window.addEventListener("storage", function (event) {
+            if (event && event.key !== null) {
+                if (RELEVANT_STORAGE_KEYS.indexOf(event.key) === -1) {
+                    return;
+                }
+            }
+            if (event && event.storageArea &&
+                    event.storageArea !== window.localStorage) {
+                return;
+            }
             apply();
         });
     } catch (err) { /* ignore */ }

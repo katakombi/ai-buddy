@@ -126,6 +126,14 @@ function makeEnv(opts = {}) {
             if (newValue === null) { delete stored[key]; } else { stored[key] = newValue; }
             (winListeners.storage || []).forEach((fn) => fn({ key, newValue }));
         },
+        fireRawStorage(event) {
+            if (event.key === null) {
+                Object.keys(stored).forEach((key) => { delete stored[key]; });
+            } else {
+                stored[event.key] = event.newValue;
+            }
+            (winListeners.storage || []).forEach((fn) => fn(event));
+        },
         fireMqChange() { mqListeners.slice().forEach((fn) => fn({})); },
         setPrefersDark(value) { mediaState.dark = value; },
         setReduced(value) { mediaState.reduced = value; },
@@ -320,6 +328,40 @@ test("storage events from other tabs re-apply the theme", () => {
     assert.ok(env.classes.has("dark"));
     env.fireStorage("lc:skin", null); /* cleared in another tab */
     assert.equal(env.attrs["data-skin"], "warm", "cleared value falls back");
+    assertNoWriteAndNoForeignReads(env);
+});
+
+/* --- R122: storage events restricted to relevant keys ----------------------- */
+
+test("storage events for irrelevant keys are ignored (R122)", () => {
+    const env = makeEnv({ stored: { "lc:skin": "warm", theme: "light" } });
+    env.run();
+    assert.equal(env.attrs["data-skin"], "warm");
+    env.fireRawStorage({ key: "lc:convs", newValue: "[1,2]" });
+    env.fireRawStorage({ key: "lc:buddy-settings", newValue: "{}" });
+    assert.equal(env.attrs["data-skin"], "warm", "irrelevant key must not re-apply");
+    env.fireRawStorage({ key: "lc:skin", newValue: "dim" });
+    assert.equal(env.attrs["data-skin"], "dim", "relevant key re-applies");
+    assertNoWriteAndNoForeignReads(env);
+});
+
+test("storage clear (key null) re-applies the theme (R122)", () => {
+    const env = makeEnv({ stored: { "lc:skin": "dim", theme: "dark" } });
+    env.run();
+    assert.equal(env.attrs["data-skin"], "dim");
+    /* simulate localStorage.clear() in another tab */
+    env.fireRawStorage({ key: null, newValue: null, storageArea: env.sandbox.localStorage });
+    assert.equal(env.attrs["data-skin"], "warm", "cleared storage falls back to default");
+    assert.ok(!env.classes.has("dark"), "cleared dark class falls back");
+    assertNoWriteAndNoForeignReads(env);
+});
+
+test("sessionStorage-only changes are ignored (R122)", () => {
+    const env = makeEnv({ stored: { "lc:skin": "warm", theme: "light" } });
+    env.run();
+    const foreignArea = { getItem: () => null };
+    env.fireRawStorage({ key: "lc:skin", newValue: "dim", storageArea: foreignArea });
+    assert.equal(env.attrs["data-skin"], "warm", "sessionStorage change must not re-apply");
     assertNoWriteAndNoForeignReads(env);
 });
 

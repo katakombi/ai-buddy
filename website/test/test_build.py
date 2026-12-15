@@ -11,6 +11,7 @@ Run:
 """
 
 import importlib.util
+import json
 import re
 import shutil
 import tempfile
@@ -250,6 +251,122 @@ class TokenResolvabilityTests(unittest.TestCase):
                       "--radius-sm", "--radius-lg", "--elevation-surface",
                       "--elevation-raised", "--elevation-overlay"):
             self.assertIn(f"var({token})", self.page, msg=f"{token} not demonstrated")
+
+
+class Task172Tests(unittest.TestCase):
+    """Task 17.2: fonts, layout assets, logo, i18n and review fixes."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+        self.out = _fresh_out(self.tmp)
+        self.info = build.assemble(self.out, REPO_ROOT)
+
+    def test_font_files_copied_with_stable_names(self):
+        fonts_dir = self.out / "assets" / "fonts"
+        woff2 = sorted(p.name for p in fonts_dir.glob("*.woff2"))
+        self.assertEqual(len(woff2), 15)
+        pattern = re.compile(r"^(inter|outfit|jetbrains-mono)-[a-z]+-[\d-]+-\d{2}\.woff2$")
+        for name in woff2:
+            self.assertRegex(name, pattern)
+        self.assertTrue((fonts_dir / "LICENSE.txt").is_file())
+        # stable names must not reuse the hashed export file names (R115)
+        export_names = {p.name for p in (REPO_ROOT / "frontend" / "out" /
+                                          "_next" / "static" / "media").glob("*.woff2")}
+        self.assertFalse(set(woff2) & export_names)
+
+    def test_fonts_css_references_only_existing_local_files(self):
+        css = (self.out / "assets" / "fonts.css").read_text(encoding="utf-8")
+        urls = re.findall(r"url\((fonts/[^)]+)\)", css)
+        self.assertEqual(len(urls), 15)
+        for url in urls:
+            self.assertTrue((self.out / "assets" / url).is_file(), url)
+        self.assertEqual(css.count("Fallback"), 3)
+        self.assertNotIn("http", css)
+
+    def test_no_external_resources_in_artifacts(self):
+        artifacts = [
+            self.out / "assets" / name
+            for name in ("theme.css", "fonts.css", "site.css", "components.css",
+                         "theme.js", "i18n.js")
+        ] + [self.out / "theme-test.html", self.out / "layout-test.html",
+             self.out / "assets" / "favicon.svg"]
+        for path in artifacts:
+            text = path.read_text(encoding="utf-8")
+            for match in re.finditer(r"https?://[^\s\"')]+", text):
+                self.assertEqual(
+                    match.group(0), "http://www.w3.org/2000/svg",
+                    f"external resource in {path.name}: {match.group(0)}",
+                )
+
+    def test_demo_config_is_minimal_allowlisted(self):
+        config = json.loads((self.out / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(config), {"uiDefaults"})
+        ui = config["uiDefaults"]
+        self.assertTrue(set(ui) <= {"skin", "theme", "lang"})
+        self.assertIn(ui["skin"], self.info["skin_ids"])
+        self.assertIn(ui["theme"], ("light", "dark", "system"))
+        self.assertIn(ui["lang"], self.info["locale_ids"])
+
+    def test_no_secrets_in_generated_artifacts(self):
+        patterns = (r"abk_", r"sha256", r"apiKey", r"Bearer\s+[A-Za-z0-9]",
+                    r'"keys"', r"x-api-key")
+        for path in sorted(self.out.rglob("*")):
+            if not path.is_file() or path.suffix == ".woff2":
+                continue
+            text = path.read_text(encoding="utf-8", errors="ignore")
+            for pattern in patterns:
+                self.assertNotRegex(text, pattern, f"secret-like content in {path.name}")
+
+    def test_logo_instances_have_unique_ids_and_verbatim_geometry(self):
+        html = (self.out / "layout-test.html").read_text(encoding="utf-8")
+        ids = re.findall(r'id="(ab-logo-[^"]+)"', html)
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertEqual(len(ids), 6 * 3)  # header + 4 demo + footer, 3 ids each
+        self.assertEqual(html.count("<svg"), 6)
+        self.assertIn("M126 15 C64 8 15 48 15 108", html)  # original geometry
+        self.assertIn("rotate(-10 132 140)", html)
+
+    def test_favicon_uses_native_oklch_and_color_mix(self):
+        svg = (self.out / "assets" / "favicon.svg").read_text(encoding="utf-8")
+        self.assertIn("color-mix(in oklab", svg)
+        # warm light primary verbatim from the HyoAI appearance source
+        warm = (REPO_ROOT / "frontend" / "app" / "appearance" / "warm.css").read_text(
+            encoding="utf-8")
+        primary = re.search(r"--primary:\s*([^;]+);", warm).group(1).strip()
+        self.assertIn(primary, svg)
+
+    def test_commented_out_tokens_do_not_count_as_definitions(self):
+        # R121: commented declarations must not satisfy the token validation
+        names = build._block_names(
+            "/* --secondary: oklch(0 0 0); */\n--primary: oklch(0 0 0);"
+        )
+        self.assertEqual(names, {"--primary"})
+        with self.assertRaises(build.BuildError):
+            build._require(
+                build._block_names("/* --primary: oklch(0 0 0); */"),
+                build.ROOT_REQUIRED, "commented block",
+            )
+
+    def test_i18n_catalogs_and_page_keys_match(self):
+        de = json.loads((REPO_ROOT / "website" / "src" / "i18n" / "de.json")
+                        .read_text(encoding="utf-8"))
+        en = json.loads((REPO_ROOT / "website" / "src" / "i18n" / "en.json")
+                        .read_text(encoding="utf-8"))
+        self.assertEqual(set(de), set(en))
+        html = (self.out / "layout-test.html").read_text(encoding="utf-8")
+        keys = set(re.findall(r"data-i18n(?:-placeholder)?=\"([^\"]+)\"", html))
+        self.assertTrue(keys)
+        self.assertTrue(keys <= set(de), f"missing keys: {sorted(keys - set(de))}")
+
+    def test_layout_test_page_covers_components(self):
+        html = (self.out / "layout-test.html").read_text(encoding="utf-8")
+        for token in ("ab-btn--primary", "ab-btn--secondary", "ab-link",
+                      "ab-input", "ab-card", "ab-msg--success", "ab-msg--error",
+                      "ab-tabs", "ab-table", "ab-metric", "ab-container--wide",
+                      "assets/i18n.js", "assets/favicon.svg"):
+            self.assertIn(token, html, msg=f"{token} not present")
 
 
 if __name__ == "__main__":

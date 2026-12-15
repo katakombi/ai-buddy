@@ -1033,3 +1033,161 @@ gespeicherte Werte nie.
   tree-shaketen Radien-/Schatten-Tokens sind im Browser-Vergleich ausdrücklich
   nicht vergleichbar (quellenverifiziert).
 - Kein Deployment, keine Produktions-/Staging-Änderung (Umfang Task 17.1).
+
+---
+
+## 9. Task 17.2: Gemeinsames Seitenlayout, Typografie und AI-Buddy-Logo
+
+Stand: 2026-12-15, Branch `develop`, auf Commit `cf06c6d` (Task 17.1).
+Umfang: Font-Extraktion (R115), gemeinsames Layout und Template-Mechanismus,
+`components.css`, Logo-Integration (R118) inkl. Favicon, Sprachgrundlage de/en
+und die Review-Korrekturen R120–R122. Keine Navigation, keine Landingpage,
+keine Registrierung/Statistik, kein Deployment (Tasks 17.3–17.8).
+
+### 9.1 Dateilayout (Ergänungen zu 8.1)
+
+```
+website/
+  src/
+    assets/aibuddy-icon.svg     vom Betreiber gelieferte Logo-Geometrie (committete Quelle)
+    assets/fonts-LICENSE.txt    OFL-1.1-Texte mit Copyright-Hinweisen (committet)
+    assets/site.css             Layout-Primitive (Container, Breiten, Typografie, Footer)
+    assets/components.css       gemeinsame UI-Komponenten (token-basiert)
+    assets/i18n.js              Sprachmodul (read-only, ohne Übersetzungsbibliothek)
+    i18n/de.json, en.json       Übersetzungskataloge (nur Layout-/Demo-Texte)
+    partials/head.html          Head-Grundstruktur inkl. Pre-Paint-Init (R113)
+    partials/footer.html        gemeinsamer Footer inkl. Logo-Instanz
+    pages/layout-test.html      Layout-/Komponentendemo (nicht öffentlich)
+  test/
+    i18n.test.mjs               Sprachtests (node:test + vm)
+    logo_contrast.py            Logo-Kontrast über alle 12 Kombinationen (headless chromium)
+```
+
+Generiert (gitignored): `dist/assets/fonts.css`, `dist/assets/fonts/` (15 woff2 +
+LICENSE.txt), `dist/assets/favicon.svg`, `dist/assets/site.css`,
+`dist/assets/components.css`, `dist/assets/i18n.js` + `dist/assets/i18n/`,
+`dist/layout-test.html`.
+
+### 9.2 Font-Extraktion (R115)
+
+- `build.py` parst alle `@font-face`-Regeln der kompilierten HyoAI-Chunks
+  (`frontend/out/_next/static/chunks/*.css`) und filtert die Familien Inter,
+  Outfit und JetBrains Mono (inkl. ihrer `local()`-Fallback-Regeln für die
+  Metrik-Adjustierung).
+- Die Zuordnung Familie/Gewicht/Stil/Unicode-Range → lokale Dateinamen entsteht
+  aus den Deklarationen (sortiert nach Familie, Stil, Gewicht, Range), nie aus
+  den gehashten Export-Dateinamen oder ihrer Reihenfolge; Namen wie
+  `inter-normal-100-900-00.woff2`.
+- Nur die tatsächlich referenzierten 15 woff2-Dateien werden kopiert
+  (351 KB); KaTeX-Fonts und Icons bleiben außen vor. `fonts.css` übernimmt
+  `font-display: swap` und `unicode-range` wortgetreu und verweist nur auf
+  lokale Dateien.
+- Lizenz: `fonts-LICENSE.txt` (committet) enthält die vollständigen SIL-OFL-1.1-
+  Texte mit den Copyright-Hinweisen der drei Projekte (Inter 2016, Outfit 2021,
+  JetBrains Mono 2020) plus Apache-2.0-Hinweis auf HyoAI; der Build kopiert sie
+  nach `dist/assets/fonts/LICENSE.txt`.
+- Build-Abhängigkeit: der HyoAI-Static-Export (`frontend/out`) ist Voraussetzung;
+  fehlt er oder eine referenzierte Datei, bricht der Build mit verständlicher
+  Meldung ab (getestet).
+
+### 9.3 Gemeinsames Layout und Template-Mechanismus
+
+- Minimaler statischer Mechanismus (stdlib): einfache Platzhalter `{{HEAD}}`,
+  `{{FOOTER}}` und `{{LOGO:instanz[:größe]}}`; keine Template-Engine, kein
+  Framework. Unaufgelöste Platzhalter führen zum Build-Abbruch.
+- `partials/head.html`: Charset/Viewport, Titel, Favicon-Link, synchrones
+  `theme.js` (Pre-Paint, R113), Stylesheets in der Reihenfolge theme → fonts →
+  site → components, `i18n.js` defer.
+- `site.css`: Seitencontainer (`--ab-width-narrow` 46rem, `--ab-width-wide`
+  72rem) für schmale Formular- und breite Statistikseiten, Überschriften
+  (Outfit), Fließtext (Inter), Code (JetBrains Mono), Header/Footer, Logo-
+  Größen (`--sm/--md/--lg/--hero`), Fokus- und Reduced-Motion-Grundlagen;
+  Klassen namespacen mit `ab-`.
+
+### 9.4 Gemeinsame UI-Komponenten (components.css)
+
+Primäre/sekundäre Buttons, Textlinks, Eingabefelder mit Labels und Hinweisen,
+Karten/Oberflächen, Info-/Erfolgs-/Fehlermeldungen, Tabs/segmentierte Auswahl,
+Tabellen und Kennzahlen-Grid; Hover-/Active-Tints über `color-mix()` aus
+vorhandenen Tokens abgeleitet (keine eigene Palette, keine fest codierten
+UI-Farben); Fokus-/Hover-/Active-/Disabled-Zustände, sichtbare Fokusindikatoren,
+Reduced-Motion; responsive ohne horizontales Scrollen (Tabellen scrollsen nur
+innerhalb ihres Wrappers).
+
+### 9.5 Logo-Integration (R118) und Favicon
+
+- Geometrie: das vom Betreiber gelieferte SVG (zwei überlappende Sprechblasen,
+  leicht geneigtes Gesicht in der Schnittfläche) ist committete Quelle; der
+  Build überträgt die Pfad- und Kreis-Daten wortgetreu (keine Neugestaltung,
+  keine Rastergrafik, transparenter Hintergrund).
+- Farben dynamisch aus den aktiven HyoAI-Tokens: große Blase `--primary`,
+  kleine Blase `color-mix(in oklab, var(--primary) 55%, var(--background))`,
+  Schnittfläche 22%-Mix, Gesicht `--foreground`. Keine separate Logo-Palette.
+- Mehrfachverwendung: pro Instanz eindeutige SVG-IDs (`ab-logo-a/b/c-<instanz>`),
+  damit mehrere Logos auf einer Seite nicht kollidieren (6 Instanzen auf der
+  Demo-Seite, testgestützt).
+- Favicon: statisches `favicon.svg` aus derselben Geometrie; die Farben werden
+  automatisch aus den Warm-Light-Tokens (`appearance/warm.css`) abgeleitet und
+  als native `oklch()`-/`color-mix()`-Werte eingebettet — nach Chromium-Verifikation
+  genügt das, eine eigene Farbkonvertierung war nicht nötig. Auch bei 16 px
+  erkennbar (Screenshot-Abnahme).
+- Kontrast/Unterscheidbarkeit in allen zwölf Skin-/Modus-Kombinationen
+  (`test/logo_contrast.py`, headless chromium, Canvas-Rasterisierung):
+  Gesicht/Schnittfläche 8,95–13,80 (Schwelle 4,5), große Blase/Hintergrund
+  4,69–20,22 (3,0), kleine Blase/Hintergrund 2,18–5,25 (1,5),
+  große/kleine Blase 2,15–4,07 und Schnittfläche/kleine Blase 1,63–3,39
+  (je 1,25) — alle Kombinationen bestehen.
+
+### 9.6 Sprachstrategie
+
+- Kataloge `de.json`/`en.json` (nur Layout-/Komponentendemo-Texte); gleiche
+  Key-Mengen werden im Build erzwungen.
+- `i18n.js` nutzt die von der Theme-Bridge aufgelöste Locale; Sprachen ohne
+  Website-Katalog (z. B. fr) fallen konsistent auf Englisch zurück und setzen
+  `html lang` auf die tatsächlich dargestellte Sprache.
+- Sprachwechsel zwischen Tabs werden über das `ab-theme-change`-Event übernommen;
+  die Sprachvorschau der Demo-Seite ist reine In-memory-Preview (kein Speichern,
+  keine separate Website-Spracheinstellung, keine Schreibzugriffe, testgestützt).
+
+### 9.7 Review-Korrekturen R120–R122
+
+- **R120:** Die lokale Demo-Config ist eine minimale Allowlist-Kopie
+  (ausschließlich `uiDefaults.skin/theme/lang`, validiert); `theme.js` fetcht die
+  originweite `/config.json`, damit spätere Deployments ausschließlich die
+  vorhandene originweite Config verwenden — keine zweite produktive Config-Quelle.
+- **R121:** Auskommentierte CSS-Deklarationen zählen bei der Pflicht-Token-
+  Validierung nicht mehr als Definitionen (Kommentat-Bereinigung vor der
+  Extraktion); Regressionstest vorhanden.
+- **R122:** Storage-Events lösen die Theme-Auflösung nur bei Änderungen von
+  `lc:skin`, `theme`, `lc:locale`, `lc:motion` und bei `event.key === null`
+  (localStorage.clear()) aus; sessionStorage und irrelevante Keys werden
+  ignoriert; drei Regressionstests vorhanden.
+
+### 9.8 Tests und Abnahme (2026-12-15)
+
+- `website/test/test_build.py`: 28 Tests grün (u. a. Font-Zuordnung/stabile
+  Namen/keine fehlenden Dateien, keine externen Ressourcen, minimale Config,
+  keine Secrets in Artefakten, Logo-ID-Eindeutigkeit und wortgetreue Geometrie,
+  Favicon mit nativem oklch/color-mix, R121, i18n-Key-Abgleich, Komponenten-
+  abdeckung der Demo-Seite).
+- `node --test website/test/theme.test.mjs website/test/i18n.test.mjs`: 25 Tests
+  grün (inkl. R122-Regressionen und Sprach-Fallbacks/Preview/keine
+  Schreibzugriffe).
+- `python3 website/test/logo_contrast.py`: alle 12 Kombinationen bestehen (9.5).
+- Visuelle Abnahme (Screenshots lokal, nicht committet): Warm/Light Desktop,
+  Warm/Dark Desktop, Forest/Light Desktop, Warm/Light Mobile — Skin-/Modus-
+  Übernahme aus gespeicherten Werten wirkt, Mobile ohne horizontales Scrollen.
+
+### 9.9 Verbleibende Einschränkungen
+
+- Keine Navigation und keine Einstiegserkennung (Task 17.6/17.7); die Demo-Seite
+  verlinkt nur auf die Theme-Testseite.
+- KaTeX-Fonts und weitere HyoAI-Export-Assets werden bewusst nicht übernommen
+  (die Website rendert keine Formeln).
+- Favicon nur als SVG (keine PNG/ICO-Varianten); Browser ohne SVG-Favicon-
+  Support zeigen das Standard-Favicon.
+- Die Layout-Testseite ist interne Demo, keine öffentliche Produktseite;
+  Landingpage/About/Registrierung/Statistik folgen in 17.3–17.5.
+- Font-Auslieferung setzt den HyoAI-Static-Export voraus (9.2); ohne Export kein
+  Build.
+- Kein Deployment, keine Staging-/Produktionsänderung (Umfang Task 17.2).

@@ -1,0 +1,261 @@
+/*
+ * AI-Buddy website shared UI components (Task 17.2).
+ * Every color comes from the HyoAI theme bridge tokens (assets/theme.css);
+ * hover/active tints are derived with color-mix() from existing tokens, so
+ * there is no separately maintained palette and no hard-coded UI color.
+ * Class names are namespaced with the ab- prefix.
+ */
+
+/* --- buttons --------------------------------------------------------------- */
+
+.ab-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.5rem;
+    padding: 0.5rem 1rem;
+    border: 1px solid transparent;
+    border-radius: var(--radius-md);
+    background: transparent;
+    color: var(--foreground);
+    font: inherit;
+    font-size: 0.9375rem;
+    font-weight: 500;
+    line-height: 1.4;
+    cursor: pointer;
+    text-decoration: none;
+}
+
+.ab-btn--primary {
+    background: var(--primary);
+    color: var(--primary-foreground);
+}
+
+.ab-btn--primary:hover {
+    background: color-mix(in oklab, var(--primary) 90%, var(--background));
+}
+
+.ab-btn--primary:active {
+    background: color-mix(in oklab, var(--primary) 80%, var(--background));
+}
+
+.ab-btn--secondary {
+    background: var(--secondary);
+    color: var(--secondary-foreground);
+    border-color: var(--border);
+}
+
+.ab-btn--secondary:hover {
+    background: color-mix(in oklab, var(--secondary) 92%, var(--foreground));
+}
+
+.ab-btn--secondary:active {
+    background: color-mix(in oklab, var(--secondary) 84%, var(--foreground));
+}
+
+.ab-btn:disabled,
+.ab-btn[aria-disabled="true"] {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
+/* --- text links ------------------------------------------------------------ */
+
+.ab-link {
+    color: var(--primary);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+}
+
+.ab-link:hover {
+    color: color-mix(in oklab, var(--primary) 80%, var(--foreground));
+}
+
+/* --- form fields ----------------------------------------------------------- */
+
+.ab-field {
+    margin-bottom: 1rem;
+}
+
+.ab-label {
+    display: block;
+    margin-bottom: 0.25rem;
+    font-size: 0.875rem;
+    font-weight: 500;
+    color: var(--foreground);
+}
+
+.ab-input {
+    width: 100%;
+    padding: 0.5rem 0.75rem;
+    background: var(--background);
+    color: var(--foreground);
+    border: 1px solid var(--input);
+    border-radius: var(--radius-md);
+    font: inherit;
+    font-size: 0.9375rem;
+}
+
+.ab-input::placeholder {
+    color: var(--muted-foreground);
+}
+
+.ab-input:focus {
+    border-color: var(--ring);
+    outline: 2px solid var(--ring);
+    outline-offset: 1px;
+}
+
+.ab-input:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
+.ab-hint {
+    display: block;
+    margin-top: 0.25rem;
+    font-size: 0.8125rem;
+    color: var(--muted-foreground);
+}
+
+/* --- cards and surfaces ---------------------------------------------------- */
+
+.ab-card {
+    background: var(--card);
+    color: var(--card-foreground);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    padding: 1.25rem;
+    box-shadow: var(--shadow-surface);
+}
+
+.ab-card--flat {
+    box-shadow: none;
+}
+
+.ab-surface {
+    background: var(--popover);
+    color: var(--popover-foreground);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    padding: 0.75rem 1rem;
+}
+
+/* --- status messages ------------------------------------------------------- */
+
+.ab-msg {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    padding: 0.75rem 1rem;
+    background: var(--muted);
+    color: var(--foreground);
+}
+
+.ab-msg--success {
+    border-color: var(--success);
+    background: color-mix(in oklab, var(--success) 10%, var(--background));
+}
+
+.ab-msg--error {
+    border-color: var(--destructive);
+    background: color-mix(in oklab, var(--destructive) 10%, var(--background));
+}
+
+.ab-msg__title {
+    display: block;
+    font-weight: 600;
+    margin-bottom: 0.25rem;
+}
+
+/* --- tabs / segmented control ---------------------------------------------- */
+
+.ab-tabs {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 0.25rem;
+    padding: 0.25rem;
+    background: var(--muted);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+}
+
+.ab-tab {
+    padding: 0.375rem 0.75rem;
+    border: none;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--muted-foreground);
+    font: inherit;
+    font-size: 0.875rem;
+    cursor: pointer;
+}
+
+.ab-tab[aria-selected="true"] {
+    background: var(--card);
+    color: var(--foreground);
+}
+
+.ab-tab:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
+/* --- tables and metrics ---------------------------------------------------- */
+
+.ab-table-wrap {
+    overflow-x: auto;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+}
+
+.ab-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.9375rem;
+}
+
+.ab-table th,
+.ab-table td {
+    padding: 0.5rem 0.75rem;
+    border-bottom: 1px solid var(--border);
+    text-align: left;
+}
+
+.ab-table th {
+    color: var(--muted-foreground);
+    font-weight: 500;
+    background: var(--muted);
+}
+
+.ab-table tr:last-child td {
+    border-bottom: none;
+}
+
+.ab-metrics {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr));
+    gap: 1rem;
+}
+
+.ab-metric {
+    background: var(--card);
+    color: var(--card-foreground);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    padding: 1rem;
+}
+
+.ab-metric__value {
+    display: block;
+    font-family: var(--ab-font-display);
+    font-size: 1.5rem;
+    font-weight: 600;
+    line-height: 1.2;
+}
+
+.ab-metric__label {
+    display: block;
+    margin-top: 0.25rem;
+    font-size: 0.875rem;
+    color: var(--muted-foreground);
+}

@@ -1,0 +1,251 @@
+<!doctype html>
+<!-- pi-language: de -->
+<!--
+  AI-Buddy layout and component demo (Task 17.2, section 7).
+  Not a public product page: demonstrates the shared layout, typography,
+  the AI-Buddy logo at several sizes, all shared UI components, the German
+  and English texts and the temporary skin/mode/language preview. The
+  preview selectors are in-memory only and never change HyoAI settings.
+-->
+<html>
+{{HEAD}}
+<body>
+<header class="ab-header">
+    <div class="ab-container ab-header__inner">
+        {{LOGO:header:sm}}
+        <a class="ab-header__title" href="theme-test.html">AI-Buddy</a>
+    </div>
+</header>
+
+<main>
+    <section class="ab-section">
+        <div class="ab-container">
+            <h1 data-i18n="demo.title">Layout- und Komponentendemo</h1>
+            <p class="ab-lead" data-i18n="demo.lead">Gemeinsames Grundgerüst der
+                AI-Buddy-Website: Layout, Typografie und UI-Komponenten auf Basis
+                der HyoAI-Theme-Tokens.</p>
+        </div>
+    </section>
+
+    <section class="ab-section">
+        <div class="ab-container">
+            <h2 data-i18n="demo.logo.heading">AI-Buddy-Symbol</h2>
+            <p data-i18n="demo.logo.text">Das Symbol wird aus der zentralen
+                SVG-Quelle in die Seite eingebettet; die Farben folgen den
+                aktiven HyoAI-Tokens.</p>
+            <div class="ab-logo-row">
+                {{LOGO:demo-sm:sm}}
+                {{LOGO:demo-md:md}}
+                {{LOGO:demo-lg:lg}}
+                {{LOGO:demo-hero:hero}}
+            </div>
+        </div>
+    </section>
+
+    <section class="ab-section">
+        <div class="ab-container">
+            <h2 data-i18n="demo.typo.heading">Typografie</h2>
+            <p data-i18n="demo.typo.text">Überschriften nutzen Outfit, Fließtext
+                Inter, Code JetBrains Mono — wie in HyoAI.</p>
+            <h3>Zwischenüberschrift</h3>
+            <p>Fließtext mit <code>--primary</code>-Token und einem Codeblock:</p>
+            <pre><code>:root { --primary: oklch(0.55 0.13 45); }</code></pre>
+        </div>
+    </section>
+
+    <section class="ab-section">
+        <div class="ab-container">
+            <h2 data-i18n="demo.layout.heading">Seitenbreiten</h2>
+            <div class="ab-card ab-card--flat">
+                <p data-i18n="demo.layout.narrow">Schmales Layout für
+                    Formularseiten.</p>
+            </div>
+        </div>
+    </section>
+
+    <section class="ab-section">
+        <div class="ab-container ab-container--wide">
+            <div class="ab-card ab-card--flat">
+                <p data-i18n="demo.layout.wide">Breites Layout für Statistik-
+                    und Übersichtsseiten.</p>
+            </div>
+        </div>
+    </section>
+
+    <section class="ab-section">
+        <div class="ab-container ab-container--wide">
+            <h2 data-i18n="demo.components.heading">UI-Komponenten</h2>
+
+            <div class="ab-section-inner">
+                <div class="ab-row" style="display:flex;flex-wrap:wrap;gap:0.75rem;align-items:center">
+                    <button type="button" class="ab-btn ab-btn--primary" data-i18n="demo.buttons.primary">Primär</button>
+                    <button type="button" class="ab-btn ab-btn--secondary" data-i18n="demo.buttons.secondary">Sekundär</button>
+                    <button type="button" class="ab-btn ab-btn--primary" disabled data-i18n="demo.buttons.disabled">Deaktiviert</button>
+                    <a class="ab-link" href="#components" data-i18n="demo.buttons.link">Textlink</a>
+                </div>
+            </div>
+
+            <div class="ab-field">
+                <label class="ab-label" for="demo-input" data-i18n="demo.input.label">Textfeld</label>
+                <input class="ab-input" id="demo-input" type="text"
+                       data-i18n-placeholder="demo.input.placeholder"
+                       placeholder="Bitte Text eingeben">
+                <span class="ab-hint" data-i18n="demo.input.hint">Eingaben werden
+                    in dieser Demo nicht gespeichert.</span>
+            </div>
+
+            <div class="ab-msg" style="margin-bottom:0.75rem">
+                <span class="ab-msg__title" data-i18n="demo.msg.info.title">Information</span>
+                <span data-i18n="demo.msg.info.text">Neue Version verfügbar.</span>
+            </div>
+            <div class="ab-msg ab-msg--success" style="margin-bottom:0.75rem">
+                <span class="ab-msg__title" data-i18n="demo.msg.success.title">Erfolg</span>
+                <span data-i18n="demo.msg.success.text">Die Änderungen wurden übernommen.</span>
+            </div>
+            <div class="ab-msg ab-msg--error" style="margin-bottom:0.75rem">
+                <span class="ab-msg__title" data-i18n="demo.msg.error.title">Fehler</span>
+                <span data-i18n="demo.msg.error.text">Die Anfrage konnte nicht abgeschlossen werden.</span>
+            </div>
+
+            <div class="ab-tabs" role="tablist" style="margin-bottom:1rem">
+                <button type="button" class="ab-tab" role="tab" aria-selected="true" data-i18n="demo.tabs.overview">Übersicht</button>
+                <button type="button" class="ab-tab" role="tab" aria-selected="false" data-i18n="demo.tabs.details">Details</button>
+                <button type="button" class="ab-tab" role="tab" aria-selected="false" disabled data-i18n="demo.tabs.archive">Archiv</button>
+            </div>
+
+            <div class="ab-metrics" style="margin-bottom:1rem">
+                <div class="ab-metric">
+                    <span class="ab-metric__value">128</span>
+                    <span class="ab-metric__label" data-i18n="demo.metrics.requests">Anfragen</span>
+                </div>
+                <div class="ab-metric">
+                    <span class="ab-metric__value">0.4%</span>
+                    <span class="ab-metric__label" data-i18n="demo.metrics.errors">Fehler</span>
+                </div>
+                <div class="ab-metric">
+                    <span class="ab-metric__value">99.9%</span>
+                    <span class="ab-metric__label" data-i18n="demo.metrics.uptime">Verfügbarkeit</span>
+                </div>
+            </div>
+
+            <div class="ab-table-wrap">
+                <table class="ab-table">
+                    <caption class="ab-hint" data-i18n="demo.table.heading">Kennzahlen-Tabelle</caption>
+                    <thead>
+                        <tr>
+                            <th data-i18n="demo.table.metric">Kennzahl</th>
+                            <th data-i18n="demo.table.value">Wert</th>
+                            <th data-i18n="demo.table.note">Hinweis</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <tr>
+                            <td data-i18n="demo.table.row1">Anfragen</td>
+                            <td>128</td>
+                            <td>24 h</td>
+                        </tr>
+                        <tr>
+                            <td data-i18n="demo.table.row2">Fehlerrate</td>
+                            <td>0.4%</td>
+                            <td>503</td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </section>
+
+    <section class="ab-section">
+        <div class="ab-container">
+            <h2 data-i18n="demo.lang.heading">Sprachvorschau</h2>
+            <p data-i18n="demo.lang.text">Temporäre Vorschau nur für diese Seite;
+                es wird nichts gespeichert. Deutsch ist Produktsprache, Englisch
+                der Fallback für Sprachen ohne Website-Übersetzung.</p>
+            <div class="ab-row" style="display:flex;flex-wrap:wrap;gap:0.75rem;align-items:center">
+                <button type="button" class="ab-btn ab-btn--secondary" id="lang-de" data-i18n="demo.lang.de">Deutsch</button>
+                <button type="button" class="ab-btn ab-btn--secondary" id="lang-en" data-i18n="demo.lang.en">English</button>
+                <button type="button" class="ab-btn ab-btn--secondary" id="lang-reset" data-i18n="demo.lang.reset">Vorschau zurücksetzen</button>
+            </div>
+        </div>
+    </section>
+
+    <section class="ab-section">
+        <div class="ab-container">
+            <h2>Theme-Vorschau (nur diese Seite)</h2>
+            <p class="ab-lead">Temporäre Auswahl aller HyoAI-Skins und
+                Darstellungsmodi; es werden keine HyoAI-Einstellungen
+                verändert.</p>
+            <div class="ab-row" id="skin-preview" style="display:flex;flex-wrap:wrap;gap:0.5rem;margin-bottom:0.5rem"></div>
+            <div class="ab-row" id="mode-preview" style="display:flex;flex-wrap:wrap;gap:0.5rem"></div>
+            <button type="button" class="ab-btn ab-btn--secondary" id="theme-reset"
+                    style="margin-top:0.75rem">Zurücksetzen</button>
+        </div>
+    </section>
+</main>
+
+{{FOOTER}}
+
+<script>
+(function () {
+    "use strict";
+    var themeApi = window.__aiBuddyTheme;
+    var i18nApi = window.__aiBuddyI18n;
+    var skinBox = document.getElementById("skin-preview");
+    var modeBox = document.getElementById("mode-preview");
+
+    function makeButton(label, onClick) {
+        var button = document.createElement("button");
+        button.type = "button";
+        button.className = "ab-btn ab-btn--secondary";
+        button.textContent = label;
+        button.addEventListener("click", onClick);
+        return button;
+    }
+
+    if (themeApi) {
+        themeApi.SKIN_IDS.forEach(function (skin) {
+            skinBox.appendChild(makeButton(skin, function () {
+                themeApi.preview({ skin: skin });
+            }));
+        });
+        themeApi.MODES.forEach(function (mode) {
+            modeBox.appendChild(makeButton(mode, function () {
+                themeApi.preview({ mode: mode });
+            }));
+        });
+        document.getElementById("theme-reset").addEventListener("click", function () {
+            themeApi.resetPreview();
+        });
+    }
+
+    document.getElementById("lang-de").addEventListener("click", function () {
+        i18nApi.preview("de");
+    });
+    document.getElementById("lang-en").addEventListener("click", function () {
+        i18nApi.preview("en");
+    });
+    document.getElementById("lang-reset").addEventListener("click", function () {
+        i18nApi.resetPreview();
+    });
+
+    function render() {
+        if (!themeApi) { return; }
+        var state = themeApi.state();
+        var skinButtons = skinBox.querySelectorAll("button");
+        for (var i = 0; i < skinButtons.length; i++) {
+            skinButtons[i].className = "ab-btn" +
+                (state.preview.skin === themeApi.SKIN_IDS[i] ? " ab-btn--primary" : " ab-btn--secondary");
+        }
+        var modeButtons = modeBox.querySelectorAll("button");
+        for (var j = 0; j < modeButtons.length; j++) {
+            modeButtons[j].className = "ab-btn" +
+                (state.preview.mode === themeApi.MODES[j] ? " ab-btn--primary" : " ab-btn--secondary");
+        }
+    }
+
+    document.addEventListener("ab-theme-change", render);
+    render();
+})();
+</script>
+</body>
+</html>

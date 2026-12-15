@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
-"""AI-Buddy website build (Task 17.1: theme bridge).
+"""AI-Buddy website build (Task 17.1 theme bridge, Task 17.2 layout/fonts).
 
 Extracts the HyoAI theme token definitions verbatim into a standalone,
 browser-compatible theme.css (no Tailwind runtime, no React), injects the
-build-derived skin/locale id lists into the client theme module and assembles
+build-derived skin/locale id lists into the client theme module, copies the
+HyoAI typefaces (Inter, Outfit, JetBrains Mono) from the HyoAI static export
+into a generated fonts.css with stable local file names (R115) and assembles
 the local theme test page.
+
+Font extraction requires the HyoAI static export under frontend/out (built
+with `npm run build` in frontend/); a missing or incomplete export aborts the
+build with a clear message instead of shipping broken font references.
 
 HyoAI stays the single source of truth for colors: token blocks are copied
 byte-for-byte from frontend/app/globals.css and frontend/app/appearance/*.css,
@@ -93,7 +99,10 @@ DERIVED_REQUIRED = [
 
 
 def _block_names(block: str) -> set[str]:
-    return set(re.findall(r"(--[\w-]+)\s*:", block))
+    """Token names declared in a block; commented-out declarations do not
+    count as definitions (R121)."""
+    stripped = re.sub(r"/\*.*?\*/", "", block, flags=re.S)
+    return set(re.findall(r"(--[\w-]+)\s*:", stripped))
 
 
 def _require(names: set[str], required: list[str], what: str) -> None:
@@ -205,6 +214,377 @@ def _extract_derived_tokens(globals_css: str) -> str:
     return "\n".join(lines[first:last + 1])
 
 
+# --- font extraction (Task 17.2, review finding R115) -----------------------
+# The @font-face metadata (family, style, weight, unicode-range) lives in the
+# compiled HyoAI CSS; the mapping family/weights -> font files is therefore
+# derived from those declarations, never from the hashed file names or their
+# directory order.
+
+FONT_FAMILIES = ("Inter", "Outfit", "JetBrains Mono")
+_FONT_FACE_RE = re.compile(r"@font-face\s*\{([^}]*)\}", re.S)
+_FALLBACK_SUFFIX = " Fallback"
+
+
+def _font_face_decls(block: str) -> dict:
+    decls: dict = {}
+    for part in block.split(";"):
+        if ":" not in part:
+            continue
+        key, value = part.split(":", 1)
+        decls[key.strip().lower()] = value.strip()
+    return decls
+
+
+def collect_font_rules(repo_root: Path) -> tuple[list, list]:
+    """Return (file_rules, fallback_rules) for the three HyoAI families.
+
+    file_rules are dicts with the parsed declarations plus the resolved
+    source file inside the HyoAI export; fallback_rules are the verbatim
+    local()-based metric-adjustment blocks (no font file needed).
+    """
+    chunks_dir = repo_root / "frontend" / "out" / "_next" / "static" / "chunks"
+    if not chunks_dir.is_dir():
+        raise BuildError(
+            "missing HyoAI static export: frontend/out/_next/static/chunks is "
+            "absent; font extraction requires a fresh HyoAI build "
+            "(npm run build in frontend/)"
+        )
+    file_rules: list = []
+    fallback_rules: list = []
+    for chunk in sorted(chunks_dir.glob("*.css")):
+        css = chunk.read_text(encoding="utf-8")
+        for match in _FONT_FACE_RE.finditer(css):
+            block = match.group(1)
+            decls = _font_face_decls(block)
+            family = decls.get("font-family", "")
+            if family in FONT_FAMILIES:
+                url_match = re.search(r"url\(([^)]+)\)", decls.get("src", ""))
+                if not url_match:
+                    raise BuildError(
+                        f"{chunk.name}: @font-face for {family!r} has no url() src"
+                    )
+                source = (chunk.parent / url_match.group(1)).resolve()
+                if not source.is_file():
+                    raise BuildError(
+                        f"font file missing in HyoAI export: {source} "
+                        f"(referenced by {chunk.name} for {family!r})"
+                    )
+                file_rules.append({"decls": decls, "source": source})
+            elif family.endswith(_FALLBACK_SUFFIX) and family[: -len(
+                    _FALLBACK_SUFFIX)] in FONT_FAMILIES:
+                fallback_rules.append(block.strip())
+    for family in FONT_FAMILIES:
+        if not any(r["decls"].get("font-family") == family for r in file_rules):
+            raise BuildError(
+                f"font family {family!r} has no @font-face file rule in the "
+                "HyoAI export; the export or the font setup changed"
+            )
+    order = {family: idx for idx, family in enumerate(FONT_FAMILIES)}
+    file_rules.sort(key=lambda r: (
+        order[r["decls"].get("font-family", "")],
+        r["decls"].get("font-style", ""),
+        r["decls"].get("font-weight", ""),
+        r["decls"].get("unicode-range", ""),
+    ))
+    fallback_rules.sort()
+    return file_rules, fallback_rules
+
+
+def build_fonts(repo_root: Path, assets_dir: Path) -> tuple[str, dict]:
+    """Copy the HyoAI font files and generate fonts.css (deterministic).
+
+    File names are derived from the @font-face metadata (family, style,
+    weight, sorted order), not from the hashed export names (R115).
+    """
+    file_rules, fallback_rules = collect_font_rules(repo_root)
+    fonts_dir = assets_dir / "fonts"
+    fonts_dir.mkdir(parents=True, exist_ok=True)
+
+    lines = [
+        "/*",
+        " * AI-Buddy website fonts - generated by website/build.py (Task 17.2).",
+        " * Font files are copied from the HyoAI static export; the mapping from",
+        " * family/style/weight to local file names is derived from the HyoAI",
+        " * @font-face declarations (R115), never from hashed names or order.",
+        " * Licenses: see assets/fonts/LICENSE.txt (SIL OFL 1.1).",
+        " */",
+    ]
+    counters: dict = {}
+    total_bytes = 0
+    for rule in file_rules:
+        decls = rule["decls"]
+        family = decls["font-family"]
+        idx = counters.get(family, 0)
+        counters[family] = idx + 1
+        slug = family.lower().replace(" ", "-")
+        style = decls.get("font-style", "normal")
+        weight = re.sub(r"\s+", "-", decls.get("font-weight", "normal"))
+        name = f"{slug}-{style}-{weight}-{idx:02d}.woff2"
+        shutil.copyfile(rule["source"], fonts_dir / name)
+        total_bytes += (fonts_dir / name).stat().st_size
+        parts = [f"font-family:{family}"]
+        for key in ("font-style", "font-weight", "font-display"):
+            if key in decls:
+                parts.append(f"{key}:{decls[key]}")
+        parts.append(f"src:url(fonts/{name})format(\"woff2\")")
+        if "unicode-range" in decls:
+            parts.append(f"unicode-range:{decls['unicode-range']}")
+        lines.append("@font-face{" + ";".join(parts) + "}")
+    for block in fallback_rules:
+        lines.append("@font-face{" + block + "}")
+
+    fonts_css = "\n".join(lines) + "\n"
+    license_src = repo_root / "website" / "src" / "assets" / "fonts-LICENSE.txt"
+    if not license_src.is_file():
+        raise BuildError(f"missing font license source: {license_src}")
+    shutil.copyfile(license_src, fonts_dir / "LICENSE.txt")
+    return fonts_css, {
+        "font_file_count": len(file_rules),
+        "font_fallback_count": len(fallback_rules),
+        "font_bytes": total_bytes,
+    }
+
+
+# --- AI-Buddy logo (Task 17.2, review finding R118) -------------------------
+# The operator-provided SVG geometry is the single source of truth: the build
+# extracts the path data verbatim and re-emits it with token-derived fills and
+# per-instance unique ids. The symbol is never redesigned.
+
+_LOGO_BUBBLE_A_RE = re.compile(r'<path id="blue" d="([^"]+)"/>')
+_LOGO_BUBBLE_B_RE = re.compile(r'<path id="green" d="([^"]+)"/>')
+_LOGO_FACE_GROUP_RE = re.compile(r'<g fill="[^"]+" transform="([^"]+)">(.*?)</g>', re.S)
+_LOGO_CIRCLE_RE = re.compile(r'<circle cx="([\d.]+)" cy="([\d.]+)" r="([\d.]+)"/>')
+_LOGO_SMILE_RE = re.compile(r'<path d="([^"]+)"/>')
+
+
+def _logo_geometry(repo_root: Path) -> dict:
+    source = repo_root / "website" / "src" / "assets" / "aibuddy-icon.svg"
+    if not source.is_file():
+        raise BuildError(
+            f"logo source missing: {source} - the operator-provided AI-Buddy "
+            "SVG is required for logo integration (blocker, no substitute logo)"
+        )
+    svg = source.read_text(encoding="utf-8")
+    bubble_a = _LOGO_BUBBLE_A_RE.search(svg)
+    bubble_b = _LOGO_BUBBLE_B_RE.search(svg)
+    face = _LOGO_FACE_GROUP_RE.search(svg)
+    if not (bubble_a and bubble_b and face):
+        raise BuildError(
+            "logo source structure changed: expected two speech-bubble paths "
+            "(id=blue, id=green) and a face group in aibuddy-icon.svg"
+        )
+    circles = _LOGO_CIRCLE_RE.findall(face.group(2))
+    smile = _LOGO_SMILE_RE.search(face.group(2))
+    if len(circles) != 2 or not smile:
+        raise BuildError(
+            "logo source structure changed: expected exactly two eye circles "
+            "and one smile path in the face group"
+        )
+    return {
+        "bubble_a": bubble_a.group(1),
+        "bubble_b": bubble_b.group(1),
+        "transform": face.group(1),
+        "circles": circles,
+        "smile": smile.group(1),
+    }
+
+
+def logo_svg(instance_id: str, size: str = "md", repo_root: Path | None = None) -> str:
+    """Return the inline AI-Buddy logo SVG for one page instance.
+
+    Colors are derived from the active HyoAI design tokens (no separate logo
+    palette): large bubble --primary, small bubble a 55% primary tint, the
+    intersection a 22% tint, the face --foreground. All internal ids carry the
+    instance id so multiple logos on one page cannot collide.
+    """
+    geo = _logo_geometry(repo_root or REPO_ROOT)
+    circles = "".join(
+        f'<circle cx="{cx}" cy="{cy}" r="{r}"/>' for cx, cy, r in geo["circles"]
+    )
+    return (
+        f'<svg class="ab-logo ab-logo--{size}" viewBox="0 0 256 256" '
+        'role="img" aria-label="AI-Buddy" xmlns="http://www.w3.org/2000/svg">'
+        f'<defs>'
+        f'<path id="ab-logo-a-{instance_id}" d="{geo["bubble_a"]}"/>'
+        f'<path id="ab-logo-b-{instance_id}" d="{geo["bubble_b"]}"/>'
+        f'<clipPath id="ab-logo-c-{instance_id}">'
+        f'<use href="#ab-logo-a-{instance_id}"/></clipPath>'
+        f'</defs>'
+        f'<use href="#ab-logo-a-{instance_id}" fill="var(--primary)"/>'
+        '<use href="#ab-logo-b-{instance_id}" fill="color-mix(in oklab, '
+        'var(--primary) 55%, var(--background))"/>'
+        '<use href="#ab-logo-b-{instance_id}" '
+        f'clip-path="url(#ab-logo-c-{instance_id})" fill="color-mix(in oklab, '
+        'var(--primary) 22%, var(--background))"/>'
+        f'<g fill="var(--foreground)" transform="{geo["transform"]}">'
+        f'{circles}<path d="{geo["smile"]}"/></g></svg>'
+    )
+
+
+# --- minimal demo config (Task 17.2, review finding R120) -------------------
+# Only the uiDefaults fields the theme bridge reads are allowlisted; the demo
+# config never carries endpoints, keys, MCP settings or application data.
+
+DEMO_UI_DEFAULTS_KEYS = ("skin", "theme", "lang")
+
+
+def write_demo_config(repo_root: Path, out_dir: Path, skin_ids: list,
+                      locale_ids: list) -> dict:
+    """Write the minimal allowlisted demo config (R120).
+
+    The local demo only needs the uiDefaults fields the theme bridge reads;
+    no API endpoints, keys, MCP settings or other application data are copied.
+    A deployment (Task 17.8) uses the existing origin-wide /config.json
+    instead, so no second productive config source is created.
+    """
+    config_src = repo_root / "config" / "config.json"
+    if not config_src.is_file():
+        raise BuildError(f"missing config source: {config_src}")
+    try:
+        config = json.loads(config_src.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise BuildError(f"{config_src}: invalid JSON: {exc}") from exc
+    ui = config.get("uiDefaults")
+    if not isinstance(ui, dict):
+        ui = {}
+    picked = {k: ui[k] for k in DEMO_UI_DEFAULTS_KEYS if k in ui}
+    if "skin" in picked and picked["skin"] not in skin_ids:
+        raise BuildError(
+            f"config uiDefaults.skin {picked['skin']!r} is not a supported "
+            "skin id"
+        )
+    if "theme" in picked and picked["theme"] not in ("light", "dark", "system"):
+        raise BuildError(
+            f"config uiDefaults.theme {picked['theme']!r} is not light/dark/system"
+        )
+    if "lang" in picked and picked["lang"] not in locale_ids:
+        raise BuildError(
+            f"config uiDefaults.lang {picked['lang']!r} is not a supported locale"
+        )
+    (out_dir / "config.json").write_text(
+        json.dumps({"uiDefaults": picked}, indent=2) + "\n", encoding="utf-8"
+    )
+    return {"demo_config_keys": sorted(picked)}
+
+
+def copy_i18n(repo_root: Path, assets_dir: Path) -> dict:
+    """Copy the de/en catalogs and the i18n module (Task 17.2 section 5)."""
+    i18n_src = repo_root / "website" / "src" / "i18n"
+    js_src = repo_root / "website" / "src" / "assets" / "i18n.js"
+    if not js_src.is_file():
+        raise BuildError(f"missing i18n module source: {js_src}")
+    catalogs = {}
+    for locale in ("de", "en"):
+        path = i18n_src / f"{locale}.json"
+        if not path.is_file():
+            raise BuildError(f"missing i18n catalog: {path}")
+        try:
+            catalogs[locale] = json.loads(path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise BuildError(f"{path}: invalid JSON: {exc}") from exc
+    if set(catalogs["de"]) != set(catalogs["en"]):
+        missing_de = sorted(set(catalogs["en"]) - set(catalogs["de"]))
+        missing_en = sorted(set(catalogs["de"]) - set(catalogs["en"]))
+        raise BuildError(
+            "i18n catalogs have different key sets "
+            f"(missing in de: {missing_de}, missing in en: {missing_en})"
+        )
+    for locale, catalog in catalogs.items():
+        for key, value in catalog.items():
+            if not isinstance(value, str):
+                raise BuildError(
+                    f"i18n catalog {locale}.json: key {key!r} is not a string"
+                )
+    out_i18n = assets_dir / "i18n"
+    out_i18n.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(js_src, assets_dir / "i18n.js")
+    for locale in ("de", "en"):
+        shutil.copyfile(i18n_src / f"{locale}.json", out_i18n / f"{locale}.json")
+    return {"i18n_key_count": len(catalogs["de"])}
+
+
+def build_favicon(repo_root: Path, assets_dir: Path) -> str:
+    """Generate a static favicon.svg from the logo geometry (Task 17.2, R118).
+
+    Colors are taken verbatim from the warm light skin block (the AI-Buddy
+    default schema) using native oklch()/color-mix() values, so no color
+    conversion library or manual palette is needed.
+    """
+    warm_path = repo_root / "frontend" / "app" / "appearance" / "warm.css"
+    if not warm_path.is_file():
+        raise BuildError(f"missing warm skin source: {warm_path}")
+    block = _extract_block(
+        warm_path.read_text(encoding="utf-8"), 'html[data-skin="warm"]',
+        str(warm_path),
+    )
+    tokens = {}
+    for name in ("--primary", "--background", "--foreground"):
+        m = re.search(re.escape(name) + r"\s*:\s*([^;]+);", block)
+        if not m:
+            raise BuildError(
+                f"{warm_path}: warm light block does not define {name}; "
+                "the favicon colors cannot be derived"
+            )
+        tokens[name] = m.group(1).strip()
+    geo = _logo_geometry(repo_root)
+    circles = "".join(
+        f'<circle cx="{cx}" cy="{cy}" r="{r}"/>' for cx, cy, r in geo["circles"]
+    )
+    primary, background, foreground = (
+        tokens["--primary"], tokens["--background"], tokens["--foreground"]
+    )
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">'
+        '<defs>'
+        f'<path id="ab-fav-a" d="{geo["bubble_a"]}"/>'
+        f'<path id="ab-fav-b" d="{geo["bubble_b"]}"/>'
+        '<clipPath id="ab-fav-c"><use href="#ab-fav-a"/></clipPath>'
+        '</defs>'
+        f'<use href="#ab-fav-a" fill="{primary}"/>'
+        f'<use href="#ab-fav-b" fill="color-mix(in oklab, {primary} 55%, '
+        f'{background})"/>'
+        f'<use href="#ab-fav-b" clip-path="url(#ab-fav-c)" '
+        f'fill="color-mix(in oklab, {primary} 22%, {background})"/>'
+        f'<g fill="{foreground}" transform="{geo["transform"]}">'
+        f'{circles}<path d="{geo["smile"]}"/></g></svg>'
+    )
+    (assets_dir / "favicon.svg").write_text(svg, encoding="utf-8")
+    return svg
+
+
+def render_page(repo_root: Path, page_src: Path, out_path: Path, title: str) -> None:
+    """Assemble one page from a source template with simple placeholders.
+
+    Placeholders: {{HEAD}}, {{FOOTER}} and {{LOGO:instance[:size]}}. No
+    template engine, no complex syntax (Task 17.2 section 2).
+    """
+    head_partial = repo_root / "website" / "src" / "partials" / "head.html"
+    footer_partial = repo_root / "website" / "src" / "partials" / "footer.html"
+    if not head_partial.is_file() or not footer_partial.is_file():
+        raise BuildError(
+            f"missing partial(s): {head_partial} and/or {footer_partial}"
+        )
+    html = page_src.read_text(encoding="utf-8")
+    head = head_partial.read_text(encoding="utf-8").replace(
+        "{{PAGE_TITLE}}", title
+    )
+    footer = footer_partial.read_text(encoding="utf-8")
+    html = html.replace("{{HEAD}}", head).replace("{{FOOTER}}", footer)
+    # Logo placeholders are resolved after the partials, because the footer
+    # partial embeds its own logo instance.
+    html = re.sub(
+        r"\{\{LOGO:([\w-]+)(?::(\w+))?\}\}",
+        lambda m: logo_svg(m.group(1), m.group(2) or "md", repo_root),
+        html,
+    )
+    if "{{" in html:
+        raise BuildError(
+            f"unresolved placeholder in {page_src.name}; the template "
+            "structure changed"
+        )
+    out_path.write_text(html, encoding="utf-8")
+
+
 def build_theme_css(repo_root: Path) -> str:
     globals_path = repo_root / "frontend" / "app" / "globals.css"
     settings_path = repo_root / "frontend" / "types" / "settings.ts"
@@ -276,7 +656,7 @@ def build_theme_css(repo_root: Path) -> str:
     parts.append(dark_block)
 
     derived = _extract_derived_tokens(globals_css)
-    _require(set(re.findall(r"(--[\w-]+)\s*:", derived)), DERIVED_REQUIRED,
+    _require(_block_names(derived), DERIVED_REQUIRED,
              "the derived token set (R114)")
     parts.append(
         "/* ===== derived radius/shadow tokens (R114, verbatim from "
@@ -299,9 +679,11 @@ def build_theme_js(repo_root: Path, skin_ids: list[str], locale_ids: list[str]) 
             )
     js = template.replace("__HYOAI_SKIN_IDS__", json.dumps(skin_ids))
     js = js.replace("__HYOAI_LOCALE_IDS__", json.dumps(locale_ids))
-    # The local test page sits next to the copied config.json; a deployment
-    # (Task 17.8) can point this at the served origin root instead.
-    js = js.replace("__CONFIG_URL__", "config.json")
+    # Origin-wide config URL (R120): the local demo serves a minimal
+    # allowlisted copy at the dist root; a deployment (Task 17.8) uses the
+    # existing origin-wide /config.json, so no second productive config source
+    # is ever created.
+    js = js.replace("__CONFIG_URL__", "/config.json")
     return js
 
 
@@ -319,21 +701,46 @@ def assemble(out_dir: Path, repo_root: Path) -> dict:
     (assets / "theme.css").write_text(theme_css, encoding="utf-8")
     (assets / "theme.js").write_text(theme_js, encoding="utf-8")
 
+    fonts_css, font_info = build_fonts(repo_root, assets)
+    (assets / "fonts.css").write_text(fonts_css, encoding="utf-8")
+
+    site_css_src = repo_root / "website" / "src" / "assets" / "site.css"
+    if not site_css_src.is_file():
+        raise BuildError(f"missing layout source: {site_css_src}")
+    shutil.copyfile(site_css_src, assets / "site.css")
+
+    components_css_src = repo_root / "website" / "src" / "assets" / "components.css"
+    if not components_css_src.is_file():
+        raise BuildError(f"missing components source: {components_css_src}")
+    shutil.copyfile(components_css_src, assets / "components.css")
+
+    build_favicon(repo_root, assets)
+    i18n_info = copy_i18n(repo_root, assets)
+
     page_src = repo_root / "website" / "src" / "pages" / "theme-test.html"
     if not page_src.is_file():
         raise BuildError(f"missing test page source: {page_src}")
     shutil.copyfile(page_src, out_dir / "theme-test.html")
 
+    layout_src = repo_root / "website" / "src" / "pages" / "layout-test.html"
+    if not layout_src.is_file():
+        raise BuildError(f"missing layout test page source: {layout_src}")
+    render_page(repo_root, layout_src, out_dir / "layout-test.html", "Layout-Demo")
+
     config_src = repo_root / "config" / "config.json"
     if not config_src.is_file():
         raise BuildError(f"missing config source: {config_src}")
-    shutil.copyfile(config_src, out_dir / "config.json")
+    demo_info = write_demo_config(repo_root, out_dir, skin_ids, locale_ids)
 
     return {
         "skin_ids": skin_ids,
         "locale_ids": locale_ids,
         "theme_css_bytes": len(theme_css.encode("utf-8")),
         "theme_js_bytes": len(theme_js.encode("utf-8")),
+        "fonts_css_bytes": len(fonts_css.encode("utf-8")),
+        **font_info,
+        **i18n_info,
+        **demo_info,
         "out_dir": str(out_dir),
     }
 
@@ -354,6 +761,7 @@ def main(argv: list[str] | None = None) -> int:
     print(
         f"theme build ok: {info['theme_css_bytes']} bytes theme.css, "
         f"{info['theme_js_bytes']} bytes theme.js, "
+        f"{info['font_file_count']} font files ({info['font_bytes']} bytes), "
         f"skins={','.join(info['skin_ids'])}, locales={','.join(info['locale_ids'])}, "
         f"out={info['out_dir']}"
     )

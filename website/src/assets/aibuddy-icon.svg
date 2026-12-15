@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="AI-Buddy">
+  <defs>
+    <path id="blue" d="M126 15 C64 8 15 48 15 108 C15 135 26 156 40 170 L30 198 Q28 207 38 203 L72 187 C91 195 113 198 135 192 C187 179 211 137 204 91 C198 48 169 20 126 15Z"/>
+    <path id="green" d="M146 76 C205 67 243 104 243 157 C243 183 232 202 218 216 L223 240 Q224 247 215 243 L185 229 C164 238 139 240 115 232 C67 216 48 180 55 140 C62 102 98 82 146 76Z"/>
+    <clipPath id="overlap"><use href="#blue"/></clipPath>
+  </defs>
+  <use href="#blue" fill="#345768"/>
+  <use href="#green" fill="#85A78D"/>
+  <use href="#green" clip-path="url(#overlap)" fill="#B8CDC2"/>
+  <g fill="#243F4D" transform="rotate(-10 132 140)">
+    <circle cx="110" cy="124" r="9"/>
+    <circle cx="154" cy="124" r="9"/>
+    <path d="M102 145 Q132 149 162 145 Q166 145 165 151 C161 190 104 190 99 151 Q98 145 102 145Z"/>
+  </g>
+</svg>
