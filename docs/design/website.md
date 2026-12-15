@@ -1,0 +1,820 @@
+# AI-Buddy-Webfrontend — Analyse und Architekturplanung (Task 17.0)
+
+Stand: 2026-12-15 · Branch: `develop` · Referenz-Commit: `6c010c9`
+Auftrag: reine Analyse und Dokumentation (Meilenstein 17), keine Implementierung.
+
+**Legende für Erkenntnisstatus:**
+
+- **[V]** — am Quellcode, an den Deployment-Skripten oder live (read-only) verifiziert
+- **[A]** — Annahme, noch nicht verifiziert (in den Folgetasks zu prüfen)
+- **[E]** — Empfehlung/Entwurfsentscheidung dieser Analyse
+
+Zielbild: ein eigenständiger, statischer AI-Buddy-Webauftritt (Landingpage, About,
+Testen, Statistik, Registrierungs-Stub), der sich visuell und funktional nahtlos in
+HyoAI einfügt. Registrierung und Statistik sind in Meilenstein 17 reine Stubs mit
+lokalen Mock-Daten. Das Gateway bleibt die einzige Instanz für Authentifizierung
+und Autorisierung; die Zugangserkennung dieser Website dient ausschließlich der
+Navigation.
+
+---
+
+## 1. Zusammenfassung der Entscheidungen
+
+| Entscheidung | Wert | Status |
+|---|---|---|
+| Verwendete HyoAI-Version | v1.9.1 (Repo und Auslieferung identisch, md5-gleich) | [V] |
+| Build-Prozess | `npm run build` → statischer Export `frontend/out/`, nie committet | [V] |
+| Routing-Variante | **A**: HyoAI bleibt unter `/`, Landingpage unter `/start/`, Einstieg per clientseitigem Gate-Skript (injiziert) | [E] |
+| Theme-Integration | automatisierte Extraktion der Token-Blöcke aus `frontend/app/globals.css` + `app/appearance/*.css` beim Website-Build, keine manuelle Farbpalette | [E] |
+| Font-Integration | woff2-Dateien des HyoAI-Builds werden beim Website-Build kopiert (OFL-lizenziert), `@font-face` mit stabilen Namen | [E] |
+| LocalStorage-Zugriff | strikt lesend, validiert, mit Fallback-Kette; nie schreiben, nie Werte ausgeben | [E] |
+| Navigationsoverlay | Web Component mit Shadow DOM, über das bestehende Injektionsmuster ausgeliefert | [E] |
+| Website-Stack | HTML + CSS + Vanilla-JS, Build-Skript in Python-3-Standardsbibliothek (Repo-Konvention) | [E] |
+| Deployment (17.8) | nur Staging (diphda), additive Dateien unter reserved Subpfaden + ein Gate-Injektion; Produktion erst in späterem Meilenstein mit Betreiber-Freigabe | [E] |
+
+---
+
+## 2. Ist-Zustand (verifiziert)
+
+### 2.1 HyoAI-Version und Build-Prozess
+
+**Versionen [V]:**
+
+- `frontend/package.json`: `"name": "hyoai"`, `"version": "1.9.1"`.
+- Git-Historie: `6ecccb4` "Squash-merge hyoai v1.9.1", davor `6ba7b43` v1.9.0,
+  Subtree-Import `e7dc492` aus `hyoai-upstream` (https://github.com/zenetys/hyoai.git).
+- Changelog (`frontend/CHANGELOG.md`, generiert von `scripts/changelog.mjs`):
+  1.9.1 (2026-12-12) ist ein Patch für die Sprachauswahl bei nicht
+  fr/en-Browsern (Fallback Englisch statt Französisch).
+- **Live-Verifikation (read-only, 2026-12-15):** `md5sum index.html` ist auf
+  localhost (`frontend/out/`), gpu25 (`~/hyoai/out`, Produktion) und diphda
+  (`~/ai-buddy-staging/hyoai`, Staging) identisch
+  (`4a6571cfe28271d428afa16615034cda`, alle mit mtime 2026-12-14 21:00:37 +0100).
+  Produktion und Staging laufen damit auf demselben v1.9.1-Export.
+- **Divergenz zur Dokumentation [V]:** `docs/deployment/production-baseline.md`
+  (Stand 2026-12-12, Tag `prod-baseline-20261212`) vermerkt für das ausgelieferte
+  `~/hyoai/out` noch v1.9.0 ("entspricht laut Task-Description … v1.9.0"). Das ist
+  durch den 15c-Updatestand superseded (`docs/deployment/staging.md`: "HyoAI-Frontend
+  … v1.9.1 (Produktion + Staging, gemeinsamer statischer Build, Blue-Green-Swap mit
+  Rollback)"). Die Baseline wird nicht stillschweigend korrigiert (Regel 12); diese
+  Stelle ist als veralteter Hinweis zu lesen.
+
+**Build-Prozess [V]:**
+
+- `frontend/package.json`-Skripte:
+  - `prebuild`: `node scripts/changelog.mjs --from CHANGELOG.md`
+    (schreibt `data/changelog.json`, gitignored)
+  - `build`: `next build` → bei `NODE_ENV=production` statischer Export nach `out/`
+    (`next.config.ts`: `output: "export"`, `trailingSlash: true`,
+    `images.unoptimized: true`, `basePath: process.env.BASE_PATH`)
+  - `start`: `npx serve out -p 4118` (lokaler Test-Server)
+  - `dev`: `next dev -H 127.0.0.1 -p 4117`; `proxy`: `node scripts/proxy.mjs`
+    (lokaler CORS-Forwarding-Proxy für die Entwicklung, loopback, streamt chunkweise)
+  - `check`: `tsc --noEmit && eslint . && prettier --check .`; `test`: `vitest run`
+- `frontend/out/` ist **gitignored** (`frontend/.gitignore`: `/out/`, `.next/`,
+  `node_modules/`) — der Export wird nie committet, Deployment erfolgt per
+  Build + rsync aus dem Repo.
+- `config/config.json` ist **kein Build-Input** (`docs/deployment/config-management.md`
+  Abschnitt 4, [V]): `frontend/public/` enthält nur die Vorlage
+  `config.example.json`; der Build erzeugt kein `out/config.json`. Das Frontend holt
+  `config.json` zur Laufzeit, Server seeden bei jeder Seitenanfrage. Ein
+  Config-Update erfordert niemals einen neuen Build.
+
+**Deployment-Skripte [V]:**
+
+- `scripts/sync-to-gpu25.sh`: rsync `proxy/` → gpu25`~/ai-buddy/gewell-setup/` und
+  `config/` → gpu25`~/ai-buddy/hyoai/`; optional `--with-live-config` rsync
+  `config/config.json` → gpu25`~/hyoai/public/config.json` (wirkt mit der nächsten
+  Anfrage, kein Proxy-Neustart). Das Frontend wird **nicht** von diesem Skript
+  deployed — Release = Subtree-Pull + lokaler `next build` + rsync von
+  `frontend/out` nach gpu25`~/hyoai/out` (ohne `--delete`).
+- `scripts/config-deploy.py`: `generate`/`validate`/`deploy`/`rollback` für die
+  effektive Konfiguration (`config/config.json` + `config/<env>.overrides.json` →
+  `deep_merge` + `_remove`), atomarer Swap, Backups, Produktions-`--yes`-Gate
+  (Details: `docs/deployment/config-management.md`, 96 Tests in
+  `scripts/test_config_deploy.py`).
+- Staging-HyoAI-Verzeichnis: diphda`~/ai-buddy-staging/hyoai` (statischer Export,
+  von `serve-staging.py` über `--hyoai-dir` ausgeliefert [V]). Der Übertragungsweg
+  ist in `docs/deployment/staging.md` nicht als Skript dokumentiert (manuell per
+  scp/rsync im Rahmen von Task 15c/17.x) — [A] für künftige Automatedierung relevant.
+
+### 2.2 Auslieferungsarchitektur (Produktion und Staging)
+
+**Produktion [V]** (`docs/deployment/production-baseline.md`, `proxy/hyoai-serve.py`):
+
+```
+Browser → https://ai.kombrink.page (Uberspace-Edge)
+        → diphda Web-Backend (8888) → autossh-Reverse-Tunnel
+        → gpu25 hyoai-serve.py (8888):
+            /              → statischer Export ~/hyoai/out
+            /config.json   → ~/hyoai/public/config.json (no-store, Credentials nie Inhalt)
+            /llm/*         → gewell 127.0.0.1:8889 (SSE chunkweise, Key-Gate via --keys-file)
+            /asr/*         → Parakeet (Key-Gate wie /llm)
+            /img, /mcp     → Bildgenerierung (flux), nur Produktion
+            jede .html     → Seed-Skript + Mic-Tag + ImgGen-Tag injiziert
+```
+
+- `hyoai-serve.py`-Doku (Modul-Docstring, [V]): HyoAI ist eine reine Browser-App,
+  gewell sendet keine CORS-Header, daher werden UI und Inferenz auf eine Origin
+  gelegt. Keys werden per `buddy-keys.py` erzeugt und mean nothing to gewell
+  (loopback, unauthentifiziert). Die Site bleibt öffentlich; niemand kann ohne Key
+  fragen. Keys landen nie in `config.json` — jeder Owner gibt seinen Key einmal im
+  UI ein (Settings → Models → API key), HyoAI bewahrt ihn im localStorage des
+  Browsers auf und sendet `Authorization: Bearer`.
+- Statische Auslieferung (`_static`, Zeilen ~1281–1320, [V]): `/` → `/index.html`,
+  Verzeichnisse → `index.html`, trailingSlash-Fallback `<route>/index.html`,
+  Pfadescape-Prüfung (`_resolve`), bei `.html`-Antworten:
+  `inject_defaults(html, ui_defaults(config) + mic_tag + imggen_tag)`.
+
+**Staging [V]** (`staging/serve-staging.py`, `docs/deployment/staging.md`):
+
+```
+Browser → https://ai-dev.kombrink.page (Uberspace-Edge)
+        → diphda serve-staging.py (8887):
+            /              → statischer Export ~/ai-buddy-staging/hyoai (öffentlich)
+            /config.json   → ~/ai-buddy-staging/hyoai-config.json (effektive Staging-Config, öffentlich)
+            /llm/*, /asr/* → Streaming-Proxy (R98) → wireproxy 127.0.0.1:18889
+                             → Flint-2-Gateway (10.77.0.2:9100) → gpu25-Backends (WireGuard)
+            /mic/*         → ~/ai-buddy-staging/mic (mic.js, strings.de.json)
+            /_status       → Statusseite hinter Bearer-Gate
+            /healthz       → öffentlich
+            jede .html     → Seed-Skript + Mic-Tag injiziert (_seed_html)
+```
+
+- `_send_static` (Zeilen 703–738, [V]): liefert Dateien unter `hyoai_dir` aus
+  (Containment-Prüfung), Verzeichnisse → `index.html`, trailingSlash-Fallback,
+  `/_next/static/` → `cache-control: public, max-age=31536000, immutable`,
+  HTML und config.json → `no-store`; **jede** `.html`-Antwort durchläuft
+  `_seed_html` (Seed-Skript + Mic-Tag). `404.html` wird ebenfalls gesedet.
+- `inject_defaults` (Zeile 401 ff., portiert aus `hyoai-serve.py`, [V]): setzt das
+  Seed-Skript ganz nach vorne in `<head>`, vor das Pre-Paint-Skript der App.
+- Verbindungslimit (`StagingServer.max_connections = 32`, `_shed` → 503) und
+  Request-Framing-Härtung (R98/R79, `_validate_proxy_framing`) bleiben unverändert.
+
+**Effektive Konfiguration [V]:**
+
+- `config/config.json` (Basis, 5990 Zeichen, secret-scan clean): `seedVersion: 3`,
+  `appName: "AIBuddy"`, `defaultModel: "gemma4"`, MCP-Bildserver (`/mcp`), ein
+  Modell `gemma4` (`baseUrl: "/llm"`, `model: "gemma-4-31b-g32"`, Streaming, Tools,
+  Reasoning-Effort-Stufen mit deutschen Labels), `tools.enabledByDefault: true`,
+  Vorschläge (de/en), `uiDefaults` (`skin: "warm"`, `lang: "de"`, `theme: "system"`,
+  `enforce: false`, `chatWidth: "xlarge"`, Tool-Policy `clock/current_time: allow`,
+  Sampling `temperature 0.6 / topP 0.95 / topK 40 / minP 0`, Penalties alle 0/1),
+  deutscher `systemPrompt` (AI-Buddy-Persona, Mermaid/Tabellen, Datums-Tool,
+  Bildgenerierungs-Tool mit `/img/...`-Links).
+- `config/staging.overrides.json`: `_remove: ["mcp"]`, reduzierte Vorschläge
+  (kein Multimedia-Block), `uiDefaults.sampling.maxTokens: -1`.
+- Die effektive Staging-Config (3895 Bytes) wird per `config-deploy.py deploy
+  --env staging` auf diphda`~/ai-buddy-staging/hyoai-config.json` gebracht; die
+  effektive Produktions-Config per `deploy --env production --yes` nach
+  gpu25`~/hyoai/public/config.json`. Die Live-Produktions-Config war beim Baseline-Stand
+  5656 B; die Repo-`config.json` (5990 B) ist neuer (letzte Änderung 2026-12-14) —
+  [V] Divergenz, die ein zukünftiger `--with-live-config`-/deploy-Lauf auflöst
+  (nicht Aufgabe dieses Auftrags).
+
+### 2.3 Theme-System
+
+**Speicherort und Format [V]:**
+
+- Skins: `frontend/app/appearance/{soft,contrast,warm,forest,dim}.css` — je eine
+  Datei mit `html[data-skin="<id>"]`-Block (Light) und
+  `html[data-skin="<id>"].dark`-Block (Dark). Format: reine CSS-Variablen-Deltas in
+  `oklch(...)`. Beispiel (`warm.css`): `--radius: 0.875rem`, `--background:
+  oklch(0.972 0.012 75)`, `--primary: oklch(0.55 0.13 45)` usw.
+- Basis ("flat"): `:root`-Block in `frontend/app/globals.css` (shadcn-new-york-Stock-
+  werte, oklch) — "A missing or unknown data-skin attribute renders flat, which
+  makes the pre-paint skin script failure-safe" (Kommentar in globals.css).
+- Dark-Basis: `.dark`-Block in `globals.css` (flat-Dark-Werte).
+- Skin-Liste: `frontend/types/settings.ts`: `SKIN_IDS = ["flat", "soft",
+  "contrast", "warm", "forest", "dim"]`; `DEFAULT_SETTINGS.skin = "soft"`.
+- Token-Wiring (`globals.css`, `@theme inline`, [V]): Tailwind-Utilities resolveen
+  zur Laufzeit auf CSS-Variablen (`--color-background: var(--background)` usw.),
+  "so skin (html[data-skin]) and theme (.dark) swaps restyle everything".
+  Dark-Variante: `@custom-variant dark (&:is(.dark *))`.
+
+**CSS-Variablen (Vollstand, aus `globals.css` `:root`/`.dark` + Skin-Dateien, [V]):**
+
+| Gruppe | Variablen |
+|---|---|
+| Hintergründe/Oberflächen | `--background`, `--foreground`, `--card`, `--card-foreground`, `--popover`, `--popover-foreground`, `--muted`, `--muted-foreground`, `--secondary`, `--secondary-foreground`, `--accent`, `--accent-foreground` |
+| Text/Akzente | `--foreground`, `--muted-foreground`, `--primary`, `--primary-foreground`, `--accent-foreground`, `--destructive`, `--success`, `--ring`, `--chart-1`…`--chart-5` |
+| Rahmen/Eingaben | `--border`, `--input`, `--ring`, `--sidebar-border`, `--sidebar-ring` |
+| Buttons/Komponenten | `--primary`/`--primary-foreground` (Primary-Buttons), `--secondary`/`--secondary-foreground`, `--accent`/`--accent-foreground`, `--destructive`, `--radius` (+ abgeleitete `--radius-sm/md/lg/xl/2xl/3xl/4xl`), `--bubble-radius`, `--panel-radius` |
+| Typografie | `--font-sans: var(--font-inter)`, `--font-display`/`--font-heading: var(--font-outfit)`, `--font-mono: var(--font-jetbrains-mono)`; Größen/Zeilenhöhen in `.chat-markdown` (h1–h4 mit `--font-outfit`, `line-height 1.65`) |
+| Elevationen | `--elevation-surface`, `--elevation-raised`, `--elevation-overlay` (+ Shadow-Skalen-Remapping auf `--shadow-2xs`…`--shadow-2xl`) |
+| Sidebar | `--sidebar`, `--sidebar-foreground`, `--sidebar-primary(-foreground)`, `--sidebar-accent(-foreground)`, `--sidebar-border`, `--sidebar-ring` |
+| Code-Highlighting | `--hl-comment`, `--hl-keyword`, `--hl-string`, `--hl-number`, `--hl-title`, `--hl-attr`, `--hl-literal`, `--hl-meta` (`.hljs-*`-Klassen gemappt) |
+| Scrollbars | `--scrollbar-size`, `--scrollbar-thumb`, `--scrollbar-thumb-hover` |
+
+**HTML-Attribute und CSS-Klassen [V]:**
+
+- `<html data-skin="<id>">` — Skin (gesezt vom Pre-Paint-Boot-Skript in
+  `app/layout.tsx` und zur Laufzeit von `setSkin()`).
+- `<html class="dark">` — Dark-Modus (next-themes, `attribute="class"`).
+- `<html data-motion="off|on">` — Animations-Schalter (Spiegel von
+  `settings.display.animations`, Mirror-Key `lc:motion`; `globals.css`-Varianten
+  `motion-reduce`/`motion-safe` respektieren `:root[data-motion="off"]` und
+  `prefers-reduced-motion`).
+- `<html lang="…">` — Locale (Startwert `fr`, hydratisiert von `hydrateLocale`).
+- `<html data-embed="1">`, `data-dragging` — Embed-/Drag-Zustände (for this project
+  irrelevant, existiert).
+- Fehlerhaftes/fehlendes `data-skin` rendert flat (failure-safe).
+
+**Zusammenspiel Skin × Theme [V]:** Skin steuert die helle Token-Basis und die
+`html[data-skin]`-Deltas; `.dark` auf derselben Wurzel liefert die Dark-Basis
+(`.dark`-Block in globals.css) bzw. die skin-spezifischen Dark-Deltas
+(`html[data-skin="warm"].dark` usw.). Beide Achsen sind unabhängig: 6 Skins ×
+(hell/dark) + `system` (next-themes resolved über `prefers-color-scheme`).
+
+**Laufzeit-Wechsel [V]:** `setSkin(skin)` (`lib/stores/settings.ts:93`):
+`updateSettings({skin})` + `document.documentElement.dataset.skin = skin` +
+Persistenz in `lc:skin` — sofortiger reinattributbasierter Restyle, kein Reload.
+Theme-Wechsel: next-themes toggelt die `.dark`-Klasse (`disableTransitionOnChange`;
+`::view-transition-group(root)` mit 200 ms in globals.css). Motion-Wechsel:
+`MotionPreference` (providers.tsx) setzt `data-motion` + `lc:motion`.
+
+**Schriften und Lizenzen [V] (Lizenz-Fakten aus Paket-Bekanntchaft markiert [A]):**
+
+- `app/layout.tsx` lädt über `next/font/google`: **Inter** (`--font-inter`),
+  **Outfit** (`--font-outfit`), **JetBrains Mono** (`--font-jetbrains-mono`),
+  subsets latin. next/font self-hostet die Fonts zur Build-Zeit (keine Runtime-
+  Abhängigkeit von Google-Servern); die woff2-Dateien liegen im Export unter
+  `out/_next/static/media/*.woff2` (8+ Dateien, gehashte Namen).
+- Lizenzen (allgemein bekannt, nicht im Repo verifiziert) [A]: Inter, Outfit und
+  JetBrains Mono stehen unter der SIL Open Font License 1.1 — Weitergabe und
+  Selbsthosting sind erlaubt; die HyoAI-Gesamtlizenz ist Apache-2.0 (`frontend/LICENSE`,
+  `NOTICE`).
+- Es gibt keine weiteren Font-Dateien im Repo (`frontend/public/` enthält nur
+  `config.example.json`).
+
+**Direkte Wiederverwendung / Extraktion [V]:**
+
+- Die Token-Blöcke (`:root`, `.dark`, `html[data-skin=*]`) sind in
+  `globals.css` und `app/appearance/*.css` **reines CSS** (ohne Tailwind-Syntax in
+  diesen Blöcken) und können beim Website-Build maschinell extrahiert werden.
+- Der kompilierte CSS-Output liegt im Export unter
+  `out/_next/static/chunks/*.css` (2 Dateien, gehashte Namen) — enthalten samt
+  Tailwind-Utilities; für eine Vanilla-Websitezu groß und build-fragil (Hashes).
+- **Empfehlung [E]:** Extraktion der Token-Blöcke aus den Quelldateien
+  (stabile Selektoren, keine Hashes) + Kopieren der woff2-Fonts mit stabilen
+  Zielnamen + Kopieren des Logos (`frontend/app/icon.svg`, wird als `out/icon.svg`
+  exportiert). Automatisiert im Website-Build (Task 17.1), damit bei HyoAI-Releases
+  nichts manuell nachgezogen werden muss. Keine manuell gepflegte Farbpalette,
+  keine neuen Runtime-Abhängigkeiten.
+
+### 2.4 Browser-Einstellungen: LocalStorage und Seed-Logik
+
+**Key-Layout [V]** (`frontend/types/storage.ts`, zentral, alle Präfix `lc:`):
+
+| Key | Inhalt |writer |
+|---|---|---|
+| `lc:meta` | `{schemaVersion}` (Migrationen) | App |
+| `lc:locale` | Locale-String (`en`/`fr`/`de`) | App, Seed |
+| `lc:skin` | Skin-ID | App (`setSkin`), Seed |
+| `lc:motion` | `"on"`/`"off"` (Animations-Mirror) | App (`MotionPreference`) |
+| `lc:settings` | `AppSettings`-Objekt (systemPrompt, sendOnEnter, thinking, effort, skin, sampling, penalties, display{chatWidth, animations, …}, chunking, compaction, availability, tools.policies …) | App, Seed |
+| `lc:models` | `{activeEntryId, chosenModels}` | App |
+| `lc:config` | **differenzielle Override-Config** gegen die ausgelieferte `config.json` — hier landet u. a. der vom Owner im UI eingetragene **API-Key** (`models[].apiKey`) | App (`saveConfigOverride`/`pruneStaleOverride`) |
+| `lc:compare` | Side-by-Side-Layout | App |
+| `lc:notice` | Notice-Dismissals | App |
+| `lc:convs`, `lc:conv:<id>` | Conversations-Index und -Daten (localStorage only) | App |
+| `lc:projects` | Projekte | App |
+| `theme` | next-themes-Wert (`light`/`dark`/`system`) — Key ohne `lc:`-Präfix (next-themes-Default) | App (ThemeProvider), Seed |
+| `lc:buddy-version` | Seed-Generierung (`seedVersion` der letzten Deployment-Seed) | Seed-Skript |
+| `lc:buddy-prompt` | Marker: deployter systemPrompt oder `"manual"` | Seed-Skript |
+| `lc:buddy-tools` | Marker: deployte Tool-Policies (JSON) | Seed-Skript |
+| `lc:buddy-settings` | Marker: deployte Sampling-/Penalty-Werte (JSON) | Seed-Skript |
+
+**Seed-Logik [V]** (`proxy/hyoai-serve.py` Zeilen ~513–710, portiert nach
+`staging/serve-staging.py` Zeilen ~100–400; Doku in
+`docs/deployment/config-management.md` Abschnitt 4):
+
+- Der Server liest `systemPrompt`, `uiDefaults` und `seedVersion` aus der
+  Konfigurationsdatei (mtime-Cache) und injiziert bei **jeder** `.html`-Antwort ein
+  Inline-Skript ganz in `<head>` (vor dem Pre-Paint-Skript der App).
+- Payload: `skin`, `lang`, `theme`, `prompt`, `toolPolicies`, `seedSettings`
+  (Sampling/Penalties), `version` (seedVersion), `settings`-Patch
+  (`display.chatWidth`), `enforce`.
+- `enforce`: `"enforce": raw.get("enforce") is not False` — **Default true**, nur
+  explizites `"enforce": false` in `uiDefaults` schaltet es ab. Die aktive Konfiguration
+  (Basis + Staging-Overrides) setzt `enforce: false`.
+- **FORCE-Mechanismus:** `vnow` = config-`seedVersion`, `vwas` = gespeicherte
+  `lc:buddy-version`; `FORCE = (vnow !== null && vwas !== null && vwas !== vnow)`.
+  Ein Seed-Version-Bump ist ein explizites Deployment und überstimmt auch
+  `enforce: false`. Am Ende wird `lc:buddy-version := vnow` geschrieben (wenn
+  `vnow !== null`).
+- Seed-Verhalten bei `enforce: false` (ohne FORCE): es werden nur **fehlende** Werte
+  gesetzt (`lc:skin`, `lc:locale`, `theme` nur wenn Key abwesend); vorhandene
+  Nutzer-Werte bleiben. `lc:settings`-Merge analog (nur fehlende Felder).
+- systemPrompt-Seed mit Marker `lc:buddy-prompt`: wird der Prompt im UI von Hand
+  geändert (`"manual"`), behält der Browser ihn; einFORCE überschreibt alles;
+  sonst wird nur geseet, was nie angefasst wurde oder dem letzten deployten Wert
+  entspricht. Tool-Policies (`lc:buddy-tools`) und Sampling/Penalties
+  (`lc:buddy-settings`) folgen demselben Marker-Muster (deployter Wert vs.
+  manuell geändert).
+- Das Seed-Skript ist try/catch-gekapselt (Storage deaktiviert → No-op) und
+  schreibt keine Keys, die es nicht selbst definiert.
+
+**Prioritätsordnung effektiver Einstellungen [V] (Ableitung aus Boot + Hydratation):**
+
+1. Pre-Paint (`app/layout.tsx` bootScript): `lc:skin` → `data-skin` (validiert gegen
+   `SKIN_IDS`, sonst Default `soft`); `lc:motion === "off"` → `data-motion="off"`;
+   Embed-Modus (`?embed&skin=&lang=&theme=`) setzt Attribute aus der URL.
+2. Mount: `hydrateLocale` → `resolveLocale(gespeichertes lc:locale, navigator.language)`
+   (`lib/stores/locale.ts:37`): gespeichert > Browser-Präfix > `"en"`
+   (`UNSUPPORTED_BROWSER_LOCALE`, Zeile 10). Da das Seed-Skript vor der Hydratation
+   `lc:locale` setzt (wenn abwesend), gewinnt auf geseadeten Deployments
+   `uiDefaults.lang` ("de") gegen den Browser.
+3. Theme: next-themes (`defaultTheme="system"`, `enableSystem`, Key `theme`);
+   Seed setzt `theme` nur wenn abwesend.
+4. Settings (`lc:settings`): App-Hydration (`hydrateSettings`) liest das Objekt;
+   Seeds füllen nur Fehlendes (ohne FORCE).
+
+**API-Keys [V]:** Keys stecken **nicht** in `config.json` (hyoai-serve-Doku: "never
+hands out a key, not even inside config.json") und nicht in `lc:models`
+(`PersistedModelSelection` führt nur `activeEntryId`/`chosenModels`). Der vom Owner
+eingegebene Key wird als Differenz-Override in `lc:config` persistiert
+(`saveConfigOverride` → `diffConfig` → `setConfigOverride`; `pruneStaleOverride`
+räumt weg, was die Datei jetzt ebenfalls sagt) und von `lib/api/request.ts:42` als
+`Authorization: Bearer` verwendet. **Folge für die Zugangserkennung:** ein
+"eingerichteter Zugang" ist per Browser an `lc:config` mit nicht-leerm
+`models[].apiKey` erkennbar — rein lokal, ohne Netzwerk. Diese Erkennung darf nur
+als Existenz-/Nichtleer-Test erfolgen; der Wert selbst wird nie gelesen, geloggt
+oder ausgegeben.
+
+**Verfügbarkeit bei inferenz-erreichbaren Problemen [V]:** Keys und Einstellungen
+leben im localStorage; eine nicht erreichbare Inferenz-API löscht sie nicht.
+`initModels` setzt bei Config-Fehler nur `configStatus: "error"` — persistierte
+Werte bleiben. (Für die Einstieglogik relevant: Zugangserkennung darf nie an einen
+erfolgreichen Netzwerk-Call gekoppelt sein.)
+
+### 2.5 Routing und Einstieg
+
+**Tatsächliches Routing [V]:**
+
+- HyoAI ist eine Single-Page-App: `app/page.tsx` (+ `layout.tsx`, `not-found.tsx`,
+  `providers.tsx`). Interne Tiefebenen laufen über **Query-Parameter**, nicht über
+  Pfade (`lib/url.ts`: `CHAT_PARAM`, `COMPARE_PARAM`, `SETTINGS_PARAM`;
+  `openSettingsFromUrl`, `getChatIdFromUrl`, `getCompareFromUrl`). Ein Reload ist
+  daher serverseitig nur als Auslieferung von `index.html` definiert.
+- `trailingSlash: true` im Export: jede Route liegt als `<route>/index.html` vor
+  (`out/index.html`, `out/404/index.html` + `out/404.html`). Beide Server haben den
+  entsprechenden Fallback (`serve-staging._send_static`, `hyoai-serve._resolve`).
+- **Konfiguration wird relativ geladen** (`frontend/lib/config/config.ts:431`:
+  `fetch("config.json", { cache: "no-store" })`): von `https://host/` → `/config.json`;
+  von `https://host/chat/` → `/chat/config.json`. Das ist die zentrale Randbedingung
+  für jede Routing-Variante mit Unterpfad.
+- LocalStorage ist origin-gebunden: Unterpfade ändern nichts an `lc:*`-Inhalten
+  (bestehende Chats, Keys, Einstellungen bleiben bei jedem Pfadschema erhalten).
+- Mikrofon-Integration: das Mic-Tag wird serverseitig in **jede** `.html` injiziert
+  (`_seed_html`/`_static`); `mic.js` verankert sich am Chat-Composer
+  (`proxy/mic/mic.js`, "Anchored to the LEFT of the composer"). Auf Seiten ohne
+  Composer wird es erwartungsgemäß ein No-op sein [A] — in 17.3/17.8 zu verifizieren.
+- Monitoring: `monitoring/staging-monitor.py`-Check `webui` (alle 60 s):
+  `GET /`, erwartet 200 + stabilen `<title>AI-Buddy</title>` [V]. Der Produktionsmonitor
+  prüft `https://ai.kombrink.page/` mit den Checks `api`/`https`/`ui` analogous
+  [A] (die genauen Expectations des Produktionsmonitors wurden nicht einzeln
+  verifiziert; für 17.8 nachzusehen). `healthz` ist ein servereigener
+  Endpoint (unabhängig vom Site-Inhalt).
+
+**Zielverhalten (Auftrag):** Erstbesucher → Landingpage; Browser mit eingerichtetem
+Zugang → direkt HyoAI; About/Testen/Statistik unabhängig direkt aufrufbar;
+nicht erreichbare Inferenz-API darf keinen lokal eingerichteten Zugang kosten.
+
+### 2.6 Vorhandene Injektionsmechanismen (Wiederverwendungsbasis)
+
+[V] Es gibt ein etabliertes, dreifach genutztes Muster "Server injiziert Skripte in
+`<head>` derAntwort-HTML":
+
+1. **Seed-Skript** (`ui_defaults` + `inject_defaults`, beide Server) — schreibt
+   Browser-Defaults in localStorage, vor dem App-Pre-Paint-Skript.
+2. **Mic-Tag** (`<script src="/mic/mic.js" defer data-asr="…" data-max-seconds="N">`)
+   — `mic.js` besitzt sein eigenes DOM und berührt den React-Baum nur über den
+   nativen Value-Setter + input event ("React-safe").
+3. **ImgGen-/ImgView-Tag** (`proxy/imgview/imgview.js`, Produktion) — Lightbox für
+   `/img/...`-Links; Kommentar im Quellcode: "proxy-injected, no hyoai changes …
+   The script owns its own DOM only and never touches the React tree." Locale-Strings
+   aus `strings.de.json` neben dem Skript, Englisch als Fallback.
+
+Alle drei sind additiv, reversibel (Flag/Tag entfernen) und berühren den HyoAI-Build
+nie. Dieses Muster ist die naive Extendierbarkeit für Gate-Skript (Einstieg) und
+Navigationsoverlay.
+
+---
+
+## 3. Zielarchitektur (Empfehlung)
+
+### 3.1 Routing-Entscheidung
+
+**Variantenvergleich** (Auswirkungen gemäß Auftragsliste; [V] = am Quellcode belegt):
+
+| Kriterium | A: HyoAI unter `/`, Gate + Landing unter `/start/` | B: Landing unter `/`, HyoAI unter `/chat/` | C: HyoAI unter `/`, nur Links (ohne Gate) |
+|---|---|---|---|
+| HyoAI-Build | unverändert (kein `BASE_PATH`) [V] | **pro Release** `BASE_PATH=/chat`-Build nötig (next.config unterstützt es via env) [V] | unverändert |
+| Asset-Pfade | unverändert (`/_next/…`) [V] | unter `/chat/_next/…` via BASE_PATH [V] | unverändert |
+| `config.json` | eine Quelle: `/config.json` (Spezialroute) [V] | **Doppelquelle:** `/chat/` holt relativ `/chat/config.json` [V] — Symlink/Kopie nötig (Drift-Risiko) oder Trailing-Slash-Kopf (fragil) | eine Quelle |
+| Reloads/Deep-Links | `/` + Query-Params wie bisher [V] | `/chat/` + Query-Params; `/chat` ohne Slash funktioniert (Verzeichnis-Fallback), aber inkonsistente Config-Auflösung [V/A] | wie bisher |
+| Browser-Historie | `/` ↔ `/start/` volle Seitenladungen, Back/Forward normal [E] | wie A, plus Migration `/`→`/chat/` (Bookmarks) [E] | nur Website-Unterpfade |
+| LocalStorage/existing Chats | origin-identisch, unverändert [V] | origin-identisch, unverändert [V] | unverändert |
+| Mic-/Seed-Injektion | Seed+Mic-Tag auf `/` (HyoAI) und auf `/start/*.html` (Website) — auf Website-Seiten erwartungsgemäß No-op [A] | wie A (Landing unter `/` gesedet, HyoAI unter `/chat/`) | wie A |
+| Monitoring `webui` | `GET /` bleibt HyoAI (`<title>AI-Buddy</title>`) ✓ unverändert [V] | `GET /` = Landing → Titel muss "AI-Buddy" sein (machbar) oder Monitor-Config in 17.8 anpassen [V/A] | unverändert |
+| Server-Code-Änderung | **kleine Gate-Injektion** in `serve-staging.py` + `hyoai-serve.py` (path-gescoped auf `/`, wie mic-Tag) [E] | **keine** Server-Code-Änderung (generische Static-Serving deckt es ab) [V] | keine |
+| Erstbesucher-Verhalten | erfüllt (Gate redirected nach `/start/`) [E] | erfüllt (Landing ist `/`) [E] | **erfüllt nur teilweise** (kein automatischer Einstieg) |
+| Einstieg-Logik (17.7) | eigenständiges Gate-Skript (lokal-only-Check) [E] | in der Landing selbst (kein Gate nötig) [E] | entfällt |
+| Produktions-Risiko | HyoAI-Byte-identisch, Gate fail-open [E] | URL-Migration + Build-Pfad-Änderung [E] | minimal |
+
+**Empfehlung: Variante A** [E]. Begründung:
+
+1. Der HyoAI-Build/Deployment-Pfad bleibt **byte-identisch** (kein `BASE_PATH` pro
+   Release, keine Konfig-Duplizierung, keine URL-Migration) — das ist der größte
+   Pflege- und Risikofaktor über die Lebensdauer des Prototyps.
+2. `config.json` bleibt eine Quelle (`/config.json`); keine Drift zwischen
+   Spezialroute und Statikkopie.
+3. Das Gate ist eine kleine, fail-open skriptgestützte Erweiterung des **bewährten**
+   Injektionsmusters (Seed/Mic/ImgView) — beidseitig (Staging und später Produktion)
+   reversibel per Flag.
+4. Monitoring (`webui`-Check auf `/`, `healthz`) und bestehende Bookmarks/Chats
+   bleiben unverändert.
+5. Die Zielvorgaben "Erstbesucher → Landingpage" und "Zugang eingerichtet → direkt
+   HyoAI" werden exakt erfüllt (C nur teilweise).
+
+**Variante B** bleibt als dokumentierte Alternative zulässig, wenn serverseitige
+Injektion komplett vermieden werden soll; dann sind Pflichtauflagen:
+`BASE_PATH=/chat`-Build pro Release, `config.json` per Symlink unter
+`hyoai_dir/chat/config.json` (oder konsistente No-Trailing-Slash-Nutzung),
+Landing-Titel "AI-Buddy" für den Monitor, Verifikation der Mic-/Seed-Injektion auf
+der Landing.
+
+**Variante C** (HyoAI unangetastet, Website nur per Link/Overlay erreichbar) ist der
+minimal-invasive Fallback, erfüllt die Erstbesucher-Vorgabe aber nur indirekt; sie
+wird nur empfohlen, falls das Gate-Skript aus Datenschutz-/Trägheitsgründen
+abgelehnt wird.
+
+**Gate-Design (Variante A, Entwurf [E]):**
+
+- Ort: Injektion ganz vorne in `<head>` der `/`-Antwort (vor dem Seed-Skript),
+  gescoped auf `path == "/"` (nicht 404, nicht Unterpfade).
+- Logik (Vanilla-JS, fail-open):
+  1. `localStorage`-Zugriff in try/catch (Storage deaktiviert → **kein** Redirect,
+     HyoAI erscheint; Zugangserkennung ist Navigationslogic, nie Sicherheitsgrenze).
+  2. Zugangssignal = `lc:config` existiert und enthält für mindestens ein
+     Modell-Entry einen nicht-leeren `apiKey` (Existenz-Test, **keine** Wertausgabe,
+     **kein** Logging, **kein** Schreiben).
+  3. Signal vorhanden → nichts tun (direkt in HyoAI).
+  4. Kein Signal → `location.replace("/start/")` (einmalig, kein Back-Loop;
+     `/start/` redirected nie zurück).
+  5. Netzwerk ist für die Entscheidung irrelevant (inferenz-erreichbarkeit ändert
+     nichts am Zugang; keine Fetch-Kopplung).
+- Skript wird vom Website-Build erzeugt (`website/dist/assets/gate.js`) und über
+  den bestehenden Injektionsweg ausgeliefert (neues optionales Flag/Tag, analog zum
+  Mic-Tag; Implementierung in 17.7).
+
+### 3.2 Verzeichnisstruktur (Website)
+
+[V]-Konventionen des Repos (Python-Stdlib-Skripte unter `scripts/`, Diffs unter
+`docs/`, gitignored Build-Artefakte) werden fortgeschrieben:
+
+```
+website/
+  build.py                  # Python-3-Standardsbibliothek: Theme-Extraktion,
+                            # Font- und Logo-Kopie, Seitenassemblage, Validierung
+  src/
+    pages/                  # quellen: index.html (Landing), about.html,
+                            # testen.html, statistik.html, registrierung.html
+    partials/               # gemeinsames Chrome: header.html, footer.html, nav.html
+    assets/
+      site.css              # seitenspezifisches CSS, ausschließlich über Theme-Tokens
+      boot.js               # Theme-/Locale-Übernahme (read-only localStorage)
+      nav.js                # Navigationsoverlay (Web Component, Shadow DOM)
+      gate.js               # Einstiegsgate (von build.py aus Template erzeugt)
+      i18n/de.json          # Übersulationskataloge (deprimär, en Fallback)
+      i18n/en.json
+    data/
+      stats.json            # Mock: Nutzung / Inferenz / Infrastruktur
+      registration.json     # Mock für den Registrierungs-Stub
+  dist/                     # erzeugt, gitignored (analog frontend/out)
+```
+
+- Deployment (17.8, nur Staging): `dist/`-Inhalte unter
+  diphda`~/ai-buddy-staging/hyoai/` in reservierte Subpfade
+  (`start/`, `about/`, `testen/`, `statistik/`, `registrierung/`, `assets/`) —
+  generisches Static-Serving deckt das ab (keine Server-Route nötig); das Gate-Tag
+  ist die einzige Server-Code-Änderung (17.7).
+- Slugs: `/start/` (Landing/Einstieg), `/about/`, `/testen/`, `/statistik/`,
+  `/registrierung/` — deutsche Pfadnamen passend zur Produkt-Sprache [E];
+  endgültige Slug-Vereinbarung ist eine offene Frage (Abschnitt 5).
+
+### 3.3 Build-Konzept
+
+- **Keine neuen Abhängigkeiten** [E]: `website/build.py` nutzt ausschließlich
+  Python-3-Standardsbibliothek (json, re, pathlib, shutil, hashlib) — Repo-Konvention
+  (`scripts/config-deploy.py`, `scripts/make-stub-png.py`).
+- Schritte (Reihenfolge [E]):
+  1. **Theme-Extraktion:** `:root`-, `.dark `-Block aus `frontend/app/globals.css`
+     und alle `html[data-skin="…"]`-/`html[data-skin="…"].dark`-Blöcke aus
+     `frontend/app/appearance/*.css` nach `website/dist/assets/theme.css`
+     (kommentarerhaltend, Reihenfolge wie in globals.css: Basis → Skins).
+     Validierung: alle 6 Skin-IDs vorhanden, `--background` in jedem Block.
+  2. **Fonts:** woff2-Dateien aus dem aktuellen HyoAI-Export
+     (`frontend/out/_next/static/media/`) nach `dist/assets/fonts/` mit stabilen
+     Namen (`inter-latin-*.woff2`, `outfit-latin-*.woff2`,
+     `jetbrains-mono-latin-*.woff2`) + generierte `fonts.css` mit `@font-face`
+     (`font-display: swap`). Wenn kein frischer Export vorhanden: Build bricht ab
+     (keine veralteten Fonts) [E].
+  3. **Logo:** `frontend/app/icon.svg` → `dist/assets/logo.svg` (+ `apple-icon.png`,
+     `favicon.ico` aus `frontend/app/`).
+  4. **Assemblage:** je Seite `partials/` (header/footer/nav) in `pages/`-Template
+     einsetzen, `site.css` + `theme.css` + `fonts.css` verlinken, `boot.js` (vor
+     Paint) und `nav.js` (defer) einbinden, Mock-Daten nach `dist/data/` kopieren.
+  5. **Validierung:** keine Secret-Patterns (gleiche Scans wie bei den Config-Files),
+     alle internen Links auflösbar, `theme.css`-Vollständigkeit, HTML-Grundstruktur.
+- `dist/` ist gitignored (analog `frontend/out`); Deployment per rsync (17.8).
+- BeiHyoAI-Release: `npm run build` (frontend) + `python3 website/build.py` —
+  beidemale deterministisch, keine manuellen Palette-Kopien.
+
+### 3.4 Theme-Bridge (Task 17.1)
+
+- `theme.css` (extrahiert) definiert dieselben Token auf denselben Selektoren wie
+  in HyoAI: Website-HTML bekommt **dasselbe** Attribut-Muster
+  (`data-skin`, `.dark`, `data-motion`, `lang`) via `boot.js` [E]:
+  1. `lc:skin` lesen, gegen die aus `theme.css`/Build bekannten Skin-IDs validieren
+     (Liste beim Build aus `types/settings.ts`/`globals.css` ableiten, nicht
+     hardcoden pflegen — Extraktion erzeugt sie mit), sonst Fallback.
+  2. `theme`-Key lesen (`light`/`dark`/`system`); `system` → `matchMedia` auflösen;
+     `.dark`-Klasse setzen.
+  3. `lc:locale` → `lang`; `lc:motion === "off"` → `data-motion="off"`.
+  4. Alles in try/catch; bei Storage-Deaktivierung oder fehlenden/Wert-Constraints →
+     Fallback-Kette aus 3.5.
+- Cross-Tab-Sync (optional, [E]): `window.addEventListener("storage", …)` — wenn ein
+  anderer Tab den Skin in HyoAI wechselt, übernimmt die Website das neue Attribut
+  ohne Reload. Nur lesen, nie schreiben.
+- Die Website **bindet kein Seed-Skript ein** und wird vom Server nur mit `nav.js`
+  (Overlay) bzw. `boot.js` ausgeliefert — ein Besuch der Website löst **nie** einen
+  HyoAI-Seed aus [V-Begründung: Seed-Injektion passiert nur in den `.html`-Antworten
+  von HyoAI-Pfaden; Website-Seiten sind eigene Dateien].
+- Akzente für die Website aus den Tokens: `--primary` (Links/Buttons),
+  `--muted-foreground` (Sekundärtext), `--border`, `--card`/`--popover` (Flächen),
+  `--elevation-*` (Schatten), Radien über `--radius-*` [E].
+
+### 3.5 LocalStorage-Integrationskonzept (read-only)
+
+**Effektive-Wert-Kette je Einstellung [E]** (Spiegel der in 2.4 verifizierten
+HyoAI-Prioritäten, damit Website und Chat visuell/sprachlich konsistent sind):
+
+| Einstellung | Priorität 1 | Priorität 2 | Priorität 3 | Priorität 4 |
+|---|---|---|---|---|
+| Skin | `lc:skin` (validiert ∈ Skin-IDs) | `uiDefaults.skin` aus `/config.json` (absoluter Fetch) | `"soft"` (HyoAI-Default) | — |
+| Locale | `lc:locale` (validiert ∈ {en,fr,de}) | `uiDefaults.lang` | `navigator.language`-Präfix | `"en"` |
+| Theme | `theme`-Key (light/dark/system) | `uiDefaults.theme` | `"system"` | — |
+| Motion | `lc:motion` | — | `"on"` | — |
+
+**Regeln [E]:**
+
+- **Nie schreiben:** kein `lc:*`-, kein `theme`-Key wird von der Website geschrieben
+  (sonst würden HyoAI-Hydration und Seed-Logik verändert; insbesondere
+  `lc:buddy-version` nie schreiben — das würde künftige FORCE-Seeds unterdrücken).
+- **Validierung:** jeder Wert gegen bekannte ID-Mengen; ungültig → nächste Stufe.
+- **Fehlende/veraltete Werte:** fehlender Key → Fallback-Kette; `lc:buddy-version`
+  ist informationsgelöst (zeigt nur, ob ein Seed aktuell ist) und wird nie gedeutet
+  als "Zugang eingerichtet".
+- **Storage deaktiviert:** jeder Zugriff in try/catch; bei Exception → Fallback-Kette
+  ohne localStorage (entspricht dem try/catch des Seed-Skripts).
+- **Config nicht erreichbar:** `uiDefaults`-Stufe entfällt → navigator- bzw. Web-Native-
+  Fallbacks; die Seite bleibt funktionsfähig. **Nie** annehmen "kein Zugang" aus
+  einem Netzwerkfehler (nur aus dem lokalen Zugangssignal nach 3.1).
+- **Datenschutz:** `lc:config` (enthält API-Keys) wird **nur** im Gate als
+  Existenz-/Nichtleer-Test geprüft; Werte werden nicht extrahiert, geloggt,
+  ausgegeben oder in Git committet. Keine vollständigen localStorage-Inhalte in
+  Ausgaben (Auftragsvorgabe).
+- `lc:settings` wird von der Website nicht ausgewertet (Prompt/Sampling sind für die
+  Website ohne Bedeutung); falls visuelle Details gebraucht werden, nur
+  `display.chatWidth`-artige Anzeigeprioritäten — nicht Teil des Stubs [E].
+
+### 3.6 Navigationsoverlay (Task 17.6)
+
+**Form [E]:** eigenständige Web Component `<aibuddy-nav>` mit **Shadow DOM**:
+
+- Shadow DOM isoliert vom HyoAI-Tailwind (keine Klassenkollisionen) und vom
+  Seiten-CSS der Website; CSS-Custom-Properties **vererben** durch die Shadow-Grenze
+  (`var(--background)` etc. funktionieren im Shadow-Root, sobald `theme.css` im
+  Dokument definiert ist) → volle Theme-Übernahme ohne Dopplung.
+- Auslieferung: auf Website-Seiten direkt eingebunden; in HyoAI-Seiten über das
+  bestehende Injektionsmuster (Script-Tag wie mic/imgview) — "Wiederverwendung
+  vorhandener HTML-Injektionsmechanismen" [V-Basis].
+
+**Verhalten [E]:**
+
+- Position: dezente Leiste am rechten Bildschirmrand, vertikal mittigt (vermeidet
+  Composer unten-mitte, Sonner-Toasts unten-rechts, Sidebar links — Positionen in
+  2.3/2.6 verifiziert).
+- Sichtbarkeit: Ruhezustand = 8–12 px-Tab am Rand; reveal bei Mausbewegung nahe dem
+  Rand, Hover/Focus, oder Scroll-Richtung zum Rand; Auto-Hide nach ~2,5 s Inaktivität.
+- Touch: Tap-Zone am Rand + Swipe-from-edge; Tastatur: Tab-focusbarer Button,
+  Enter/Space öffnet, Escape schließt, Pfeiltasten innerhalb des Panels.
+- Keine Überlagerung wichtiger Bedienelemente: Panel kragt max. ~40 px ein, hat
+  `pointer-events` nur auf sich selbst, und **verbirgt sich automatisch, wenn ein
+  modaler Dialog offen ist** (Erkennung über `[role="dialog"]`, `[aria-modal="true"]`
+  oder radix-Overlay-Attribute `[data-slot$="-overlay"]` — in HyoAI sind es die
+  z-50-Overlays von SettingsDialog, ModelInfoDialog, SystemMessageDialog,
+  alert-dialog, sheet, select, tooltip [V]).
+- Keine Unterbrechung laufender Generierungen: Informationsansichten werden **in HyoAI
+  im neuen Tab** geöffnet (`target="_blank"`, `rel="noopener"`) — ein voller
+  Seitenwechsel würde laufende SSE-Ströme kappen; auf Website-Seiten (keine
+  Generierungen) normale Navigation [E].
+- Bewegung: respektiert `data-motion="off"` und `prefers-reduced-motion`
+  (kein Slide/Fade, nur Sichtbarkeitswechsel) — Muster aus globals.css.
+- Inhalt: Links auf Landing (`/start/`), About (`/about/`), Testen (`/testen/`),
+  Statistik (`/statistik/`), Registrierung (`/registrierung/`) + "Zu AI-Buddy"
+  (auf Website-Seiten: `/` bzw. `/chat/` je nach Routing-Entscheidung).
+
+### 3.7 Seiten, Mock-Daten, Übersetzungen
+
+**Seiten [E]** (Stand 17.0, Inhalt in 17.3–17.5):
+
+- `/start/` **Landingpage:** Produkt-Kurzbeschreibung (AI-Buddy = HyoAI-Chat auf
+  eigener Inferenz-Infrastruktur), Haupt-CTAs "Chat öffnen" (`/`) und "AI-Buddy
+  testen" (`/testen/`), dezente Feature-Liste, Footer mit About/Statistik/Registrierung.
+- `/about/` **About:** was AI-Buddy ist, Architektur-Kurzfassung (ohne sensible
+  Details — keine Hostnamen/Keys/Topology-Geheimnisse; dokumentierte
+  Deployment-Pfade bleiben in `docs/`), Lizenzhinweise (HyoAI Apache-2.0, Fonts OFL).
+- `/testen/` **Teste AI-Buddy:** Kurzanleitung (Key erhalten, Chat öffnen, Mic
+  nutzen), Link in den Chat; kein eigener API-Zugriff.
+- `/statistik/` **Statistik-Stub:** drei Bereiche **Nutzung**, **Inferenz**,
+  **Infrastruktur** — ausschließlich lokale Mock-Daten (`data/stats.json`), klar als
+  Mock gekennzeichnet; **keine** Metrik-Erfassung, kein Tracking, keine
+  Netzwerk-Endpoints (Auftragsvorgabe).
+- `/registrierung/` **Registrierungs-Stub:** Formular-UI (Feld-Validierung rein
+  clientseitig), Submit zeigt nur Mock-Bestätigung; **keine** E-Mail-Übertragung,
+  keine Datenbank, kein echter Versand (Auftragsvorgabe).
+
+**Gemeinsame Layouts/CSS/Logo/Übersetzungen [E]:**
+
+- Chrome (Header/Nav/Footer) als `partials/`, beim Build in jede Seite eingesetzt
+  (ein Pflegeort, kein manueller Duplikats-Drift).
+- `site.css` nutzt ausschließlich Theme-Tokens (keine eigenen Hex-Werte) — visuelle
+  Nahtlosigkeit zur HyoAI-Optik ist die Kern-Anforderung.
+- Logo: aus `frontend/app/icon.svg` extrahiert (3.3); Responsive/Favicon-Varianten
+  aus dem Export kopiert.
+- Übersetzungen: `assets/i18n/{de,en}.json`; de primär (Produkt-Sprache,
+  `uiDefaults.lang: "de"`), en als Fallback-Katalog; Beim Build in die Seiten
+  gerendert (statische Seiten, kein i18n-Runtime-Framework — "keine zusätzlichen
+  Frameworks ohne zwingenden technischen Grund").
+
+---
+
+## 4. Roadmap (Tasks 17.0–17.8)
+
+Reihenfolge wie im Auftrag vorgesehen; **keine Umstellung nötig**. Technische
+Abhängigkeiten [E]:
+
+| Task | Inhalt | hängt an | Abnahmekriterien (Kurzfassung) |
+|---|---|---|---|
+| 17.0 | Analyse + Architekturplanung (dieses Dokument) | — | Dokument committed auf develop; Ist-Zustand verifiziert; Routing-Entscheidung begründet |
+| 17.1 | Theme-Bridge: `website/build.py` extrahiert `theme.css` + Fonts + Logo | 17.0 | `theme.css` enthält `:root`, `.dark`, alle 6 Skin-Blöcke (Light+Dark); Fonts mit stabilen Namen ladend; visuelle Stichprobe gegen HyoAI-Seite identische Token |
+| 17.2 | Gemeinsames Seitenlayout + Logo (partials, site.css, boot.js) | 17.1 | alle Seiten teilen dasselbe Chrome; Theme-Attribute via boot.js gesetzt; responsiv; keine eigenen Hex-Farben in site.css |
+| 17.3 | Landingpage + About | 17.2 | Inhalte vollständig (de, en-Fallback); Theme-adaktiv; Mic-/Seed-Injektions-No-Op-Verifikation auf Website-Seiten dokumentiert |
+| 17.4 | Registrierungs-Stub | 17.2 | Formular rein clientseitig; Mock-Bestätigung; kein Network-Call, keine Persistenz; Stub-Kennzeichnung sichtbar |
+| 17.5 | Statistik-Stub (Nutzung/Inferenz/Infrastruktur) | 17.2 | alle drei Bereiche aus `stats.json` gerendert; Mock-Kennzeichnung; keine Erfassung/Endpoints |
+| 17.6 | Navigationsoverlay (`nav.js`, Web Component) | 17.1 (parallel zu 17.3–17.5 möglich) | Reveal/Auto-Hide, Touch+Keyboard, verbirgt sich unter modalen Dialogen, öffnet Infoseiten im neuen Tab (Generierung läuft weiter), Theme-Übernahme via Shadow-Var-Vererbung |
+| 17.7 | Einstieglogik: `gate.js` + Injektion in `serve-staging.py` (Staging) | 17.3 (Landing muss existieren), Routing-Entscheidung A | Erstbesucher → `/start/`; Zugang eingerichtet → `/`; kein Redirect-Loop; fail-open bei Storage-/Config-Fehlern; keine Writes auf HyoAI-Keys; Gateway-Autorisierung unverändert |
+| 17.8 | Staging-Deployment + Gesamtabnahme | alle | Backup + Watchdog-Muster (wie 15f.4); Smoke: alle Seiten, Overlay, Gate, HyoAI-Chat+SSE+STT unverändert, beide Monitore grün, Produktion unverändert; Rollback-Pfad dokumentiert |
+
+Hinweise:
+
+- 17.6 hat keine Seiten-Inhalte zur Voraussetzung und kann parallel zu 17.3–17.5
+  laufen, sobald 17.1 steht (Reihenfolge im Auftrag bleibt trotzdem gültig).
+- Produktions-Gate-Injektion (`hyoai-serve.py`) ist **nicht** Teil von 17.8 — sie
+  erfolgt erst in einem späteren Meilenstein mit expliziter Betreiber-Freigabe
+  (AGENTS-Regeln 1/2/7/12); 17.7/17.8 ändern nur Staging.
+- 17.4/17.5 erfassen keine echten Daten (Mock only) — daher keine
+  Datenschutz-/DSGVO-Auflagen über den Stub hinaus [E].
+
+---
+
+## 5. Risiken, offene Fragen, Upstream-Kompatibilität
+
+**Risiken [E]:**
+
+1. **Injektion auf Website-Seiten:** Seed-/Mic-/ImgGen-Tags werden von beiden Servern
+   auf **jede** `.html` injiziert — auch auf `/start/*.html` etc. Erwartung: No-op
+   (mic.js/imgview finden ihr Ziel-DOM nicht); in 17.3 zu verifizieren [A]. Falls
+   störend: Injektion pfad-scopen (kleine Server-Änderung wie das Gate).
+2. **Gate-Redirect-Schleife:** nur `/` wird gated, `/start/` redirected nie zurück;
+   `location.replace` verhindert Back-Fallen [E].
+3. **Theme-Drift bei HyoAI-Releases:** Token-Namen sind shadcn-Konvention, aber ein
+   Upstream-Release könnte Variablen umbenennen/entfernen → Extraktions-Validierung
+   in `build.py` bricht laut ab (keine stille Drift) [E].
+4. **oklch-Browser Support:** HyoAI nutzt oklch bereits produktiv; die Website erbt
+   dasselbe Anforderungsprofil ( moderne Browser) [V/A].
+5. **Monitor-Semantik:** unter Variante A unverändert; bei Wechsel zu B musste der
+   `webui`-Check (Titel/Pfad) in 17.8 angepasst werden [V].
+6. **Performance:** extrahierte `theme.css` ist klein (Token-Blöcke, keine
+   Tailwind-Utilities); Fonts mit `font-display: swap` [E].
+
+**Offene Fragen (für den Betreiber / 17.x) [E]:**
+
+1. Slug-Vereinbarung: `/start/` vs. `/landing/` vs. deutsch/englisch konsistent?
+2. Website-Locale-Strategie: de primär + en Fallback (Empfehlung) oder nur de?
+3. Zugangssignal endgültig bestätigen: `lc:config` mit nicht-leerm `models[].apiKey`
+   (Empfehlung) — oder breiter (z. B. `lc:models`-activeEntryId als approximativer
+   "hat die UI benutzt"-Signal)?
+4. Gate-Verhalten bei gemischten Signalen (z. B. `lc:config` vorhanden, Key leer
+   gelöscht): Redirect oder Ruhen lassen? (Empfehlung: Redirect, da kein gültiger
+   Zugang eingerichtet ist.)
+5. Soll die Landing den Chat per Embed-Modus (`?embed`, in HyoAI vorhanden [V])
+   einbetten oder nur verlinken? (Empfehlung Stubs: nur verlinken.)
+6. Mock-Daten-Gestalt der Statistik (Zahlenraum, Zeitraum, Einheiten) — für 17.5 zu
+   bestätigen.
+7. Produktions-Timing der Gate-Injektion (eigener Meilenstein nach 17.8-Abnahme).
+
+**Upstream-Kompatibilität [E]:**
+
+- `frontend/` ist ein Git-Subtree von `zenetys/hyoai` (Remote `hyoai-upstream`);
+  Releases = Subtree-Pull + Build. Die Website darf den HyoAI-Quellbaum **nie**
+  ändern (Auftragsgrenze); alle Integrationen laufen über Extraktion + Injektion.
+- Stabile Verträge, auf die die Website aufsetzt (bei Upstream-Updates zu
+  überwachen): `types/storage.ts` (Key-Layout), `types/settings.ts` (`SKIN_IDS`,
+  `DEFAULT_SETTINGS`), `app/globals.css` + `app/appearance/*.css` (Token-Blöcke),
+  `app/layout.tsx` (Pre-Paint-Muster), relative `fetch("config.json")`.
+- Lokale HyoAI-Mods bleiben über `config/patches/`
+  (`ai-buddy-title.patch`, `german-locale.patch`) + `make-hyoai-pr.sh` nachvollziehbar;
+  die Theme-Extraktion ist von diesen Patches unabhängig (sie arbeitet auf den
+  extrahierten Token-Blöcken).
+
+---
+
+## 6. Sicherheits- und Rollback-Konzept
+
+**Sicherheit [E]:**
+
+- **Keine Secrets** in Website, Dokumenten oder Git: Mock-Daten uniquement; das
+  Gate prüft `lc:config` nur auf Existenz/Nichtleerheit (kein Wertevergleich gegen
+  echte Keys, keine Digest-Bildung, keine Ausgaben); alle Existing-Secret-Scans
+  (64-hex, sk-Pattern, `abk_`, PRIVATE KEY) laufen als Validierungsschritt in
+  `website/build.py`.
+- **Gateway bleibt einzige Autorisierungsinstanz:** Einstiegserkennung ist reine
+  Navigationslogik; sie schützt nichts und gewährt nichts (AuthN/AuthZ unverändert
+  am Go-Gateway bzw. hyoai-serve Key-Gate) [V-Basis].
+- **Keine neuen Daemons/Polling/Adapter**, keine Netzwerkänderungen, keine
+  Firewall-/WireGuard-Berührung (Auftragsgrenzen + AGENTS-Regeln 5/6/10).
+- **Fail-open:** jede Gate-/boot.js-Ausnahme führt dazu, dass HyoAI bzw. die Website
+  ohne Redirect oder Overlay erscheint — nie in einen Aussperr-Zustand.
+- Website-Seiten werden wie HTML sonst auch mit `no-store` ausgeliefert (bestehende
+  Server-Logik), Assets unter `/_next/static/` bleiben immutable-gecacht [V].
+
+**Rollback [E]:**
+
+- Deployment ist **additiv**: Website-Dateien unter reservierte Subpfade + ein
+  optionales Gate-Tag. Rollback = Subpfade entfernen + Gate-Tag/Flag entfernen
+  (Server-Datei-Backup vor der Änderung, analog zum Watchdog-Muster aus Task 15f.4:
+  geschützte 0600-Backups, md5-Verifikation, Neustart nur des Staging-Prozesses über
+  das bestehende Watchdog-Skript).
+- HyoAI bleibt byte-identisch → Chat, SSE, STT, Monitoring sind von jedem Website-
+  Rollback unabhängig unverändert funktionsfähig.
+- `config.json` wird von der Website **nicht** verändert (nur gelesen); ein
+  Rollback berührt keine Key-Stores, kein Gateway, keine Firewall.
+- Staging-first (17.8); Produktion erst nach Abnahme + expliziter Betreiber-Freigabe
+  in einem eigenen Meilenstein (Blue-Green, wie bei vorherigen Infrastruktur-
+  änderungen dokumentiert).
+
+---
+
+## 7. Untersuchte Quellen (Task 17.0)
+
+**Quellcode (verifiziert, Auszug mit relevanten Stellen):**
+
+- `frontend/package.json`, `frontend/next.config.ts`, `frontend/app/layout.tsx`
+  (Pre-Paint-Boot, Fonts), `frontend/app/providers.tsx` (next-themes, i18n, motion),
+  `frontend/app/globals.css` (Token-Wiring, `:root`/`.dark`, Motion-Varianten,
+  Typography, Scrollbars), `frontend/app/appearance/warm.css` (Skin-Format; übrige
+  Skins analog), `frontend/types/storage.ts` (Key-Layout), `frontend/types/settings.ts`
+  (`SKIN_IDS`, `DEFAULT_SETTINGS`), `frontend/lib/stores/models.ts` (initModels,
+  `lc:config`-Override, `saveConfigOverride`/`pruneStaleOverride`),
+  `frontend/lib/config/config.ts` (relativer `fetch("config.json")`, Zod-Schema mit
+  `apiKey`), `frontend/lib/api/request.ts` (Bearer aus `endpoint.apiKey`),
+  `frontend/lib/stores/locale.ts` (`resolveLocale`, `UNSUPPORTED_BROWSER_LOCALE = "en"`),
+  `frontend/lib/stores/settings.ts` (`setSkin`), `frontend/lib/url.ts` (Query-Params),
+  `frontend/lib/boot.ts` (Boot-Sequenz), `frontend/components/ui/*` (z-50-Overlays),
+  `frontend/components/chat/dialogs/*`, `frontend/components/settings/*` (Dialog-Inventar).
+- `config/config.json`, `config/staging.overrides.json` (secret-scan clean),
+  `config/patches/`, `config/messages/de.json`, `config/i18n/de-cache.json`.
+- `staging/serve-staging.py` (`_send_static`, `_send_config`, `_seed_html`,
+  `inject_defaults`, `ui_defaults`, `system_prompt`, `read_generation`, Konstanten,
+  `_route`), `proxy/hyoai-serve.py` (Modul-Doku, `_static`, `_resolve`,
+  Seed-Skript-Generierung Zeilen ~590–710, `inject_defaults`, argparse),
+  `proxy/mic/mic.js`, `proxy/imgview/imgview.js`, `proxy/buddy-keys.py`,
+  `scripts/sync-to-gpu25.sh`, `scripts/config-deploy.py` (Doku/Flow),
+  `monitoring/staging-monitor.py` (webui-Check).
+- `docs/deployment/production-baseline.md`, `docs/deployment/staging.md`,
+  `docs/deployment/config-management.md`, `docs/deployment/staging-gateway-adapter.md`,
+  `docs/backlog/staging-followups.md`, `AGENTS.md`, `proxy/README.md`, `proxy/TODO.md`
+  (historisch), `frontend/README.md`, `frontend/CHANGELOG.md`.
+
+**Live-Verifikationen (read-only, keine Änderung):**
+
+- md5-Vergleich `index.html` (lokal/gpu25/diphda) — v1.9.1-Export identisch.
+- Verzeichnis-Inventur `~/hyoai/out` (gpu25) und `~/ai-buddy-staging/hyoai` (diphda).
+
+**Nicht untersucht (Außerhalb des Auftrags):** Gateway-Internas jenseits der
+Dokumentation, HyoAI-Upstream-Quellbaum auf gpu25 (`~/hyoai` @ 1.7.3, veraltet/
+ungebraucht laut Baseline), Bildgenerierungs-Backend, Proxmox/WoL/Gewell-Details.
