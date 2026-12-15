@@ -1220,3 +1220,102 @@ Auf Betreiber-Wunsch wird die gebaute Testseite statisch auf Uberspace
   der Umschaltung).
 - Hinweis: der Hub (`website/src/pages/index.html`) wurde im Build als
   `dist/index.html` ergänzt, damit die Domain eine Root-Seite hat.
+---
+
+## 10. Task 17.3: Landingpage, About und Contacts
+
+Stand: 2026-12-15, Branch `develop`. Umfang: erste öffentlichen Seiten des
+statischen Webauftritts (`/start/`, `/about/`, `/contacts/`), gemeinsame
+Seitennavigation, vollständige Sprachunterstützung Deutsch/Englisch/
+Französisch und die Review-Korrekturen R123/R124. Keine Navigationsoverlay-
+(17.6) und keine Einstiegserkennung (17.7); Task 17.4 nicht begonnen.
+
+### 10.1 Seitenstruktur
+
+| URL | Quelle | Inhalt |
+|---|---|---|
+| `/start/` | `website/src/pages/start.html` | Logo, Produktname, Lead-Text, drei Schwerpunkte (Interaktion, Datenschutz, unabhängige Infrastruktur), CTA „AI-Buddy testen" (erkennbar deaktiviert, perspektivisch `/try/`), dezenter About-Verweis |
+| `/about/` | `website/src/pages/about.html` | Motivation, Self-Hosting, Datenschutz, offene Technologien, Weiterentwicklung; verfügbare vs. geplante Funktionen strikt getrennt (Bildgenerierung nur als geplant); keine Infrastrukturdetails |
+| `/contacts/` | `website/src/pages/contacts.html` | Struktur für Kontakt und Impressum; Betreiberangaben ausdrücklich „noch nicht bereitgestellt"; finale rechtlichen Inhalte folgen separat durch den Betreiber |
+| `/` | `website/src/pages/index.html` | Bleibt der interne Hub; ergänzt um Links auf die drei neuen Seiten und die Demos |
+
+Der CTA ist ein `span` mit `ab-btn--disabled` und `aria-disabled="true"` —
+erkennbar deaktiviert und nicht fokussierbar, bis `/try/` existiert.
+
+### 10.2 Gemeinsame Navigation und Footer-Link
+
+- Neues Partial `website/src/partials/nav.html`: Logo-Marke (`/start/`) plus
+  die Links Start, Über AI-Buddy und Kontakt & Impressum; originabsolute
+  hrefs, damit die Navigation von allen (auch verschachtelten) Pfaden
+  funktioniert;
+  `aria-current="page"` wird beim Rendern der jeweiligen Seite gesetzt.
+- Der Footer enthält dauerhaft den Link „Kontakt & Impressum" (`/contacts/`)
+  und erscheint damit auf allen Seiten, auch auf den Demoseiten.
+- Keine zusätzlichen Einstellungen, keine LocalStorage-Schreibzugriffe durch
+  die Navigation.
+
+### 10.3 Asset-Pfade (R123)
+
+- Alle generierten Assets liegen unter `dist/website-assets/` (CSS, JS,
+  Fonts, Favicon, i18n-Kataloge); Seiten referenzieren sie originabsolut
+  (`/website-assets/...`), CSS/JS/Favicon/i18n inklusive.
+- `fonts.css` behält relative `url(fonts/…)`-Verweise (relativ zur
+  CSS-Datei, damit beide Standorte korrekt auflösen).
+- Damit funktionieren Root-Ebene und verschachtelte Seitenpfade
+  (`/start/`, `/about/`, `/contacts/`) identisch; die Demoseiten bleiben am
+  Root erreichbar und verwenden denselben Präfix.
+
+### 10.4 Sprachen (de/en/fr) und R124
+
+- Drei Kataloge mit identischer Key-Menge (Build-Validierung erzwingt
+  Gleichstand und nichtleere Strings); Französisch durchgängig unterstützt —
+  Locale-Auflösung der Theme-Bridge, Demo-Config-Validierung, Sprachvorschau
+  (neuer `fr`-Button auf der Layout-Demo), Navigation und Footer.
+- `i18n.js` validiert vor jeder Anwendung den vollständigen, von der Seite
+  benötigten Katalog (`data-i18n`, `data-i18n-placeholder`, Seitentitel);
+  fehlende oder unvollständige Kataloge fallen auf Englisch zurück.
+- Schlägt jeder Fallback-Katalog fehl, bleibt die letzte vollständig
+  dargestellte Sprache inklusive `html lang` erhalten; beim initialen Laden
+  gilt das ausgelieferte DOM (Deutsch) als Ausgangszustand.
+- Ein Request-Sequenz-Zähler verhindert, dass verspätete Fetch-Antworten eine
+  neuere Sprachwahl überschreiben (Regressionstest).
+- Der Nest-Zustand der Theme-Bridge (`state().resolved.locale`) wird korrekt
+  gelesen; ein Regressionstest deckt die verschachtelte Form ab.
+- Alle sichtbaren Seitentexte tragen Keys (auch `h1`-Zeilen), damit keine
+  gemischtsprachige Seite entsteht; `html lang` entspricht der tatsächlich
+  dargestellten Sprache.
+
+### 10.5 Tests und Abnahme (2026-12-15)
+
+- Build-Suite: 37 Tests grün (u. a. verschachtelte Seiten mit
+  `aria-current`, originabsolute Asset-Präfixe ohne relative
+  `assets/`-Referenzen, drei identische Kataloge, Hub-Links, deaktivierter
+  CTA, Kontakt-Platzhalter, Footer-Link überall, keine Infrastrukturdetails
+  auf öffentlichen Seiten).
+- Node-Suites: 29 Tests grün (Theme + i18n inkl. R124-Fallback, Race-Guard,
+  verschachtelter Theme-State, drei Sprachen, Preview ohne Speicherung).
+- Bestehende Suiten (staging, monitoring, scripts) unverändert grün.
+- Abnahme: zwölf Skin-/Modus-Kombinationen per Headless-Chromium verifiziert
+  (data-skin, dark-Klasse, `html lang` und das berechnete
+  `--background`-Token gegen `theme.css`), Konsolen sauber auf allen neuen
+  Seiten, Tastatur-/ARIA-Struktur geprüft (fokussierbare Navigationslinks,
+  deaktivierter CTA ohne Link-Rolle, keine tabindex-Fallen), Mobile ohne
+  horizontales Überlaufen (scrollWidth 375 < 390), Screenshots Deutsch/
+  Englisch/Französisch/Mobile/local lokal gesichtet (nicht committet).
+
+### 10.6 Deployment und verbleibende Einschränkungen
+
+- Deployment ausschließlich auf `aibuddy4.me` über den dokumentierten Weg
+  (tar nach `~/aibuddy4-site`, kein Dienst-Neustart); das veraltete
+  `assets/`-Verzeichnis auf dem Server wurde dabei entfernt. Produktion und
+  Staging blieben unverändert (identische Content-Length, `/asr/health`
+  weiterhin 401 ohne Key).
+- `/try/` existiert noch nicht: der CTA bleibt bewusst deaktiviert.
+- `/privacy/` ist als perspektivische Seite vorgemerkt (rechtliche Inhalte
+  liefert der Betreiber separat); ebenso die finalen Kontakt-/Impressums-
+  Angaben auf `/contacts/`.
+- Navigationsoverlay (17.6) und Einstiegserkennung (17.7) fehlen weiterhin;
+  die schlichte Seitennavigation ersetzt sie vorläufig nur auf dem statischen
+  Webauftritt.
+- R125 (Bereinigung veralteter Build-Artefakte im Repository) bleibt für
+  Task 17.8 vorgemerkt.

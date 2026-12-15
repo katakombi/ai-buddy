@@ -1,0 +1,36 @@
+<!doctype html>
+<!-- pi-language: de -->
+<!--
+  AI-Buddy landing page /start/ (Task 17.3 section 1). Minimal entry page on
+  the shared layout components: logo, product name, lead text, three focus
+  points, prominent CTA (visibly disabled until /try/ exists) and a discreet
+  link to the about page. No SaaS marketing tropes, no invented claims.
+-->
+<html>
+{{HEAD}}
+<body data-page="start">
+{{NAV}}
+<main class="ab-container">
+    <section class="ab-section">
+        <span class="ab-logo ab-logo--hero">{{LOGO:start-hero}}</span>
+        <h1>AI-Buddy</h1>
+        <p class="ab-lead" data-i18n="start.lead">AI-Buddy ist ein persönlicher KI-Assistent, den Sie selbst betreiben — auf eigener Infrastruktur, mit eigenen Daten.</p>
+    </section>
+    <section class="ab-section">
+        <ul class="ab-points">
+            <li data-i18n="start.point1">Natürliche Interaktion: Chat und Sprache in einer durchgängigen Oberfläche.</li>
+            <li data-i18n="start.point2">Datenschutz: Ihre Anfragen bleiben in Ihrer eigenen Infrastruktur.</li>
+            <li data-i18n="start.point3">Unabhängige Infrastruktur: selbst gehostet, ohne Abhängigkeit von großen Cloud-Anbietern.</li>
+        </ul>
+    </section>
+    <section class="ab-section">
+        <p>
+            <span class="ab-btn ab-btn--primary ab-btn--disabled" aria-disabled="true" data-i18n="start.cta">AI-Buddy testen</span>
+        </p>
+        <p class="ab-hint" data-i18n="start.cta.hint">Der Testbereich ist noch nicht verfügbar — hier gibt es ihn später.</p>
+        <p><a class="ab-link" href="/about/" data-i18n="start.about.link">Mehr über AI-Buddy erfahren</a></p>
+    </section>
+</main>
+{{FOOTER}}
+</body>
+</html>

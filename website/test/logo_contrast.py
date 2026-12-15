@@ -136,7 +136,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     dist = Path(args.dist)
-    theme_css = dist / "assets" / "theme.css"
+    theme_css = dist / "website-assets" / "theme.css"
     if not theme_css.is_file():
         raise SystemExit(f"missing {theme_css}; run python3 website/build.py first")
     logo = build.logo_svg("probe", "md", REPO_ROOT)

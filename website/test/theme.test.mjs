@@ -29,7 +29,7 @@ before(() => {
     execFileSync("python3", [join(REPO_ROOT, "website", "build.py"), "--out", workdir], {
         stdio: "pipe",
     });
-    themeJs = readFileSync(join(workdir, "assets", "theme.js"), "utf8");
+    themeJs = readFileSync(join(workdir, "website-assets", "theme.js"), "utf8");
 });
 
 process.on("exit", () => {

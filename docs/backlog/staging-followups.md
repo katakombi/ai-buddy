@@ -152,7 +152,7 @@ Schlüsselrotation: `docs/deployment/staging.md` § 9. Die folgende Bewertung
   Buffering-, Kompressions- oder SSE-Pacing-Änderungen (Auftragsbindung
   Task 15d.4 Abschnitt 6).
 
-## 6. Befund-Status (B01–B04, R52, R54–R122)
+## 6. Befund-Status (B01–B04, R52, R54–R125)
 
 | Befund | Status |
 |---|---|
@@ -213,6 +213,9 @@ Schlüsselrotation: `docs/deployment/staging.md` § 9. Die folgende Bewertung
 | R120 (Der Build kopiert config/config.json vollständig nach website/dist/config.json) | **behoben** (Task 17.2): die lokale Demo-Config ist eine minimale Allowlist-Kopie mit ausschließlich `uiDefaults.skin/theme/lang` (validiert gegen SKIN_IDS/LOCALES/light-dark-system, sonst BuildError); `theme.js` fetcht die originweite `/config.json`, damit ein späteres Deployment ausschließlich die vorhandene originweite Config nutzt — keine zweite produktive Config-Quelle; Regressionstest in `website/test/test_build.py` |
 | R121 (Auskommentierte CSS-Deklarationen zählten bei der Token-Validierung als vorhandene Definitionen) | **behoben** (Task 17.2): `_block_names` entfernt Kommentare vor der Namensextraktion; Regressionstest (auskommentierter Pflicht-Token → BuildError) in `website/test/test_build.py`; keine allgemeine CSS-Parser-Bibliothek |
 | R122 (Storage-Events lösten die Theme-Auflösung bei jedem LocalStorage-Key aus) | **behoben** (Task 17.2): `theme.js` reagiert nur auf `lc:skin`, `theme`, `lc:locale`, `lc:motion` sowie auf `event.key === null` (localStorage.clear()); sessionStorage-Änderungen und irrelevante Keys werden ignoriert; drei Regressionstests in `website/test/theme.test.mjs` |
+| R123 (Asset-Pfade originrelativ und kollisionsfrei gegenüber HyoAI) | **behoben** (Task 17.3): alle Assets unter `/website-assets/`, Seiten referenzieren originabsolute Pfade, Root und verschachtelte Seitenpfade funktionieren identisch; Regressionstests in `website/test/test_build.py` |
+| R124 (Konsistenter Sprach-Fallback, keine gemischtsprachigen Seiten) | **behoben** (Task 17.3): vollständige Katalog-Validierung vor Anwendung, Fallback-Kette Locale→Englisch→ausgeliefertes DOM mit korrektem `html lang`, Request-Sequenz-Guard gegen verspätete Antworten; Regressionstests in `website/test/i18n.test.mjs` |
+| R125 (Bereinigung veralteter Build-Artefakte) | **zurückgestellt** (Task 17.8): Repository-seitige Bereinigung generierter/veralteter Artefakte bleibt Task 17.8 vorgemerkt |
 
 ## 7. Weiterhin offene Backlog-Punkte (bewusst nicht umgesetzt)
 

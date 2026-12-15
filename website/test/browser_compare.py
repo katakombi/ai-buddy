@@ -267,7 +267,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
         build.assemble(tmp_path, REPO_ROOT)
-        theme_css = (tmp_path / "assets" / "theme.css").read_text(encoding="utf-8")
+        theme_css = (tmp_path / "website-assets" / "theme.css").read_text(encoding="utf-8")
 
         website_dir = tmp_path / "website"
         website_dir.mkdir()

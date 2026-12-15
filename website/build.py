@@ -468,13 +468,13 @@ def write_demo_config(repo_root: Path, out_dir: Path, skin_ids: list,
 
 
 def copy_i18n(repo_root: Path, assets_dir: Path) -> dict:
-    """Copy the de/en catalogs and the i18n module (Task 17.2 section 5)."""
+    """Copy the de/en/fr catalogs and the i18n module (Task 17.2/17.3)."""
     i18n_src = repo_root / "website" / "src" / "i18n"
     js_src = repo_root / "website" / "src" / "assets" / "i18n.js"
     if not js_src.is_file():
         raise BuildError(f"missing i18n module source: {js_src}")
     catalogs = {}
-    for locale in ("de", "en"):
+    for locale in ("de", "en", "fr"):
         path = i18n_src / f"{locale}.json"
         if not path.is_file():
             raise BuildError(f"missing i18n catalog: {path}")
@@ -482,13 +482,13 @@ def copy_i18n(repo_root: Path, assets_dir: Path) -> dict:
             catalogs[locale] = json.loads(path.read_text(encoding="utf-8"))
         except json.JSONDecodeError as exc:
             raise BuildError(f"{path}: invalid JSON: {exc}") from exc
-    if set(catalogs["de"]) != set(catalogs["en"]):
-        missing_de = sorted(set(catalogs["en"]) - set(catalogs["de"]))
-        missing_en = sorted(set(catalogs["de"]) - set(catalogs["en"]))
-        raise BuildError(
-            "i18n catalogs have different key sets "
-            f"(missing in de: {missing_de}, missing in en: {missing_en})"
+    if set(catalogs["de"]) != set(catalogs["en"]) or set(catalogs["de"]) != set(catalogs["fr"]):
+        missing = sorted(
+            (set(catalogs["en"]) | set(catalogs["fr"])) - set(catalogs["de"])
+        ) + sorted(
+            set(catalogs["de"]) - (set(catalogs["en"]) & set(catalogs["fr"]))
         )
+        raise BuildError(f"i18n catalogs have different key sets (missing: {missing})")
     for locale, catalog in catalogs.items():
         for key, value in catalog.items():
             if not isinstance(value, str):
@@ -498,7 +498,7 @@ def copy_i18n(repo_root: Path, assets_dir: Path) -> dict:
     out_i18n = assets_dir / "i18n"
     out_i18n.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(js_src, assets_dir / "i18n.js")
-    for locale in ("de", "en"):
+    for locale in ("de", "en", "fr"):
         shutil.copyfile(i18n_src / f"{locale}.json", out_i18n / f"{locale}.json")
     return {"i18n_key_count": len(catalogs["de"])}
 
@@ -552,24 +552,39 @@ def build_favicon(repo_root: Path, assets_dir: Path) -> str:
     return svg
 
 
-def render_page(repo_root: Path, page_src: Path, out_path: Path, title: str) -> None:
+def render_page(repo_root: Path, page_src: Path, out_path: Path, title: str,
+                current: str | None = None) -> None:
     """Assemble one page from a source template with simple placeholders.
 
-    Placeholders: {{HEAD}}, {{FOOTER}} and {{LOGO:instance[:size]}}. No
-    template engine, no complex syntax (Task 17.2 section 2).
+    Placeholders: {{HEAD}}, {{NAV}}, {{FOOTER}} and {{LOGO:instance[:size]}}.
+    No template engine, no complex syntax (Task 17.2 section 2). `current`
+    marks the navigation entry of the rendered page with aria-current.
     """
     head_partial = repo_root / "website" / "src" / "partials" / "head.html"
     footer_partial = repo_root / "website" / "src" / "partials" / "footer.html"
+    nav_partial = repo_root / "website" / "src" / "partials" / "nav.html"
     if not head_partial.is_file() or not footer_partial.is_file():
         raise BuildError(
             f"missing partial(s): {head_partial} and/or {footer_partial}"
         )
+    if not nav_partial.is_file():
+        raise BuildError(f"missing nav partial: {nav_partial}")
     html = page_src.read_text(encoding="utf-8")
     head = head_partial.read_text(encoding="utf-8").replace(
         "{{PAGE_TITLE}}", title
     )
+    nav = nav_partial.read_text(encoding="utf-8")
+    if current:
+        marker = f'data-nav="{current}"'
+        if marker not in nav:
+            raise BuildError(f"nav partial has no entry for page {current!r}")
+        nav = nav.replace(marker, f'{marker} aria-current="page"')
     footer = footer_partial.read_text(encoding="utf-8")
-    html = html.replace("{{HEAD}}", head).replace("{{FOOTER}}", footer)
+    html = (
+        html.replace("{{HEAD}}", head)
+        .replace("{{NAV}}", nav)
+        .replace("{{FOOTER}}", footer)
+    )
     # Logo placeholders are resolved after the partials, because the footer
     # partial embeds its own logo instance.
     html = re.sub(
@@ -696,7 +711,7 @@ def assemble(out_dir: Path, repo_root: Path) -> dict:
     theme_css = build_theme_css(repo_root)
     theme_js = build_theme_js(repo_root, skin_ids, locale_ids)
 
-    assets = out_dir / "assets"
+    assets = out_dir / "website-assets"
     assets.mkdir(parents=True, exist_ok=True)
     (assets / "theme.css").write_text(theme_css, encoding="utf-8")
     (assets / "theme.js").write_text(theme_js, encoding="utf-8")
@@ -731,6 +746,24 @@ def assemble(out_dir: Path, repo_root: Path) -> dict:
     if not index_src.is_file():
         raise BuildError(f"missing index page source: {index_src}")
     render_page(repo_root, index_src, out_dir / "index.html", "Testseiten")
+
+    # Page titles come from the German catalog (single source of truth); the
+    # i18n module swaps the document title per locale at runtime.
+    de_catalog_path = repo_root / "website" / "src" / "i18n" / "de.json"
+    de_catalog = json.loads(de_catalog_path.read_text(encoding="utf-8"))
+    for slug in ("start", "about", "contacts"):
+        page_src = repo_root / "website" / "src" / "pages" / f"{slug}.html"
+        if not page_src.is_file():
+            raise BuildError(f"missing page source: {page_src}")
+        page_title = de_catalog.get(f"page.{slug}.title")
+        if not isinstance(page_title, str) or not page_title:
+            raise BuildError(f"de catalog misses page title for {slug!r}")
+        page_dir = out_dir / slug
+        page_dir.mkdir(parents=True, exist_ok=True)
+        render_page(
+            repo_root, page_src, page_dir / "index.html", page_title,
+            current=slug,
+        )
 
     config_src = repo_root / "config" / "config.json"
     if not config_src.is_file():

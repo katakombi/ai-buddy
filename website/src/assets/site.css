@@ -199,6 +199,76 @@ pre code {
     outline-offset: 2px;
 }
 
+/* --- shared page navigation (Task 17.3) --- */
+.ab-points {
+    margin: 0;
+    padding-left: 1.25rem;
+    display: grid;
+    gap: 0.5rem;
+}
+
+.ab-contact-row {
+    margin: 0 0 0.5rem;
+}
+.ab-nav {
+    border-bottom: 1px solid var(--border);
+    background: var(--card);
+}
+
+.ab-nav__inner {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem 1.25rem;
+    padding-block: 0.75rem;
+}
+
+.ab-nav__brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+    color: var(--foreground);
+    font-family: var(--ab-font-display);
+    font-weight: 600;
+    text-decoration: none;
+}
+
+.ab-nav__logo {
+    display: inline-flex;
+}
+
+.ab-nav__links {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25rem 1rem;
+    margin-left: auto;
+}
+
+.ab-nav__link {
+    padding: 0.25rem 0.125rem;
+    border-radius: var(--radius-sm);
+    color: var(--muted-foreground);
+    text-decoration: none;
+}
+
+.ab-nav__link:hover {
+    color: var(--foreground);
+    text-decoration: underline;
+}
+
+.ab-nav__link[aria-current="page"] {
+    color: var(--primary);
+    font-weight: 600;
+}
+
+.ab-footer__link {
+    color: var(--muted-foreground);
+}
+
+.ab-footer__link:hover {
+    color: var(--foreground);
+}
+
 @media (prefers-reduced-motion: reduce) {
     *,
     *::before,

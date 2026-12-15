@@ -46,8 +46,8 @@ class BuildBasicsTests(unittest.TestCase):
     def test_build_succeeds_and_writes_all_artifacts(self):
         out = _fresh_out(self.tmp)
         info = self._build(out)
-        self.assertTrue((out / "assets" / "theme.css").is_file())
-        self.assertTrue((out / "assets" / "theme.js").is_file())
+        self.assertTrue((out / "website-assets" / "theme.css").is_file())
+        self.assertTrue((out / "website-assets" / "theme.js").is_file())
         self.assertTrue((out / "theme-test.html").is_file())
         self.assertTrue((out / "config.json").is_file())
         self.assertEqual(info["skin_ids"], ["flat", "soft", "contrast", "warm", "forest", "dim"])
@@ -56,7 +56,7 @@ class BuildBasicsTests(unittest.TestCase):
     def test_all_skins_present_light_and_dark(self):
         out = _fresh_out(self.tmp)
         self._build(out)
-        css = (out / "assets" / "theme.css").read_text(encoding="utf-8")
+        css = (out / "website-assets" / "theme.css").read_text(encoding="utf-8")
         # flat base via :root/.dark, every skin via its two selectors
         self.assertIn(":root {", css)
         self.assertIn(".dark {", css)
@@ -67,7 +67,7 @@ class BuildBasicsTests(unittest.TestCase):
     def test_cascade_order_matches_hyoai(self):
         out = _fresh_out(self.tmp)
         self._build(out)
-        css = (out / "assets" / "theme.css").read_text(encoding="utf-8")
+        css = (out / "website-assets" / "theme.css").read_text(encoding="utf-8")
         positions = {
             "skin_soft": css.index('html[data-skin="soft"] {'),
             "skin_dim_dark": css.index('html[data-skin="dim"].dark {'),
@@ -88,7 +88,7 @@ class BuildBasicsTests(unittest.TestCase):
     def test_oklch_values_verbatim(self):
         out = _fresh_out(self.tmp)
         self._build(out)
-        css = (out / "assets" / "theme.css").read_text(encoding="utf-8")
+        css = (out / "website-assets" / "theme.css").read_text(encoding="utf-8")
         source = (REPO_ROOT / "frontend" / "app" / "globals.css").read_text(encoding="utf-8")
         for skin in SKINS:
             source += (REPO_ROOT / "frontend" / "app" / "appearance" / f"{skin}.css").read_text(encoding="utf-8")
@@ -103,7 +103,7 @@ class BuildBasicsTests(unittest.TestCase):
     def test_derived_tokens_present_r114(self):
         out = _fresh_out(self.tmp)
         self._build(out)
-        css = (out / "assets" / "theme.css").read_text(encoding="utf-8")
+        css = (out / "website-assets" / "theme.css").read_text(encoding="utf-8")
         for token in build.DERIVED_REQUIRED:
             self.assertRegex(css, re.compile(r"^\s*" + re.escape(token) + r"\s*:", re.M),
                              msg=f"derived token {token} missing")
@@ -115,7 +115,7 @@ class BuildBasicsTests(unittest.TestCase):
     def test_no_tailwind_runtime_or_react(self):
         out = _fresh_out(self.tmp)
         self._build(out)
-        css = (out / "assets" / "theme.css").read_text(encoding="utf-8")
+        css = (out / "website-assets" / "theme.css").read_text(encoding="utf-8")
         # comments may mention @theme inline as the extraction source; the
         # check targets actual Tailwind at-rules and runtime references
         css_no_comments = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
@@ -129,14 +129,15 @@ class BuildBasicsTests(unittest.TestCase):
         out_b.mkdir()
         self._build(out_a)
         self._build(out_b)
-        for name in ("assets/theme.css", "assets/theme.js", "theme-test.html", "config.json"):
+        for name in ("website-assets/theme.css", "website-assets/theme.js",
+                     "theme-test.html", "config.json"):
             self.assertEqual((out_a / name).read_bytes(), (out_b / name).read_bytes(),
                              msg=f"{name} is not deterministic")
 
     def test_skin_ids_derived_from_hyoai(self):
         out = _fresh_out(self.tmp)
         self._build(out)
-        js = (out / "assets" / "theme.js").read_text(encoding="utf-8")
+        js = (out / "website-assets" / "theme.js").read_text(encoding="utf-8")
         self.assertNotIn("__HYOAI_SKIN_IDS__", js)
         self.assertNotIn("__HYOAI_LOCALE_IDS__", js)
         self.assertNotIn("__CONFIG_URL__", js)
@@ -229,7 +230,7 @@ class TokenResolvabilityTests(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.out = _fresh_out(self.tmp)
         build.assemble(self.out, REPO_ROOT)
-        self.css = (self.out / "assets" / "theme.css").read_text(encoding="utf-8")
+        self.css = (self.out / "website-assets" / "theme.css").read_text(encoding="utf-8")
         self.page = (self.out / "theme-test.html").read_text(encoding="utf-8")
 
     def test_theme_css_selfcontained(self):
@@ -264,7 +265,7 @@ class Task172Tests(unittest.TestCase):
         self.info = build.assemble(self.out, REPO_ROOT)
 
     def test_font_files_copied_with_stable_names(self):
-        fonts_dir = self.out / "assets" / "fonts"
+        fonts_dir = self.out / "website-assets" / "fonts"
         woff2 = sorted(p.name for p in fonts_dir.glob("*.woff2"))
         self.assertEqual(len(woff2), 15)
         pattern = re.compile(r"^(inter|outfit|jetbrains-mono)-[a-z]+-[\d-]+-\d{2}\.woff2$")
@@ -277,21 +278,21 @@ class Task172Tests(unittest.TestCase):
         self.assertFalse(set(woff2) & export_names)
 
     def test_fonts_css_references_only_existing_local_files(self):
-        css = (self.out / "assets" / "fonts.css").read_text(encoding="utf-8")
+        css = (self.out / "website-assets" / "fonts.css").read_text(encoding="utf-8")
         urls = re.findall(r"url\((fonts/[^)]+)\)", css)
         self.assertEqual(len(urls), 15)
         for url in urls:
-            self.assertTrue((self.out / "assets" / url).is_file(), url)
+            self.assertTrue((self.out / "website-assets" / url).is_file(), url)
         self.assertEqual(css.count("Fallback"), 3)
         self.assertNotIn("http", css)
 
     def test_no_external_resources_in_artifacts(self):
         artifacts = [
-            self.out / "assets" / name
+            self.out / "website-assets" / name
             for name in ("theme.css", "fonts.css", "site.css", "components.css",
                          "theme.js", "i18n.js")
         ] + [self.out / "theme-test.html", self.out / "layout-test.html",
-             self.out / "assets" / "favicon.svg"]
+             self.out / "website-assets" / "favicon.svg"]
         for path in artifacts:
             text = path.read_text(encoding="utf-8")
             for match in re.finditer(r"https?://[^\s\"')]+", text):
@@ -343,7 +344,7 @@ class Task172Tests(unittest.TestCase):
                 self.assertIn(ref, ids)
 
     def test_favicon_uses_native_oklch_and_color_mix(self):
-        svg = (self.out / "assets" / "favicon.svg").read_text(encoding="utf-8")
+        svg = (self.out / "website-assets" / "favicon.svg").read_text(encoding="utf-8")
         self.assertIn("color-mix(in oklab", svg)
         # warm light primary verbatim from the HyoAI appearance source
         warm = (REPO_ROOT / "frontend" / "app" / "appearance" / "warm.css").read_text(
@@ -381,6 +382,96 @@ class Task172Tests(unittest.TestCase):
                       "ab-tabs", "ab-table", "ab-metric", "ab-container--wide",
                       "assets/i18n.js", "assets/favicon.svg"):
             self.assertIn(token, html, msg=f"{token} not present")
+
+
+class Task173Tests(unittest.TestCase):
+    """Task 17.3: nested pages, /website-assets/ prefix (R123), catalogs, nav."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+        self.out = _fresh_out(self.tmp)
+        self.info = build.assemble(self.out, REPO_ROOT)
+
+    def _page(self, slug):
+        path = self.out / "index.html" if slug == "hub" else self.out / slug / "index.html"
+        return path.read_text(encoding="utf-8")
+
+    def test_nested_pages_exist_with_nav_and_current_marker(self):
+        for slug in ("start", "about", "contacts"):
+            html = self._page(slug)
+            self.assertIn(f'data-page="{slug}"', html)
+            self.assertIn(f'data-nav="{slug}" aria-current="page"', html)
+            self.assertIn('href="/start/"', html)  # navigation on every page
+            self.assertIn("/website-assets/theme.js", html)
+            self.assertIn("/website-assets/i18n.js", html)
+
+    def test_pages_use_origin_absolute_asset_prefix_only(self):
+        pages = [
+            self.out / "index.html", self.out / "layout-test.html",
+            self.out / "theme-test.html", self.out / "start" / "index.html",
+            self.out / "about" / "index.html", self.out / "contacts" / "index.html",
+        ]
+        for path in pages:
+            html = path.read_text(encoding="utf-8")
+            self.assertNotRegex(
+                html, r"(?:src|href)=\"assets/", f"relative asset reference in {path.name}"
+            )
+
+    def test_three_catalogs_with_identical_complete_key_sets(self):
+        key_sets = {}
+        for locale in ("de", "en", "fr"):
+            catalog = json.loads(
+                (self.out / "website-assets" / "i18n" / f"{locale}.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            self.assertTrue(
+                all(isinstance(value, str) and value for value in catalog.values()),
+                f"non-string or empty value in {locale} catalog",
+            )
+            key_sets[locale] = set(catalog)
+        self.assertEqual(key_sets["de"], key_sets["en"])
+        self.assertEqual(key_sets["de"], key_sets["fr"])
+        for slug in ("start", "about", "contacts"):
+            self.assertIn(f"page.{slug}.title", key_sets["de"])
+
+    def test_hub_links_to_new_pages_and_demos(self):
+        html = self._page("hub")
+        for href in ("/start/", "/about/", "/contacts/", "layout-test.html",
+                     "theme-test.html"):
+            self.assertIn(f'href="{href}"', html)
+
+    def test_landing_cta_is_visibly_disabled(self):
+        html = self._page("start")
+        self.assertIn("ab-btn--disabled", html)
+        self.assertIn('aria-disabled="true"', html)
+        self.assertNotIn('href="/try/"', html)
+
+    def test_contacts_marks_missing_operator_data_explicitly(self):
+        html = self._page("contacts")
+        de_catalog = json.loads(
+            (REPO_ROOT / "website" / "src" / "i18n" / "de.json").read_text(encoding="utf-8")
+        )
+        self.assertIn("contacts.operator.value", html)
+        self.assertIn(de_catalog["contacts.operator.value"], html)
+        self.assertIn("contacts.imprint.h", html)
+
+    def test_footer_contacts_link_on_every_page(self):
+        for slug in ("hub", "start", "about", "contacts", "layout"):
+            path = (self.out / f"{slug}-test.html") if slug == "layout" else None
+            html = self._page(slug) if path is None else path.read_text(encoding="utf-8")
+            self.assertIn('data-i18n="footer.contacts"', html)
+            self.assertIn('href="/contacts/"', html)
+
+    def test_public_pages_carry_no_internal_infrastructure_details(self):
+        lowered = ""
+        for slug in ("start", "about", "contacts"):
+            lowered += self._page(slug).lower()
+        for pattern in ("192.168.", "10.77.", "uberspace", "diphda", "gpu25",
+                        "ai-buddy-staging", "keys.json"):
+            self.assertNotIn(pattern, lowered)
 
 
 if __name__ == "__main__":
