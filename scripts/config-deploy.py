@@ -61,6 +61,23 @@ Hardening added by task 15d.6a (R86-R90)
        candidate before restoring, pre-saves the current config so it is never
        lost irrecoverably, and restores atomically with permissions preserved.
 
+Hardening added by task 15f.2 (R91-R94)
+---------------------------------------
+* R91  ssh targets and remote paths are validated against deliberately
+       narrow, documented allowlists; the scp destination uses the raw
+       validated path (modern scp transfers via SFTP, where shell-quoted
+       paths would become literal filenames), while remote shell commands
+       keep their quoting.
+* R92  backup stamps carry a microsecond component so backups created
+       within the same second sort chronologically; historical formats
+       remain selectable and the sort semantics are documented.
+* R93  rollback candidates pass the full deploy validation (strict JSON,
+       expected structure, environment-specific endpoints, secret fields)
+       before being restored; invalid candidates are skipped and a missing
+       valid backup aborts without touching the current config.
+* R94  nested '_remove' directives are rejected reliably at every depth,
+       including inside arrays and deeper combinations.
+
 Safety guarantees required by task 15d.6
 ----------------------------------------
 * invalid JSON (base or overrides) is rejected with a controlled error
@@ -83,6 +100,7 @@ import sys
 import tempfile
 import time
 import urllib.parse
+from datetime import datetime
 from shlex import quote as shquote
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -131,10 +149,13 @@ SECRET_KEY_NAMES = {
     "access_key", "secret_key", "auth_token", "session_key",
 }
 
-# R90: backup names are "<remote_path>.bak-<stamp>" where stamp is
-# "YYYYMMDD-HHMMSS" (the historical format, still selectable) optionally
-# followed by "-<6 hex chars>" for uniqueness within the same second.
+# R90/R92: backup names are "<remote_path>.bak-<stamp>" where stamp is
+# "YYYYMMDD-HHMMSS" (the historical format, still selectable), optionally
+# followed by "-<6 digits>" (microseconds, task 15f.2) and "-<6 hex chars>"
+# (random suffix for uniqueness).  The microsecond component makes stamps
+# created within the same second sort chronologically.
 _STAMP = r"\d{8}-\d{6}"
+_MICRO = r"\d{6}"
 _BACKUP_SUFFIX = r"(?:-[0-9a-f]{6})?"
 
 
@@ -203,23 +224,42 @@ def parse_strict_json(text: str, source: str):
 # Merge and removal (semantics preserved from task 15d.6, R88 tightened)
 # --------------------------------------------------------------------------
 
+def _assert_no_nested_remove(node, path="$"):
+    """R94: reject ``_remove`` keys anywhere below the top level.
+
+    ``_remove`` is a top-level directive of the overrides file only.  It
+    must be rejected reliably in every other position — inside nested
+    objects, inside arrays, objects inside arrays and deeper combinations —
+    because otherwise it would be silently merged as ordinary data instead
+    of raising a controlled error.
+    """
+    if isinstance(node, dict):
+        if "_remove" in node:
+            raise ConfigError(
+                "'_remove' is only allowed at the top level of an overrides "
+                f"file (found nested at {path})")
+        for key, value in node.items():
+            _assert_no_nested_remove(value, f"{path}.{key}")
+    elif isinstance(node, list):
+        for index, value in enumerate(node):
+            _assert_no_nested_remove(value, f"{path}[{index}]")
+
+
 def deep_merge(base, over):
     """Recursively merge ``over`` into a deep copy of ``base``.
 
     Dicts are merged key by key; every other value (lists, scalars) replaces
     the base value wholesale.  The top-level ``_remove`` directive is handled
     separately by :func:`remove_paths` and is skipped here; a ``_remove`` key
-    nested anywhere else is rejected (R88: top level only).
+    nested anywhere else is rejected (R88: top level only; R94: reliably at
+    every depth, including inside arrays).
     """
     result = copy.deepcopy(base)
     for key, value in over.items():
         if key == "_remove":
             continue
+        _assert_no_nested_remove(value, f"$.{key}")
         if isinstance(value, dict):
-            if "_remove" in value:
-                raise ConfigError(
-                    "'_remove' is only allowed at the top level of an "
-                    "overrides file")
             if isinstance(result.get(key), dict):
                 result[key] = deep_merge(result[key], value)
             else:
@@ -401,18 +441,61 @@ def _dumps(cfg) -> str:
 # Remote-path sanity and command builders (R89: quoted, R87: fail-closed)
 # --------------------------------------------------------------------------
 
+# R91: deliberately restricted, documented allowlists.  Modern scp (OpenSSH
+# >= 9.0) transfers via SFTP, where the remote path is used literally
+# instead of being interpreted by a remote shell; shell quoting for such
+# paths would therefore create files whose names contain literal quote
+# characters.  Restricting ssh targets and remote paths to characters that
+# need no quoting at all keeps the legacy and SFTP transports identical.
+
+_SSH_TARGET_RE = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9._-]*(?:@[A-Za-z0-9][A-Za-z0-9._-]*)?$")
+_REMOTE_PATH_RE = re.compile(r"^[A-Za-z0-9/][A-Za-z0-9._/-]*$")
+
+
+def _check_ssh_target(target):
+    """R91: validate an ssh destination as a plain ``user@host`` or ``host``.
+
+    The target is passed to ssh as a single argv element and embedded into
+    the scp destination ``host:path``; a leading ``-`` would be parsed as an
+    ssh option (option injection), and whitespace, ``:`` or shell
+    metacharacters would break destination parsing.  The allowlist is
+    deliberately narrow (ASCII letters, digits, ``.``, ``-``, ``_`` with an
+    optional ``user@`` part); exotic forms such as IPv6 literals, port
+    specs or quoted usernames are rejected on purpose.
+    """
+    # fullmatch (not match): "$" would otherwise tolerate a trailing newline
+    if not isinstance(target, str) or not _SSH_TARGET_RE.fullmatch(target):
+        raise ConfigError(
+            f"ssh target {target!r} is not a plain user@host or host "
+            "(allowed: ASCII letters, digits, '.', '-', '_', optional user@)")
+
+
 def _check_remote_path(path):
-    """Reject remote paths that would break shell or scp quoting rules."""
+    """Reject remote paths outside the documented allowlist (R91).
+
+    Allowed: ASCII letters, digits, ``.``, ``-``, ``_``, ``/`` — the
+    characters that need no quoting in any scp transport and in the remote
+    shell.  Anything else (spaces, quotes, globs, ``:``, a leading ``-``,
+    newlines, ``~``) is rejected before any remote call.
+    """
     if not isinstance(path, str) or not path.strip():
         raise ConfigError("remote path must be a non-empty string")
-    if path.startswith("-"):
-        raise ConfigError(f"remote path {path!r} starts with '-' "
-                          "(option injection)")
-    if ":" in path:
-        raise ConfigError(f"remote path {path!r} contains ':' "
-                          "(scp host:path ambiguity)")
-    if "\n" in path or "\r" in path:
-        raise ConfigError(f"remote path {path!r} contains a newline")
+    # fullmatch (not match): "$" would otherwise tolerate a trailing newline
+    if not _REMOTE_PATH_RE.fullmatch(path):
+        raise ConfigError(
+            f"remote path {path!r} contains characters outside the allowed "
+            "set [A-Za-z0-9._/-] (a leading '-', ':' or a newline included)")
+
+
+def _scp_dest(ssh_target, path):
+    """scp destination for a validated target and remote path.
+
+    The path is intentionally NOT shell-quoted: validated remote paths need
+    no quoting, and quoting them would make modern scp (SFTP transport)
+    create a file whose name literally contains the quote characters (R91).
+    """
+    return f"{ssh_target}:{path}"
 
 
 def _remote_exists_cmd(path):
@@ -455,50 +538,78 @@ def _remote_restore_cmd(backup, path, tmp):
 # --------------------------------------------------------------------------
 
 def _backup_stamp():
-    """Creation-time stamp plus a random suffix: unique within a second."""
-    return time.strftime("%Y%m%d-%H%M%S") + "-" + os.urandom(3).hex()
+    """Chronologically sortable creation stamp (R92).
+
+    Format ``YYYYMMDD-HHMMSS-FFFFFF-<6 random hex chars>``: the
+    microsecond component makes backups created within the same second
+    sort chronologically, and the random suffix keeps names unique even if
+    two processes ever share a microsecond.
+    """
+    now = datetime.now()
+    return (now.strftime("%Y%m%d-%H%M%S")
+            + "-%06d" % now.microsecond
+            + "-" + os.urandom(3).hex())
 
 
 def _backup_pattern(remote_path):
-    """Full regex for unambiguous backups of exactly this target path."""
+    """Full regex for unambiguous backups of exactly this target path.
+
+    Accepts the historical stamp (``YYYYMMDD-HHMMSS`` with optional random
+    hex suffix) and the task 15f.2 stamp (``YYYYMMDD-HHMMSS-FFFFFF`` with
+    optional random hex suffix).  A historical all-digit hex suffix is
+    indistinguishable from a microsecond component and is interpreted as
+    one; the intra-second order of historical backups was never guaranteed.
+    """
     return re.compile(
-        re.escape(remote_path + ".bak-") + f"({_STAMP}){_BACKUP_SUFFIX}")
+        re.escape(remote_path + ".bak-")
+        + f"({_STAMP})(?:-({_MICRO}))?{_BACKUP_SUFFIX}")
 
 
 def backup_candidates(names, remote_path):
     """Filter ``names`` to unambiguous backups of ``remote_path`` and sort
-    them newest-first by the stamp in the name (chronological by creation
-    time; file mtimes are unreliable because cp -p preserves them)."""
+    them newest-first (R90/R92).
+
+    Sort key ``(second stamp, microsecond component, name)`` descending:
+    candidates sort chronologically by their creation stamp.  Historical
+    backups without a microsecond component sort as ``000000``, i.e. within
+    one second they are considered older than any backup carrying a
+    microsecond component — a deterministic, documented tie-break for
+    historical names whose intra-second order was never guaranteed.  File
+    mtimes are never used (``cp -p`` preserves them from the source file).
+    """
     pattern = _backup_pattern(remote_path)
     candidates = []
     for name in names:
         match = pattern.fullmatch(name)
         if match:
-            candidates.append((match.group(1), name))
-    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            candidates.append(
+                (match.group(1), match.group(2) or "000000", name))
+    candidates.sort(reverse=True)
     return candidates
 
 
-def _backup_plausible(text):
-    """Structural plausibility check for a backup before restoring it."""
+def _backup_rejection(text, env):
+    """R93: full validation of a rollback candidate.
+
+    A backup must pass the same validation as a freshly generated config:
+    strict JSON parsing (duplicate keys, non-standard constants, non-finite
+    numbers), the expected configuration structure, the environment-specific
+    endpoint check and the secret-field check.  Returns ``None`` when the
+    candidate is valid, otherwise a human-readable rejection reason.
+    """
     try:
-        cfg = json.loads(text, object_pairs_hook=_strict_pairs,
-                         parse_constant=_reject_constant)
-    except (json.JSONDecodeError, ValueError):
-        return False
+        cfg = parse_strict_json(text, "<backup>")
+    except ConfigError as exc:
+        return str(exc)
     if not isinstance(cfg, dict):
-        return False
-    app_name = cfg.get("appName")
-    models = cfg.get("models")
-    if not isinstance(app_name, str) or not app_name.strip():
-        return False
-    if not isinstance(models, list) or not models:
-        return False
-    try:
-        _check_finite(cfg)
-    except ConfigError:
-        return False
-    return True
+        return "backup is not a JSON object"
+    if "_remove" in cfg:
+        return ("backup carries '_remove' metadata "
+                "(never part of an effective config)")
+    errors = validate(cfg, env=env)
+    if errors:
+        return "; ".join(errors)
+    return None
 
 
 def _run_remote(ssh_target, command):
@@ -559,9 +670,11 @@ def cmd_deploy(env, yes, ssh_override, path_override):
     remote_path = path_override or target["remote_path"]
 
     # 1) Generate + validate locally BEFORE any remote write (R86: the
-    #    endpoint checks are environment-aware and run here).
+    #    endpoint checks are environment-aware and run here; R91: the ssh
+    #    target and the remote path pass their allowlists here).
     try:
         cfg = generate(env)
+        _check_ssh_target(ssh_target)
         _check_remote_path(remote_path)
     except ConfigError as exc:
         print(f"Refusing to deploy — {exc}", file=sys.stderr)
@@ -609,10 +722,12 @@ def cmd_deploy(env, yes, ssh_override, path_override):
 
         # 5) Upload to a temporary file on the remote (same directory => same
         #    filesystem, which makes the final rename atomic).  The remote
-        #    path is quoted for the remote shell (R89).
+        #    path is passed raw and unquoted: validated paths need no
+        #    quoting, and quoting would corrupt the destination under the
+        #    modern SFTP transport (R91).
         sub = subprocess.run(
             ["scp", "-q", "-o", "ConnectTimeout=15", local_tmp,
-             f"{ssh_target}:{shquote(remote_tmp)}"],
+             _scp_dest(ssh_target, remote_tmp)],
             capture_output=True, text=True,
         )
         if sub.returncode != 0:
@@ -644,6 +759,7 @@ def cmd_rollback(env, yes, ssh_override, path_override):
     remote_path = path_override or target["remote_path"]
 
     try:
+        _check_ssh_target(ssh_target)
         _check_remote_path(remote_path)
     except ConfigError as exc:
         print(f"rollback aborted — {exc}", file=sys.stderr)
@@ -664,16 +780,25 @@ def cmd_rollback(env, yes, ssh_override, path_override):
               file=sys.stderr)
         return 1
 
-    # 2) Validate the newest plausible backup before restoring anything.
+    # 2) Validate each candidate with the full deploy validation (R93),
+    #    newest-first; invalid candidates are skipped with a reason.
     backup = None
-    for _stamp, name in candidates:
+    for _stamp, _micro, name in candidates:
         proc = _run_remote(ssh_target, f"cat {shquote(name)}")
-        if proc.returncode == 0 and _backup_plausible(proc.stdout):
-            backup = name
-            break
+        if proc.returncode != 0:
+            print(f"skipping backup {name}: unreadable "
+                  f"({proc.stderr.strip() or 'no response'})",
+                  file=sys.stderr)
+            continue
+        rejection = _backup_rejection(proc.stdout, env)
+        if rejection:
+            print(f"skipping backup {name}: {rejection}", file=sys.stderr)
+            continue
+        backup = name
+        break
     if backup is None:
-        print(f"rollback failed: no valid backup for env '{env}'",
-              file=sys.stderr)
+        print(f"rollback failed: no valid backup for env '{env}' "
+              "(current config unchanged)", file=sys.stderr)
         return 1
 
     # 3) Pre-save the current config so a rollback never loses it (R90).

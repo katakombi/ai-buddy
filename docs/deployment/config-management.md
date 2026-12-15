@@ -196,7 +196,7 @@ Auswahl und Wiederherstellung (R90):
 
 ## 9. Tests
 
-`scripts/test_config_deploy.py` (**71 Tests**, isoliert) deckt ab:
+`scripts/test_config_deploy.py` (**96 Tests**, isoliert) deckt ab:
 Generierung für beide Umgebungen, semantische Übereinstimmung mit der
 ausgelieferten Staging-Konfiguration (Fixtur
 `scripts/test_fixtures/staging-effective-expected.json`), Reproduzierbarkeit,
@@ -217,6 +217,15 @@ atomares Rollback. Die Deploy-/Rollback-Tests laufen in einer isolierten
 Sandbox mit echtem bash und einem Fake-SCP, sodass das tatsächliche
 Fehlerverhalten von `cp`/`chmod`/`mv` geprüft wird — nicht nur generierte
 Kommandostrings.
+
+Zusätzlich deckt die Suite die Korrekturen aus Task 15f.2 ab (R91–R94):
+Allowlist-Validierung für SSH-Ziele und Remote-Pfade (Options-Injection,
+führende Bindestriche, Leerzeichen, Metazeichen, Newlines), rohe SCP-Ziele
+für die SFTP-Transportkompatibilität, chronologisch sortierbare
+Backup-Stempel mit weiterhin auswählbaren historischen Formaten,
+vollständige Rollback-Validierung (strukturell ungültige, umgebungsfremde
+und Secret-haltige Backups werden übersprungen) sowie die Ablehnung
+verschachtelter `_remove`-Direktiven in Objekten und Arrays.
 
 ## 10. Härtung des Deployment-Werkzeugs (Task 15d.6a, R86–R90)
 
@@ -267,3 +276,73 @@ Deployment-Werkzeug — alle gegen den Code verifiziert und behoben:
   als eigenes Backup gesichert; die Wiederherstellung ist atomar und erhält die
   Dateirechte. Der Produktions-Rollback erfordert wie das Produktions-Deployment
   ein explizites `--yes`.
+
+## 11. Korrekturen am Deployment-Werkzeug (Task 15f.2, R91–R94)
+
+Das unabhängige Review nach Task 15d.6a ergab vier weitere Befunde am
+Deployment-Werkzeug — alle gegen den Code verifiziert und behoben. Die
+effektiven Staging- und Produktionskonfigurationen bleiben dabei
+inhaltlich unverändert (semantischer Vergleich vor/nach: identisch,
+einschließlich systemPrompt, seedVersion, Modellen, Endpunkten,
+Sampling-Einstellungen und Tool-Konfiguration).
+
+- **R91 — SSH- und SCP-Pfadbehandlung:** Modernes scp (OpenSSH ab 9.0)
+  überträgt standardmäßig per SFTP, wobei der Remote-Pfad wörtlich
+  verwendet wird statt von einer Remote-Shell interpretiert —
+  shell-gequotete Pfade erzeugen damit wörtliche Anführungszeichen im
+  Dateinamen (live verifiziert: der Upload schlägt mit "No such file or
+  directory" fehl, weil das Anführungszeichen am ersten Pfadelement klebt;
+  derselbe Befehl mit altem `-O`-Transport würde durch die Remote-Shell
+  korrekt aufgelöst). SSH-Ziele und Remote-Pfade werden jetzt gegen
+  bewusst eingeschränkte, dokumentierte Allowlists validiert: SSH-Ziele
+  sind reine `user@host`- oder `host`-Angaben (ASCII-Buchstaben, Ziffern,
+  `.`, `-`, `_`; führende Bindestriche — Options-Injection — sowie
+  Leerzeichen, Doppelpunkte und Shell-Metazeichen werden abgelehnt),
+  Remote-Pfade erlauben nur `[A-Za-z0-9._/-]` (keine Leerzeichen,
+  Anführungszeichen, Globs, Tilden, Doppelpunkte, führende Bindestriche).
+  Das SCP-Ziel übergibt den rohen validierten Pfad ohne Quoting —
+  validierte Pfade benötigen kein Quoting, und im Legacy- wie im SFTP-
+  Transport verhalten sie sich identisch (beides empirisch geprüft);
+  Remote-Shell-Kommandos behalten ihr `shlex.quote`. Die bestehenden
+  Standard-Deployment-Ziele bleiben unverändert.
+
+- **R92 — Chronologische Backup-Auswahl:** Neue Backup-Stempel tragen eine
+  Mikrosekunden-Komponente (`YYYYMMDD-HHMMSS-FFFFFF-<6 zufällige
+  Hexzeichen>`), sodass innerhalb derselben Sekunde erstellte Backups
+  chronologisch sortierbar sind; das zufällige Suffix hält die Namen
+  kollisionsfrei. Historische Formate (Sekundenstempel, optionaler
+  Hexsuffix) bleiben auswählbar; ein historischer Hexsuffix, der nur aus
+  Ziffern besteht, wird als Mikrosekunden-Komponente interpretiert.
+  Sortierschlüssel: `(Sekundenstempel, Mikrosekunde, Name)` absteigend;
+  historische Backups ohne Mikrosekunde sortieren als `000000` — innerhalb
+  einer Sekunde gelten sie damit als älter als jedes Backup mit
+  Mikrosekunden-Komponente (deterministischer, dokumentierter Tie-Break;
+  die Reihenfolge innerhalb einer Sekunde war bei historischen Backups
+  nie garantiert). Keine Backup-Datenbank, keine zusätzliche
+  Metadatenverwaltung, keine mtime-Abhängigkeit.
+
+- **R93 — Vollständige Rollback-Validierung:** Rollback-Kandidaten
+  durchlaufen jetzt dieselbe Validierung wie eine frisch generierte
+  Konfiguration: striktes JSON-Parsing (doppelte Schlüssel, nicht
+  standardgemäße Konstanten, nicht endliche Zahlen), erwartete
+  Konfigurationsstruktur, umgebungsspezifische Endpunktvalidierung und
+  Secret-Prüfung; zusätzlich wird das Vorliegen von `_remove`-Metadaten
+  abgelehnt. Ungültige Kandidaten werden übersprungen (mit Begründung auf
+  stderr) und der nächste geeignete Kandidat geprüft; existiert kein
+  gültiges Backup, bricht der Rollback kontrolliert ab, ohne die aktuelle
+  Konfiguration zu verändern (kein Pre-Save wird angelegt). Atomare
+  Wiederherstellung, Dateirechte und Pre-Save-Verhalten bleiben
+  unverändert; der Produktions-Rollback erfordert weiterhin `--yes`.
+
+- **R94 — Verschachtelte `_remove`-Direktiven:** `_remove` ist
+  ausschließlich eine Top-Level-Direktive der Override-Datei.
+  Verschachtelte Vorkommen werden jetzt zuverlässig in jeder Tiefe
+  abgelehnt — in verschachtelten Objekten, in Arrays, Objekten in Arrays
+  und mehrfach verschachtelten Kombinationen — über eine rekursive
+  Prüfung (`_assert_no_nested_remove`), die jeden Override-Wert vor dem
+  Merge durchläuft. Vorher wurde nur `_remove` als direkter Schlüssel
+  eines verschachtelten Objekts erfasst; Vorkommen in Arrays wurden
+  stillschweigend als Daten gemerged. Die Merge-Semantik bleibt
+  unverändert: Objekte rekursiv zusammenführen, Arrays und Skalare
+  ersetzen, Top-Level-`_remove` nach dem Merge anwenden, nicht vorhandene
+  Löschpfade bleiben No-op.

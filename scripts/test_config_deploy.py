@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Tests for scripts/config-deploy.py (tasks 15d.6 and 15d.6a).
+"""Tests for scripts/config-deploy.py (tasks 15d.6, 15d.6a and 15f.2).
 
 Covers the deterministic generation, validation, override handling, base
 immutability, reproducibility, invalid-input rejection and the deployment
 safety gates (no remote write on validation failure, production requires
---yes), plus the task 15d.6a hardening (R86-R90):
+--yes), plus the task 15d.6a hardening (R86-R90) and the task 15f.2
+corrections (R91-R94):
 
 * R86 environment-aware endpoint validation (swapped/misleading hosts,
   shared external endpoints, service endpoints)
@@ -16,6 +17,13 @@ safety gates (no remote write on validation failure, production requires
 * R90 stamp-based backup selection (never mtime), unique backup names,
   candidate validation, pre-save of the current config, atomic restore,
   production rollback --yes
+* R91 ssh-target and remote-path allowlists, raw (unquoted) scp
+  destinations for SFTP-transport compatibility
+* R92 chronologically sortable backup stamps (microsecond component),
+  historical formats still selectable
+* R93 rollback candidates pass the full deploy validation before being
+  restored; invalid candidates are skipped
+* R94 nested '_remove' rejected at every depth, including inside arrays
 
 The isolated tests run the real remote command builders against a temporary
 directory with real bash (and a fake scp that copies files), so actual
@@ -424,7 +432,10 @@ class BackupNamingTests(unittest.TestCase):
         self.assertEqual(len(stamps), 50)
 
     def test_stamp_format(self):
-        self.assertRegex(cd._backup_stamp(), r"^\d{8}-\d{6}-[0-9a-f]{6}$")
+        # R92: the stamp carries a microsecond component so that backups
+        # created within the same second sort chronologically.
+        self.assertRegex(cd._backup_stamp(),
+                         r"^\d{8}-\d{6}-\d{6}-[0-9a-f]{6}$")
 
     def test_candidates_filter_and_sort(self):
         names = [
@@ -437,17 +448,24 @@ class BackupNamingTests(unittest.TestCase):
             "cfg.json.rollback",                      # legacy temp name
         ]
         cands = cd.backup_candidates(names, "cfg.json")
-        self.assertEqual([name for _stamp, name in cands],
+        self.assertEqual([name for _stamp, _micro, name in cands],
                          ["cfg.json.bak-20260102-000000-abcdef",
                           "cfg.json.bak-20260101-000000"])
 
-    def test_backup_plausible(self):
-        self.assertTrue(cd._backup_plausible(
-            json.dumps({"appName": "x", "models": [{"id": "m"}]})))
-        self.assertFalse(cd._backup_plausible("{truncated"))
-        self.assertFalse(cd._backup_plausible('{"appName": "x"}'))
-        self.assertFalse(cd._backup_plausible("[1, 2]"))
-        self.assertFalse(cd._backup_plausible('{"x": 1e400}'))
+    def test_backup_rejection(self):
+        # R93: a candidate passes only with the FULL deploy validation.
+        valid = {"appName": "x", "defaultModel": "m1",
+                 "models": [{"id": "m1", "baseUrl": "/llm", "model": "m"}]}
+        self.assertIsNone(cd._backup_rejection(json.dumps(valid), "staging"))
+        self.assertIsNotNone(cd._backup_rejection("{truncated", "staging"))
+        self.assertIsNotNone(cd._backup_rejection("[1, 2]", "staging"))
+        self.assertIsNotNone(cd._backup_rejection('{"appName": "x"}',
+                                                  "staging"))
+        self.assertIsNotNone(cd._backup_rejection('{"x": 1e400}', "staging"))
+        # structurally incomplete configs that the old plausibility check
+        # accepted are now rejected (this is the point of R93)
+        self.assertIsNotNone(cd._backup_rejection(
+            json.dumps({"appName": "x", "models": [{"id": "m"}]}), "staging"))
 
 
 class DeploySafetyTests(unittest.TestCase):
@@ -664,34 +682,39 @@ class IsolatedDeployTests(unittest.TestCase):
             self.assertIn("chmod", proc.stderr)          # error not suppressed
             self.assertFalse(os.path.exists(os.path.join(workdir, tmp_name)))
 
-    def test_deploy_path_with_space_isolated(self):
+    def test_deploy_path_with_space_rejected(self):
+        # R91: paths outside the documented allowlist are rejected before
+        # any remote call.  (Under the modern SFTP transport the old
+        # shell-quoted scp destination would have created a file whose name
+        # literally contained the quotes instead of the intended target.)
         rel = "dir with space/config.json"
         self.box.write_target(rel, "OLD CONTENT")
         rc = self.box.deploy("staging", rel)
-        self.assertEqual(rc, 0)
-        self.assertEqual(json.loads(self.box.read(rel)), cd.generate("staging"))
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.box.read(rel), "OLD CONTENT")
 
-    def test_deploy_path_with_apostrophe_isolated(self):
+    def test_deploy_path_with_apostrophe_rejected(self):
         rel = "d'irt/config.json"
         self.box.write_target(rel, "OLD CONTENT")
         rc = self.box.deploy("staging", rel)
-        self.assertEqual(rc, 0)
-        self.assertEqual(json.loads(self.box.read(rel)), cd.generate("staging"))
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.box.read(rel), "OLD CONTENT")
 
-    def test_deploy_path_with_glob_metachar_isolated(self):
+    def test_deploy_path_with_glob_metachar_rejected(self):
         rel = "wild*card/config.json"
         self.box.write_target(rel, "OLD CONTENT")
         rc = self.box.deploy("staging", rel)
-        self.assertEqual(rc, 0)
-        # the glob character stayed literal (no expansion happened)
-        self.assertEqual(json.loads(self.box.read(rel)), cd.generate("staging"))
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.box.read(rel), "OLD CONTENT")
 
 
 class IsolatedRollbackTests(unittest.TestCase):
     """R90 exercised end-to-end against real bash in a temp directory."""
 
     REL = "cfg/config.json"
-    VALID = json.dumps({"appName": "AIBuddy",
+    # R93: rollback candidates now pass the full deploy validation, so the
+    # fixture must be a genuinely valid config (defaultModel included).
+    VALID = json.dumps({"appName": "AIBuddy", "defaultModel": "m1",
                         "models": [{"id": "m1", "baseUrl": "/llm", "model": "m"}]})
 
     def setUp(self):
@@ -808,6 +831,248 @@ class IsolatedRollbackTests(unittest.TestCase):
                           mtime=0)
         rc = self.box.rollback("production", self.REL, yes=True)
         self.assertEqual(rc, 0)
+
+
+class SshTargetValidationTests(unittest.TestCase):
+    """R91: ssh destinations validated against a narrow allowlist."""
+
+    def test_plain_targets_accepted(self):
+        cd._check_ssh_target("kombrink@diphda.uberspace.de")
+        cd._check_ssh_target("holu@192.168.0.37")
+        cd._check_ssh_target("localhost")
+        cd._check_ssh_target("deploy-user_1@build-02.internal")
+
+    def test_leading_dash_rejected(self):
+        for bad in ["-oProxyCommand=touch PWNED", "--help", "-", "-x"]:
+            with self.assertRaises(cd.ConfigError):
+                cd._check_ssh_target(bad)
+
+    def test_whitespace_and_metacharacters_rejected(self):
+        for bad in ["user@host extra", "user@host;rm -rf /",
+                    "user@host|cmd", "user@host\n", "us er@host",
+                    "user@host/path", "user@host`id`", "user@host$(id)"]:
+            with self.assertRaises(cd.ConfigError):
+                cd._check_ssh_target(bad)
+
+    def test_colon_rejected(self):
+        # a colon would break the scp "host:path" destination parsing
+        with self.assertRaises(cd.ConfigError):
+            cd._check_ssh_target("user@host:22")
+
+    def test_empty_and_non_string_rejected(self):
+        for bad in ["", "   ", None, 42]:
+            with self.assertRaises(cd.ConfigError):
+                cd._check_ssh_target(bad)
+
+    def test_option_injection_via_deploy_cli_rejected(self):
+        # the --ssh override must never reach ssh as an option
+        with mock.patch.object(cd, "_run_remote") as remote:
+            rc = cd.cmd_deploy("staging", yes=False,
+                               ssh_override="-oProxyCommand=touch PWNED",
+                               path_override=None)
+        self.assertEqual(rc, 1)
+        remote.assert_not_called()
+
+
+class RemotePathAllowlistTests(unittest.TestCase):
+    """R91: remote paths restricted to a documented, quote-free set."""
+
+    def test_allowed_paths(self):
+        for path in ["ai-buddy-staging/hyoai-config.json",
+                     "hyoai/public/config.json",
+                     "/home/holu/hyoai/public/config.json",
+                     "a.b_c-d/e.json"]:
+            cd._check_remote_path(path)
+
+    def test_disallowed_paths(self):
+        for path in ["dir with space/cfg.json", "d'irt/cfg.json",
+                     'wild*card/cfg.json', 'quote"cfg.json', "a:b.json",
+                     "--yes.json", "a\nb.json", "~/cfg.json",
+                     "cfg$(id).json", "cfg;rm/cfg.json"]:
+            with self.assertRaises(cd.ConfigError):
+                cd._check_remote_path(path)
+
+    def test_scp_dest_is_raw_unquoted_path(self):
+        # R91: no shell quoting in the scp destination — validated paths
+        # need none, and quoting would become literal under SFTP transport.
+        self.assertEqual(cd._scp_dest("user@host", "dir/cfg.json"),
+                         "user@host:dir/cfg.json")
+
+    def test_default_targets_pass_new_validation(self):
+        for env in cd.VALID_ENVS:
+            cd._check_ssh_target(cd.TARGETS[env]["ssh"])
+            cd._check_remote_path(cd.TARGETS[env]["remote_path"])
+
+
+class BackupChronologyTests(unittest.TestCase):
+    """R92: same-second backups sort chronologically by microsecond."""
+
+    def test_stamp_has_microsecond_component(self):
+        self.assertRegex(cd._backup_stamp(),
+                         r"^\d{8}-\d{6}-\d{6}-[0-9a-f]{6}$")
+
+    def test_same_second_stamps_sort_chronologically(self):
+        # Twenty stamps in a tight loop; however many seconds they span,
+        # the candidate order must equal the reverse creation order.
+        stamps = [cd._backup_stamp() for _ in range(20)]
+        names = ["cfg.json.bak-" + s for s in stamps]
+        cands = cd.backup_candidates(names, "cfg.json")
+        ordered = [name for _stamp, _micro, name in cands]
+        self.assertEqual(ordered, sorted(names, reverse=True))
+
+    def test_historical_formats_still_selectable(self):
+        names = [
+            "cfg.json.bak-20260101-000000",               # plain historical
+            "cfg.json.bak-20260101-000000-abcdef",       # historical + hex
+            "cfg.json.bak-20260102-000000-123456",       # all-digit -> micro
+            "cfg.json.bak-20260102-000000-123456-ab12cd",  # new format
+        ]
+        cands = cd.backup_candidates(names, "cfg.json")
+        self.assertEqual(len(cands), 4)
+
+    def test_microsecond_outranks_historical_within_second(self):
+        names = [
+            "cfg.json.bak-20260101-000000-abcdef",        # historical
+            "cfg.json.bak-20260101-000000-000001-ab12cd",  # micro=000001
+        ]
+        cands = cd.backup_candidates(names, "cfg.json")
+        # the historical backup sorts as micro "000000" and is therefore
+        # considered older within the same second
+        self.assertEqual(cands[0][2],
+                         "cfg.json.bak-20260101-000000-000001-ab12cd")
+        self.assertEqual(cands[1][2],
+                         "cfg.json.bak-20260101-000000-abcdef")
+
+
+class RollbackValidationTests(unittest.TestCase):
+    """R93: rollback candidates pass the full deploy validation."""
+
+    REL = "cfg/config.json"
+
+    def setUp(self):
+        self.box = _Sandbox()
+
+    def tearDown(self):
+        self.box.cleanup()
+
+    def _make_backup(self, stamp, text):
+        name = os.path.join(self.box.workdir, self.REL + ".bak-" + stamp)
+        os.makedirs(os.path.dirname(name), exist_ok=True)
+        with open(name, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.utime(name, (0, 0))
+        return name
+
+    def _valid(self, **extra):
+        cfg = {"appName": "AIBuddy", "defaultModel": "m1",
+               "models": [{"id": "m1", "baseUrl": "/llm", "model": "m"}]}
+        cfg.update(extra)
+        return json.dumps(cfg)
+
+    def test_structurally_invalid_backup_skipped(self):
+        # a model without baseUrl fails the deploy validation
+        broken = json.dumps({"appName": "A", "defaultModel": "m1",
+                             "models": [{"id": "m1"}]})
+        self.box.write_target(self.REL, "CURRENT")
+        self._make_backup("20260202-000000-bbbbbb", broken)   # newest
+        self._make_backup("20260101-000000-aaaaaa", self._valid())  # older
+        rc = self.box.rollback("staging", self.REL)
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(self.box.read(self.REL)),
+                         json.loads(self._valid()))
+
+    def test_wrong_environment_endpoint_backup_skipped(self):
+        # a production-pinned endpoint in a staging rollback is rejected
+        foreign = json.dumps({"appName": "A", "defaultModel": "m1",
+                              "models": [{"id": "m1",
+                                          "baseUrl": "https://ai.kombrink.page/llm",
+                                          "model": "m"}]})
+        self.box.write_target(self.REL, "CURRENT")
+        self._make_backup("20260202-000000-bbbbbb", foreign)  # newest
+        self._make_backup("20260101-000000-aaaaaa", self._valid())
+        rc = self.box.rollback("staging", self.REL)
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(self.box.read(self.REL)),
+                         json.loads(self._valid()))
+
+    def test_secret_valued_backup_skipped(self):
+        secret = self._valid(apiKey="sk-live-not-a-real-key")
+        self.box.write_target(self.REL, "CURRENT")
+        self._make_backup("20260202-000000-bbbbbb", secret)   # newest
+        self._make_backup("20260101-000000-aaaaaa", self._valid())
+        rc = self.box.rollback("staging", self.REL)
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(self.box.read(self.REL)),
+                         json.loads(self._valid()))
+
+    def test_remove_metadata_backup_skipped(self):
+        with_remove = self._valid(_remove=["models"])
+        self.box.write_target(self.REL, "CURRENT")
+        self._make_backup("20260202-000000-bbbbbb", with_remove)
+        self._make_backup("20260101-000000-aaaaaa", self._valid())
+        rc = self.box.rollback("staging", self.REL)
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(self.box.read(self.REL)),
+                         json.loads(self._valid()))
+
+    def test_all_invalid_aborts_current_unchanged(self):
+        self.box.write_target(self.REL, "CURRENT")
+        self._make_backup("20260202-000000-bbbbbb", "{corrupt")
+        self._make_backup("20260101-000000-aaaaaa",
+                          self._valid(apiKey="sk-live-not-a-real-key"))
+        rc = self.box.rollback("staging", self.REL)
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.box.read(self.REL), "CURRENT")
+        # no pre-save backup was created (nothing was restored)
+        self.assertEqual(len(self.box.backups(self.REL)), 2)
+
+
+class NestedRemoveTests(unittest.TestCase):
+    """R94: '_remove' rejected reliably at every depth, including arrays."""
+
+    def _generate_with(self, overrides):
+        base = _write_temp(json.dumps(_minimal_config()))
+        ov = _write_temp(json.dumps(overrides))
+        try:
+            with mock.patch.object(cd, "BASE_PATH", base), \
+                 mock.patch.object(cd, "OVERRIDES_TEMPLATE", ov):
+                return cd.generate("staging")
+        finally:
+            os.unlink(base)
+            os.unlink(ov)
+
+    def test_remove_in_nested_object_rejected(self):
+        with self.assertRaises(cd.ConfigError):
+            self._generate_with({"uiDefaults": {"_remove": ["x"]}})
+
+    def test_remove_in_array_rejected(self):
+        with self.assertRaises(cd.ConfigError):
+            self._generate_with({"models": [{"_remove": ["x"]}]})
+
+    def test_remove_in_object_inside_array_rejected(self):
+        with self.assertRaises(cd.ConfigError):
+            self._generate_with(
+                {"uiDefaults": {"sampling": [{"_remove": ["x"]}]}})
+
+    def test_deeply_nested_combination_rejected(self):
+        with self.assertRaises(cd.ConfigError):
+            self._generate_with({"a": {"b": [{"c": {"_remove": ["x"]}}]}})
+
+    def test_top_level_remove_still_works(self):
+        cfg = self._generate_with({"_remove": ["no.such.path"],
+                                   "appName": "Renamed"})
+        self.assertEqual(cfg["appName"], "Renamed")
+        self.assertNotIn("_remove", cfg)
+
+    def test_merge_semantics_unchanged(self):
+        # dicts merge recursively, lists replace wholesale
+        cfg = self._generate_with({
+            "uiDefaults": {"sampling": {"maxTokens": -1}},
+            "models": [{"id": "only", "baseUrl": "/llm", "model": "m"}],
+        })
+        self.assertEqual(cfg["uiDefaults"]["sampling"], {"maxTokens": -1})
+        self.assertEqual(cfg["models"],
+                         [{"id": "only", "baseUrl": "/llm", "model": "m"}])
 
 
 if __name__ == "__main__":
