@@ -1,0 +1,328 @@
+<!DOCTYPE html>
+<!--
+  AI-Buddy theme test page (Task 17.1) - local visual acceptance only.
+  Demonstrates the extracted HyoAI tokens. The skin/mode selector is a
+  preview override for this page only; it never modifies HyoAI localStorage
+  values. No navigation, no registration, no statistics (Milestone 17 scope).
+  Fonts and the AI-Buddy logo follow in Task 17.2.
+-->
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI-Buddy Theme Test (Task 17.1)</title>
+<!-- Synchronous load: stored settings apply before the first paint (R113). -->
+<script src="assets/theme.js"></script>
+<link rel="stylesheet" href="assets/theme.css">
+<style>
+    /* Page layout only; every color/radius/shadow comes from theme tokens. */
+    * { box-sizing: border-box; }
+    body {
+        margin: 0;
+        padding: 2rem;
+        background: var(--background);
+        color: var(--foreground);
+        font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+        font-size: 15px;
+        line-height: 1.55;
+    }
+    main { max-width: 960px; margin: 0 auto; display: grid; gap: 1.25rem; }
+    h1 { font-size: 1.35rem; margin: 0 0 0.25rem; }
+    h2 { font-size: 1rem; margin: 0 0 0.75rem; }
+    p.sub { margin: 0; color: var(--muted-foreground); }
+    section {
+        background: var(--card);
+        color: var(--card-foreground);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-lg);
+        box-shadow: var(--elevation-surface);
+        padding: 1.25rem;
+    }
+    .row { display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: center; }
+    .panel {
+        border: 1px solid var(--border);
+        border-radius: var(--radius-md);
+        padding: 0.75rem 1rem;
+        min-width: 130px;
+    }
+    .panel.popover { background: var(--popover); color: var(--popover-foreground); }
+    .panel.muted { background: var(--muted); color: var(--muted-foreground); }
+    .panel.secondary { background: var(--secondary); color: var(--secondary-foreground); }
+    .panel.accent { background: var(--accent); color: var(--accent-foreground); }
+    button.btn {
+        font: inherit;
+        border: 1px solid var(--border);
+        border-radius: var(--radius-md);
+        padding: 0.45rem 0.9rem;
+        cursor: pointer;
+        background: var(--secondary);
+        color: var(--secondary-foreground);
+    }
+    button.btn.primary { background: var(--primary); color: var(--primary-foreground); border-color: var(--primary); }
+    button.btn.destructive { background: var(--destructive); color: var(--background); border-color: var(--destructive); }
+    button.btn.active { outline: 2px solid var(--ring); outline-offset: 2px; }
+    input.field {
+        font: inherit;
+        background: var(--background);
+        color: var(--foreground);
+        border: 1px solid var(--input);
+        border-radius: var(--radius-md);
+        padding: 0.45rem 0.7rem;
+        width: 100%;
+        max-width: 320px;
+    }
+    .ring-demo {
+        border: 1px solid var(--border);
+        border-radius: var(--radius-md);
+        padding: 0.5rem 0.8rem;
+        box-shadow: 0 0 0 3px var(--ring);
+        display: inline-block;
+    }
+    .swatch {
+        width: 74px; height: 46px;
+        border-radius: var(--radius-sm);
+        border: 1px solid var(--border);
+        display: flex; align-items: flex-end; justify-content: center;
+        font-size: 11px; padding-bottom: 3px;
+    }
+    .badge {
+        display: inline-block;
+        border-radius: var(--radius-sm);
+        padding: 0.2rem 0.6rem;
+        font-size: 12px;
+        border: 1px solid var(--border);
+    }
+    .badge.success { background: var(--success); color: var(--background); border-color: var(--success); }
+    .badge.destructive { background: var(--destructive); color: var(--background); border-color: var(--destructive); }
+    .radius-box {
+        background: var(--muted);
+        color: var(--muted-foreground);
+        border: 1px solid var(--border);
+        width: 86px; height: 58px;
+        display: flex; align-items: center; justify-content: center;
+        font-size: 11px;
+    }
+    .shadow-card {
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-lg);
+        padding: 0.8rem 1rem;
+        min-width: 150px;
+        font-size: 12px;
+    }
+    .shadow-card.surface { box-shadow: var(--elevation-surface); }
+    .shadow-card.raised { box-shadow: var(--elevation-raised); }
+    .shadow-card.overlay { box-shadow: var(--elevation-overlay); }
+    .shadow-card.mapped { box-shadow: var(--shadow-md); }
+    code.k {
+        font-family: ui-monospace, "JetBrains Mono", monospace;
+        font-size: 12px;
+        background: var(--muted);
+        color: var(--muted-foreground);
+        border-radius: var(--radius-sm);
+        padding: 0.1rem 0.35rem;
+    }
+    #resolution { font-size: 13px; }
+    #resolution table { border-collapse: collapse; width: 100%; }
+    #resolution td, #resolution th {
+        text-align: left;
+        padding: 0.25rem 0.6rem 0.25rem 0;
+        border-bottom: 1px solid var(--border);
+        vertical-align: top;
+    }
+    #resolution th { color: var(--muted-foreground); font-weight: 600; }
+    #preview-banner {
+        display: none;
+        background: var(--accent);
+        color: var(--accent-foreground);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-md);
+        padding: 0.5rem 0.9rem;
+        margin-bottom: 1rem;
+        font-size: 13px;
+    }
+    #preview-banner.on { display: block; }
+</style>
+</head>
+<body>
+<main>
+    <header>
+        <h1>AI-Buddy Theme Test</h1>
+        <p class="sub">Task 17.1 theme bridge &mdash; extracted HyoAI tokens, no fonts/logo yet (Task 17.2).</p>
+    </header>
+
+    <div id="preview-banner">Preview override active &mdash; browser settings are NOT modified (in-memory only).</div>
+
+    <section id="resolution-section">
+        <h2>Resolved settings (from actual browser storage)</h2>
+        <div id="resolution">loading&hellip;</div>
+    </section>
+
+    <section>
+        <h2>Temporary skin / mode selector (test page only)</h2>
+        <div class="row" id="skin-buttons"></div>
+        <div class="row" id="mode-buttons" style="margin-top:0.6rem"></div>
+        <div class="row" style="margin-top:0.6rem">
+            <button class="btn" id="reset-preview" type="button">Use browser settings</button>
+        </div>
+    </section>
+
+    <section>
+        <h2>Page background and text</h2>
+        <p>The page body uses <code class="k">--background</code> and <code class="k">--foreground</code>.
+           Muted text uses <code class="k">--muted-foreground</code>.</p>
+        <div class="row">
+            <div class="panel">Default surface (--card)</div>
+            <div class="panel popover">--popover</div>
+            <div class="panel muted">--muted</div>
+            <div class="panel secondary">--secondary</div>
+            <div class="panel accent">--accent</div>
+        </div>
+    </section>
+
+    <section>
+        <h2>Buttons</h2>
+        <div class="row">
+            <button class="btn primary" type="button">Primary (--primary)</button>
+            <button class="btn" type="button">Secondary (--secondary)</button>
+            <button class="btn destructive" type="button">Destructive (--destructive)</button>
+        </div>
+    </section>
+
+    <section>
+        <h2>Inputs and borders</h2>
+        <div class="row">
+            <input class="field" type="text" placeholder="Text field (--input border)" aria-label="Sample field">
+            <span class="ring-demo">Focus ring demo (--ring)</span>
+        </div>
+    </section>
+
+    <section>
+        <h2>Accent and chart colors</h2>
+        <div class="row" id="chart-swatches"></div>
+    </section>
+
+    <section>
+        <h2>Success and error states</h2>
+        <div class="row">
+            <span class="badge success">Success (--success)</span>
+            <span class="badge destructive">Error (--destructive)</span>
+        </div>
+    </section>
+
+    <section>
+        <h2>Radii</h2>
+        <div class="row">
+            <div class="radius-box" style="border-radius: var(--radius-sm)">--radius-sm</div>
+            <div class="radius-box" style="border-radius: var(--radius-md)">--radius-md</div>
+            <div class="radius-box" style="border-radius: var(--radius-lg)">--radius-lg</div>
+            <div class="radius-box" style="border-radius: var(--radius-xl)">--radius-xl</div>
+            <div class="radius-box" style="border-radius: var(--bubble-radius)">--bubble-radius</div>
+            <div class="radius-box" style="border-radius: var(--panel-radius)">--panel-radius</div>
+        </div>
+    </section>
+
+    <section>
+        <h2>Shadows (elevation)</h2>
+        <div class="row">
+            <div class="shadow-card surface">--elevation-surface</div>
+            <div class="shadow-card raised">--elevation-raised</div>
+            <div class="shadow-card overlay">--elevation-overlay</div>
+            <div class="shadow-card mapped">--shadow-md (mapped)</div>
+        </div>
+    </section>
+</main>
+
+<script>
+(function () {
+    "use strict";
+    var api = window.__aiBuddyTheme;
+    if (!api) {
+        document.getElementById("resolution").textContent =
+            "theme.js did not load (expected at assets/theme.js).";
+        return;
+    }
+
+    var banner = document.getElementById("preview-banner");
+    var resolution = document.getElementById("resolution");
+    var skinBox = document.getElementById("skin-buttons");
+    var modeBox = document.getElementById("mode-buttons");
+
+    /* Chart swatches (static content, literal token references). */
+    var swatchBox = document.getElementById("chart-swatches");
+    var swatches = [
+        ["--accent", "var(--accent)", "var(--accent-foreground)"],
+        ["chart-1", "var(--chart-1)", "var(--background)"],
+        ["chart-2", "var(--chart-2)", "var(--background)"],
+        ["chart-3", "var(--chart-3)", "var(--background)"],
+        ["chart-4", "var(--chart-4)", "var(--background)"],
+        ["chart-5", "var(--chart-5)", "var(--background)"]
+    ];
+    swatches.forEach(function (entry) {
+        var sw = document.createElement("div");
+        sw.className = "swatch";
+        sw.style.background = entry[1];
+        sw.style.color = entry[2];
+        sw.textContent = entry[0];
+        swatchBox.appendChild(sw);
+    });
+
+    /* Selector buttons: preview override only, never persisted. */
+    function makeButton(label, onClick) {
+        var b = document.createElement("button");
+        b.className = "btn";
+        b.type = "button";
+        b.textContent = label;
+        b.addEventListener("click", onClick);
+        return b;
+    }
+    api.SKIN_IDS.forEach(function (skin) {
+        skinBox.appendChild(makeButton(skin, function () { api.preview({ skin: skin }); }));
+    });
+    api.MODES.forEach(function (mode) {
+        modeBox.appendChild(makeButton(mode, function () { api.preview({ mode: mode }); }));
+    });
+    document.getElementById("reset-preview").addEventListener("click", function () {
+        api.resetPreview();
+    });
+
+    function esc(value) {
+        return String(value === null || value === undefined ? "(missing)" : value)
+            .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    }
+
+    function storedRow(label, raw) {
+        var shown = raw === null || raw === undefined ? "(missing)" : raw;
+        return "<tr><th>" + esc(label) + "</th><td><code class='k'>" + esc(shown) + "</code></td></tr>";
+    }
+
+    function render() {
+        var state = api.state();
+        if (!state) { return; }
+        var r = state.resolved;
+        var e = state.effective;
+        var html = "<table><tr><th></th><th>effective</th><th>source</th><th>stored raw value</th></tr>";
+        html += "<tr><th>Skin</th><td>" + esc(e.skin) + "</td><td>" + esc(r.sources.skin) + "</td><td>" + esc(r.stored.skin) + "</td></tr>";
+        html += "<tr><th>Mode</th><td>" + esc(e.mode) + (e.dark ? " (dark)" : " (light)") + "</td><td>" + esc(r.sources.mode) + "</td><td>" + esc(r.stored.mode) + "</td></tr>";
+        html += "<tr><th>Locale</th><td>" + esc(e.locale) + "</td><td>" + esc(r.sources.locale) + "</td><td>" + esc(r.stored.locale) + "</td></tr>";
+        html += "<tr><th>Motion</th><td>" + (e.motionOff ? "off" : "on") + "</td><td>" + esc(r.sources.motion) + "</td><td>" + esc(r.stored.motion) + "</td></tr>";
+        html += "</table>";
+        resolution.innerHTML = html;
+        banner.className = state.preview.skin || state.preview.mode ? "on" : "";
+        /* Mark the active selector buttons. */
+        var buttons = skinBox.querySelectorAll("button");
+        for (var i = 0; i < buttons.length; i++) {
+            buttons[i].className = "btn" + (state.preview.skin === api.SKIN_IDS[i] ? " active" : "");
+        }
+        var modeButtons = modeBox.querySelectorAll("button");
+        for (var j = 0; j < modeButtons.length; j++) {
+            modeButtons[j].className = "btn" + (state.preview.mode === api.MODES[j] ? " active" : "");
+        }
+    }
+
+    document.addEventListener("ab-theme-change", render);
+    render();
+})();
+</script>
+</body>
+</html>

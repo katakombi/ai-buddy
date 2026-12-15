@@ -26,7 +26,7 @@ Navigation.
 | Build-Prozess | `npm run build` → statischer Export `frontend/out/`, nie committet | [V] |
 | Routing-Variante | **A**: HyoAI bleibt unter `/`, Landingpage unter `/start/`, Einstieg per clientseitigem Gate-Skript (injiziert) | [E] |
 | Theme-Integration | automatisierte Extraktion der Token-Blöcke aus `frontend/app/globals.css` + `app/appearance/*.css` beim Website-Build, keine manuelle Farbpalette | [E] |
-| Font-Integration | woff2-Dateien des HyoAI-Builds werden beim Website-Build kopiert (OFL-lizenziert), `@font-face` mit stabilen Namen | [E] |
+| Font-Integration | woff2-Dateien des HyoAI-Builds werden beim Website-Build kopiert (OFL-lizenziert), `@font-face` mit stabilen Namen; die Zuordnung darf nicht über Dateinamen/Reihenfolge laufen (R115, Task 17.2) | [E] |
 | LocalStorage-Zugriff | strikt lesend, validiert, mit Fallback-Kette; nie schreiben, nie Werte ausgeben | [E] |
 | Navigationsoverlay | Web Component mit Shadow DOM, über das bestehende Injektionsmuster ausgeliefert | [E] |
 | Website-Stack | HTML + CSS + Vanilla-JS, Build-Skript in Python-3-Standardsbibliothek (Repo-Konvention) | [E] |
@@ -520,9 +520,12 @@ website/
      Namen (`inter-latin-*.woff2`, `outfit-latin-*.woff2`,
      `jetbrains-mono-latin-*.woff2`) + generierte `fonts.css` mit `@font-face`
      (`font-display: swap`). Wenn kein frischer Export vorhanden: Build bricht ab
-     (keine veralteten Fonts) [E].
-  3. **Logo:** `frontend/app/icon.svg` → `dist/assets/logo.svg` (+ `apple-icon.png`,
-     `favicon.ico` aus `frontend/app/`).
+     (keine veralteten Fonts) [E]. **R115 (Task 17.2):** die Zuordnung der
+     gehashten Font-Dateien darf nicht auf Dateinamen oder Reihenfolge beruhen;
+     17.2 muss inhaltsbasiert (Hash/Inhalt) zuordnen.
+  3. **Logo:** **von R118 überarbeitet (Task 17.2):** statt einer Extraktion aus
+     `frontend/app/icon.svg` entsteht ein eigenes AI-Buddy-SVG; HyoAI-Logo-Assets
+     werden nicht übernommen.
   4. **Assemblage:** je Seite `partials/` (header/footer/nav) in `pages/`-Template
      einsetzen, `site.css` + `theme.css` + `fonts.css` verlinken, `boot.js` (vor
      Paint) und `nav.js` (defer) einbinden, Mock-Daten nach `dist/data/` kopieren.
@@ -548,10 +551,14 @@ website/
 - Cross-Tab-Sync (optional, [E]): `window.addEventListener("storage", …)` — wenn ein
   anderer Tab den Skin in HyoAI wechselt, übernimmt die Website das neue Attribut
   ohne Reload. Nur lesen, nie schreiben.
-- Die Website **bindet kein Seed-Skript ein** und wird vom Server nur mit `nav.js`
-  (Overlay) bzw. `boot.js` ausgeliefert — ein Besuch der Website löst **nie** einen
-  HyoAI-Seed aus [V-Begründung: Seed-Injektion passiert nur in den `.html`-Antworten
-  von HyoAI-Pfaden; Website-Seiten sind eigene Dateien].
+- Die Website **bindet kein Seed-Skript ein**; das Theme-Modul selbst löst keinen
+  Seed aus und schreibt nie (testgestützt, Abschnitt 8.8). **R116 (Task 17.8, noch
+  offen):** die Server seeden derzeit *jede* `.html`-Antwort — einschließlich
+  künftiger Website-Unterpfade unter `/start/` usw. Die gewünschte Trennung
+  (pfad-scoped Injektion bzw. Ausschluss der Website-Pfade, damit die Website
+  HyoAI-Einstellungen nicht versehentlich über das Seed-Skript verändert) ist
+  **nicht** implementiert und Aufgabe von Task 17.8. Die lokale Testseite läuft
+  ohne Server-Injektion (reiner statischer Aufruf).
 - Akzente für die Website aus den Tokens: `--primary` (Links/Buttons),
   `--muted-foreground` (Sekundärtext), `--border`, `--card`/`--popover` (Flächen),
   `--elevation-*` (Schatten), Radien über `--radius-*` [E].
@@ -620,7 +627,9 @@ HyoAI-Prioritäten, damit Website und Chat visuell/sprachlich konsistent sind):
 - Keine Unterbrechung laufender Generierungen: Informationsansichten werden **in HyoAI
   im neuen Tab** geöffnet (`target="_blank"`, `rel="noopener"`) — ein voller
   Seitenwechsel würde laufende SSE-Ströme kappen; auf Website-Seiten (keine
-  Generierungen) normale Navigation [E].
+  Generierungen) normale Navigation [E]. **R119 (Task 17.6, offen):** das Öffnen
+  im neuen Tab entspricht nicht ganz dem ursprünglichen Overlay-Konzept; die
+  finale Entscheidung (neuer Tab vs. Overlay-Panel) fällt in Task 17.6.
 - Bewegung: respektiert `data-motion="off"` und `prefers-reduced-motion`
   (kein Slide/Fade, nur Sichtbarkeitswechsel) — Muster aus globals.css.
 - Inhalt: Links auf Landing (`/start/`), About (`/about/`), Testen (`/testen/`),
@@ -653,8 +662,8 @@ HyoAI-Prioritäten, damit Website und Chat visuell/sprachlich konsistent sind):
   (ein Pflegeort, kein manueller Duplikats-Drift).
 - `site.css` nutzt ausschließlich Theme-Tokens (keine eigenen Hex-Werte) — visuelle
   Nahtlosigkeit zur HyoAI-Optik ist die Kern-Anforderung.
-- Logo: aus `frontend/app/icon.svg` extrahiert (3.3); Responsive/Favicon-Varianten
-  aus dem Export kopiert.
+- Logo: **eigenes AI-Buddy-SVG (R118, Task 17.2)** — keine Extraktion aus
+  `frontend/app/icon.svg`, keine Kopie von HyoAI-Favicon/Varianten.
 - Übersetzungen: `assets/i18n/{de,en}.json`; de primär (Produkt-Sprache,
   `uiDefaults.lang: "de"`), en als Fallback-Katalog; Beim Build in die Seiten
   gerendert (statische Seiten, kein i18n-Runtime-Framework — "keine zusätzlichen
@@ -818,3 +827,209 @@ Hinweise:
 **Nicht untersucht (Außerhalb des Auftrags):** Gateway-Internas jenseits der
 Dokumentation, HyoAI-Upstream-Quellbaum auf gpu25 (`~/hyoai` @ 1.7.3, veraltet/
 ungebraucht laut Baseline), Bildgenerierungs-Backend, Proxmox/WoL/Gewell-Details.
+
+---
+
+## 8. Task 17.1: Theme-Bridge (Implementierungsstand)
+
+Stand: 2026-12-15, Branch `develop`, auf Commit `caf38e9` (Task 17.0). Umfang
+laut Task 17.1: Theme-Extraktion, clientseitige Theme-Auflösung, Pre-Paint-
+Initialisierung (R113), lokale Theme-Testseite, automatisierte Tests. Keine
+Font-Integration, kein Logo, keine Navigation, kein Deployment (Task 17.2 ff.).
+
+### 8.1 Dateilayout
+
+```
+website/
+  build.py                  Build: Theme-Extraktion + Modul-Injektion + Seiten-Assembly
+                            (Python-3-Standardsbibliothek, deterministisch)
+  .gitignore                dist/
+  src/
+    assets/theme.js         Client-Modul (Template mit Build-Platzhaltern)
+    pages/theme-test.html   lokale Theme-Testseite
+  test/
+    test_build.py           Build-Tests (unittest, 18)
+    theme.test.mjs          Auflösungs-Tests (node:test + node:vm, 15)
+    browser_compare.py      Chromium-Rechnwert-Vergleich (12 Kombinationen)
+  dist/                     erzeugt, gitignored (theme.css, theme.js,
+                            theme-test.html, config.json)
+```
+
+### 8.2 Build-Aufruf und lokaler Aufruf der Testseite
+
+```sh
+python3 website/build.py
+python3 -m http.server --directory website/dist 8080
+#  → http://127.0.0.1:8080/theme-test.html
+```
+
+Tests:
+
+```sh
+python3 -m unittest discover -s website/test -v
+node --test website/test/theme.test.mjs
+python3 website/test/browser_compare.py
+```
+
+Hinweis zur Abnahme: die Testseiten-Origin (`127.0.0.1:8080`) besitzt ein
+eigenes localStorage, unabhängig von den HyoAI-Origins
+(`ai-dev.kombrink.page`/`ai.kombrink.page`). Um die Übernahme echter HyoAI-
+Einstellungen zu prüfen, die Keys `lc:skin`, `theme`, `lc:locale`, `lc:motion`
+einmalig per DevTools auf der Test-Origin setzen. Die Selector-Schaltflächen
+sind Preview-Overrides (nur Speicher, kein Reload nötig) und verändern
+gespeicherte Werte nie.
+
+### 8.3 Extraktionsverfahren (R114)
+
+- `website/build.py` extrahiert gezielt und **wortgetreu** (kein universeller
+  CSS-Parser): die `:root`- und `.dark`-Blöcke aus `frontend/app/globals.css`
+  (flache Token-Blöcke, geschweift gematcht mit Comment-Überspringung;
+  verschachtelte Klammern oder At-Rules → Abbruch), die
+  `html[data-skin="X"]`- und `html[data-skin="X"].dark`-Blöcke aus
+  `frontend/app/appearance/*.css` sowie die abgeleiteten Radius-/Schatten-
+  Tokens aus dem `@theme inline`-Block (kontinuierlicher Bereich
+  `--radius-sm` … `--shadow-2xl`, wortgetreu inklusive Kommentare), erneut
+  unter `:root` ausgegeben — die Plain-CSS-Entsprechung des HyoAI-`@theme`
+  -Blocks. Damit sind indirekte Referenzen berücksichtigt: abgeleitete Radien
+  folgen Skin-Overrides von `--radius`, Schatten-Mappings folgen `--elevation-*`
+  (R114).
+- Reihenfolge der Ausgabe = HyoAI-Kaskade: Skin-Blöcke in Importreihenfolge von
+  `globals.css` (soft, contrast, warm, forest, dim), dann `:root`, dann `.dark`,
+  dann die abgeleiteten Tokens. Spezifität bleibt über die originalen Selektoren
+  erhalten (`html[data-skin=X]` 0,1,1 > `:root` 0,1,0;
+  `html[data-skin=X].dark` 0,2,1 > `.dark` 0,1,0).
+- Skin-IDs werden aus `frontend/types/settings.ts` (`SKIN_IDS`, `LOCALES`)
+  abgeleitet und gegen das Verzeichnis `appearance/` sowie die Importliste in
+  `globals.css` gegengeprüft; Abweichung → Abbruch mit verständlicher Meldung.
+- Validierung: Pflicht-Token-Sätze je Block (semantische Farben, Radien,
+  Elevationen, Sidebar, abgeleitete Tokens); fehlende oder umbenannte Tokens
+  führen zum Abbruch ("upstream structure changed") statt unvollständiges CSS
+  auszugeben. Ergänzungen (neue Tokens) gehen wortgetreu durch.
+- Determinismus: keine Zeitstempel, stabile Reihenfolge; zwei Builds sind
+  byte-identisch (Test).
+- Bewusst **nicht** extrahiert: Tailwind-`--color-*`-Aliasse und `--font-*`-
+  Mappings (die Website nutzt die semantischen Tokens direkt; Fonts folgen in
+  Task 17.2), `@layer`-/`@utility`-Blöcke, Keyframes.
+- Erzeugte Dateien (gitignored): `website/dist/assets/theme.css` (19.692 Bytes),
+  `website/dist/assets/theme.js` (9.477 Bytes nach ID-Injektion),
+  `website/dist/theme-test.html`, `website/dist/config.json` (Kopie von
+  `config/config.json` für die lokale uiDefaults-Demo; unverändert).
+
+### 8.4 Unterstützte Skins und Modi
+
+- 6 Skins × 2 Modi = 12 Kombinationen: `flat` (über `:root`/`.dark`), `soft`,
+  `contrast`, `warm`, `forest`, `dim` (je mit Light- und Dark-Block).
+- Token-Gruppen: semantische Farben (background/foreground/card/popover/
+  secondary/muted/accent/destructive/success/border/input/ring, chart-1..5),
+  Radien (Basis + abgeleitet sm..4xl, bubble, panel), Elevationen (+ Schatten-
+  Mappings), Sidebar-Tokens, Syntax-Highlight-Tokens, Scrollbar-Tokens (flat-
+  Basis). Skins überschreiben nur Deltas (`--destructive`/`--success`/
+  `--chart-*` bleiben flat-Werte); die uniformen 31/28-Token-Sätze aller fünf
+  Skin-Dateien sind verifiziert.
+
+### 8.5 Priorität der Browsereinstellungen (implementiert in theme.js)
+
+| Dimension | Priorität 1 | Priorität 2 | Priorität 3 | Priorität 4 |
+|---|---|---|---|---|
+| Skin | `lc:skin` (validiert gegen SKIN_IDS) | `uiDefaults.skin` | **warm** (AI-Buddy-Standard laut Task-17.1-Mandat) | — |
+| Modus | `theme` (light/dark/system) | `uiDefaults.theme` | `system` (matchMedia `prefers-color-scheme`, Change-Listener) | — |
+| Locale | `lc:locale` (validiert gegen LOCALES) | `uiDefaults.lang` | `navigator.language`-Präfix | `en` (HyoAI `UNSUPPORTED_BROWSER_LOCALE`) |
+| Motion | `lc:motion === "off"` → `data-motion="off"` | zusätzlich `prefers-reduced-motion: reduce` → `data-motion="off"` | — | — |
+
+- HyoAI-Modelle auf dem HTML-Wurzelelement: `data-skin`, `.dark`-Klasse, `lang`,
+  `data-motion` — identisch zu HyoAI.
+- Abweichung dokumentiert: HyoAI's eigenes `DEFAULT_SETTINGS.skin` ist `soft`;
+  die Website fällt bewusst auf `warm` zurück (Mandat Task 17.1).
+- **enforce/FORCE-Semantik:** das Website-Modul implementiert keinerlei Seed-Logik.
+  enforce/FORCE (seedVersion-Bump überschreibt nutzerdefinierte Werte) bleibt
+  vollständig beim serverseitigen Seed-Skript von `hyoai-serve.py`/
+  `serve-staging.py` (`docs/deployment/config-management.md` Abschnitt 4). Die
+  Website liest ausschließlich die vier Keys `lc:skin`, `theme`, `lc:locale`,
+  `lc:motion`; sie schreibt nie, greift nie auf `lc:config` oder API-Keys zu und
+  schreibt nie Seed-Marker (`lc:buddy-version/-prompt/-tools/-settings`). Keine
+  zweite Seed-Implementierung.
+
+### 8.6 Fallback-Verhalten (R113)
+
+- **Pre-Paint:** `theme.js` wird synchron in `<head>` geladen (kein defer/async);
+  gültige gespeicherte Werte werden während des Head-Parsens angewendet — vor dem
+  ersten Paint. Der optionale `config.json`-Fetch ist asynchron und blockiert
+  nicht; er füllt nur Lücken (fehlende/ungültige gespeicherte Werte) und
+  überschreibt gültige gespeicherte Werte nie → wiederkehrende Besucher sehen
+  keinen Light→Dark- oder Skin-Flash.
+- **Erstbesucher:** erster Paint mit warm + system + navigator-Locale; bei
+  Eintreffen der Config füllt `uiDefaults` die Lücken. In der aktiven Konfiguration
+  (skin warm, theme system, lang de) ändern sich Skin/Modus sichtbar nicht; nur
+  die Locale kann nach dem Fetch von navigator auf de umschalten (dokumentiert und
+  akzeptiert — ein blockierender Paint dafür würde R113 verletzen).
+- **Storage deaktiviert:** alle Zugriffe in try/catch; bei Exception → Fallback-
+  Kette ohne localStorage.
+- **Ungültige gespeicherte Werte:** Validierung gegen die ID-Mengen; Fehlschlag →
+  nächste Prioritätsstufe.
+- **Config nicht erreichbar:** lokale Fallbacks bleiben bestehen.
+- **Cross-Tab:** `storage`-Events lösen erneutes Auflösen aus; System-Theme- und
+  reduced-motion-Wechsel werden unmittelbar übernommen.
+
+### 8.7 Verhalten bei HyoAI-Upstream-Updates
+
+- Der Build validiert Struktur und Token-Vollständigkeit bei jedem Lauf; bei
+  Umbenennen/Fehlen (auch abgeleiteter Tokens) bricht er mit verständlicher
+  Meldung ab, statt unvollständiges CSS zu erzeugen (getestet: fehlende
+  globals.css, fehlende Skin-Datei, SKIN_IDS-Abweichung, verschachtelte Klammern,
+  entfernte abgeleitete und Kerntokens).
+- Ergänzende Upstream-Änderungen (neue Tokens) gehen wortgetreu durch.
+- Nach einem freigegebenen HyoAI-Release: `python3 website/build.py` erneut
+  ausführen; keine manuelle Palette-Pflege (einzige Quelle = HyoAI).
+
+### 8.8 Tests und Ergebnisse (2026-12-15)
+
+- `website/test/test_build.py`: **18 Tests grün** — Vollständigkeit (6 Skins ×
+  light/dark), Kaskadenreihenfolge, wortgetreue oklch-Werte, abgeleitete Tokens
+  (R114), keine Tailwind-Runtime/React, Determinismus, ID-Injektion, sechs
+  Fehlerfälle, Token-Auflösbarkeit von theme.css und Testseite, Demo-Abdeckung.
+- `website/test/theme.test.mjs`: **15 Tests grün** (node:test + node:vm, keine
+  neuen Dependencies) — synchrone Pre-Paint-Anwendung, kein Flash für
+  wiederkehrende Besucher, ungültige/fehlende gespeicherte Werte, Storage-
+  Fehler, Config-Fallback und nicht erreichbare Config, System-Theme-Wechsel,
+  Cross-Tab-Sync, Motion, Preview, **keine Schreibzugriffe** auf localStorage,
+  Lesezugriffe beschränkt auf die vier erlaubten Keys.
+- `website/test/browser_compare.py`: Headless-Chromium (`--dump-dom`) vergleicht
+  berechnete CSS-Werte gegen das reale HyoAI-kompilierte Stylesheet
+  (`frontend/out`) für alle 12 Skin×light/dark-Kombinationen: 34 Farbsonden
+  canvas-rasterisiert — **maximaler Delta 0/255**; 4 Radien-Sonden exakt
+  gleich; `--radius-xl`, `--radius-bubble`, `--radius-panel` und `--shadow-md`
+  sind ausdrücklich **nicht vergleichbar** (Tailwind tree-shakt sie aus dem
+  kompilierten CSS; quellenverifiziert in den Build-Tests); Schatten-Strings nur
+  informativ (0/36 string-gleich: Geometrie identisch, nur die Farbnserialisierung
+  unterscheidet sich, oklch vs hex — stichprobenweise verifiziert).
+- Visuelle Abnahme: Light-Ansicht (warm light, Auflösungs-Panel mit Config-Quellen
+  `config`) und erzwungene Dark-Ansicht (warm dark) per Chromium-Screenshot
+  gerendert und gesichtet.
+
+### 8.9 Review-Befunde R113–R119
+
+| ID | Befund | Behandlung |
+|---|---|---|
+| R113 | Theme-Initialisierung vor dem ersten Paint kollidiert möglicherweise mit dem asynchronen Config-Fetch | **behoben** (Task 17.1): synchrone Pre-Paint-Anwendung gespeicherter Werte; asynchroner Config-Fetch füllt nur Lücken; Tests + Screenshot-Abnahme (8.6, 8.8) |
+| R114 | Die Extraktion muss auch indirekt referenzierte CSS-Variablen und abgeleitete Tokens berücksichtigen | **behoben** (Task 17.1): abgeleitete Radius-/Schatten-Tokens wortgetreu aus `@theme inline` extrahiert und unter `:root` neu ausgegeben; Validierung + Tests (8.3, 8.8) |
+| R115 | Die Zuordnung gehashter Font-Dateien darf nicht auf Dateinamen oder Reihenfolge beruhen | **zurückgestellt** (Task 17.2): 17.2 muss inhaltsbasiert (Hash/Inhalt) zuordnen |
+| R116 | Die Dokumentation widerspricht sich hinsichtlich der Seed-Injektion auf Website-Seiten; die Website darf HyoAI-Einstellungen nicht versehentlich über das Seed-Skript verändern | **zurückgestellt** (Task 17.8): Server seeden derzeit jede `.html`-Antwort (inkl. künftiger Website-Unterpfade); pfad-scoped Injektion bzw. Ausschluss ist 17.8-Aufgabe; das Theme-Modul selbst löst keinen Seed aus und schreibt nie (testgestützt) |
+| R117 | Die Landingpage verlinkt auf `/`, das Gate würde einen Besucher ohne Key jedoch wieder zurückleiten | **zurückgestellt** (Task 17.7): Einstiegslogik muss den Landing→Chat-Link für Erstbesucher ohne Redirect-Loop behandeln |
+| R118 | Das dokumentierte Logo soll aus HyoAI stammen; wir wollen stattdessen unser eigenes SVG | **zurückgestellt** (Task 17.2): eigenes AI-Buddy-SVG; 3.3/3.7 berichtigt |
+| R119 | Informationsseiten sollen laut Entwurf in neuen Tabs geöffnet werden; das entspricht nicht ganz dem ursprünglichen Overlay-Konzept | **zurückgestellt** (Task 17.6): finale Overlay-Entscheidung fällt in 17.6 |
+
+### 8.10 Verbleibende Einschränkungen
+
+- Keine Font-Integration und kein Logo (Task 17.2); die Testseite nutzt den
+  System-Font-Stack.
+- Der Config-Fetch nutzt eine relative URL (`config.json` neben der Seite); ein
+  Deployment (Task 17.8) muss `__CONFIG_URL__` auf die servierte Origin
+  zeigen bzw. die Config bereitstellen.
+- Seed-Injektion in Website-`.html`-Antworten ist weiterhin Server-Verhalten
+  (R116 → Task 17.8); die lokale Testseite läuft ohne Server-Injektion.
+- `--font-*`-Mappings und Tailwind-`--color-*`-Aliasse sind bewusst nicht in
+  theme.css (die Plain-CSS-Website nutzt semantische Tokens).
+- Schatten-Token-Vergleich nur informativ (Serialisierungsunterschiede); die
+  tree-shaketen Radien-/Schatten-Tokens sind im Browser-Vergleich ausdrücklich
+  nicht vergleichbar (quellenverifiziert).
+- Kein Deployment, keine Produktions-/Staging-Änderung (Umfang Task 17.1).

@@ -1,0 +1,2 @@
+# Generated website artifacts (Task 17.1) - rebuild with: python3 website/build.py
+dist/
