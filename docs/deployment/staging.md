@@ -919,3 +919,136 @@ Der temporäre sudo-Grant wurde am Task-Ende entfernt, alle Testdateien
 (generierte Sprachaufnahme, Staging-Key-Kopie) auf gpu25 und Latitude
 vernichtet. Rollback: Backups zurückkopieren + `daemon-reload`, kein
 Neustart der geschützten Dienste erforderlich.
+
+## 14. Task 15f.3: Proxy- und Upload-Härtung (R98) (2026-12-15)
+
+### 14.1 Befund und gewählte Lösung
+
+Befund R98: `_proxy_gateway` in `staging/serve-staging.py` las den gesamten
+Request-Body mit `self.rfile.read(length)` in den Arbeitsspeicher, bevor er an
+das Go-Gateway weiterleitete. Jeder Upload wurde damit vollständig gepuffert,
+bevor das Gateway über Authentisierung und Ressourcen-Admission entschied; der
+Speicherbedarf wuchs linear mit der Upload-Größe, und frühe Gateway-Ablehnungen
+(401/403/429/503) erzwangen trotz Ablehnung den vollständigen Upload.
+
+Messbare Baseline vor dem Fix (öffentliche Kette, 1-MiB-JSON-Body mit
+ungültigem Key, `curl --limit-rate 50K`): Die 401-Antwort des Gateways erfolgte
+erst nach `time_total=20.49 s`, also erst nach vollständigem Upload.
+
+Gewählte Lösung: bedingungsloses Streaming des Request-Bodys über einen
+Raw-Socket-Forward mit zentraler Framing-Validierung und per-service
+Größenbegrenzung. `Expect: 100-continue` wurde bewusst nicht verwendet, weil
+sich dessen Semantik entlang der gesamten Kette (insbesondere der Uberspace-
+Plattformproxy) nicht verifizieren lässt; der Body wird daher immer inkrementell
+weitergeleitet.
+
+### 14.2 Body-Weiterleitung: Framing-Validierung und Streaming
+
+- Zentrale Framing-Validierung (`_validate_proxy_framing`): Erlaubt ist genau ein
+  nur aus Ziffern bestehender `Content-Length`. `Transfer-Encoding`, mehrfache
+  `Content-Length`-Header (auch bei gleichen Werten), nicht-ziffrige Werte und
+  widersprüchliches Framing werden mit einem kontrollierten 400 nebst
+  `Connection: close` abgelehnt. Ein fehlender `Content-Length` bedeutet 0;
+  Ziffernfolgen, die breiter sind als die dezimale Darstellung des Limits,
+  liefern einen Oversized-Sentinel und vermeiden unbounded Ganzzahl-Konvertierung.
+- Per-service Größenlimits: `/asr` nutzt `MAX_ASR_BODY` (16 MiB, entspricht dem
+  `max_body_bytes` der Gateway-/asr-Route), `/llm` nutzt `MAX_LLM_BODY` (32 MiB).
+  Überschreitet der deklarierte `Content-Length` das Limit, antwortet das Proxy
+  mit 413 (`_reject_proxy`), bevor der Body gelesen wird.
+- Streaming-Forward (`_stream_request_body`): Der Request-Head wird sofort an das
+  Gateway gesendet (`socket.create_connection`, `LLM_CONNECT_TIMEOUT`); danach
+  wird der Body in `PROXY_CHUNK`-Runden (64 KiB) über `rfile.read1()`
+  weitergeleitet. Jede Runde prüft per `select([gw], [], [], 0)` auf eine frühe
+  Gateway-Antwort; ein früher Fehler (EPIPE oder lesbarer Socket) wird sofort
+  relaiert und stoppt den Body-Transfer. Client-Abbrüche (BrokenPipe,
+  ConnectionReset, leerer Chunk) schließen den Gateway-Socket, wodurch die
+  Abbrechkaskade weitergegeben wird. Die Gesamtzeit ist durch `UPLOAD_TIMEOUT`
+  (120 s, monotone Deadline) begrenzt; das Client-Socket-Timeout wird pro
+  Leservorgang auf `min(remaining, PROXY_CHECK_CAP 2.0)` begrenzt und
+  anschließend auf den gespeicherten Wert zurückgesetzt, damit langsame SSE-Reader
+  keinen 2-s-Write-Timeout erleben.
+- Antwort-Relay (`_relay_gateway_response`) über
+  `http.client.HTTPResponse(gw_socket)` plus `begin()`: Ein deklariertes
+  `Content-Length` wird in 64-KiB-Chunks kopiert, andernfalls wird SSE zeilenweise
+  erneut chunked (ein Flush pro Zeile). Fehlerzuordnung: RemoteDisconnected,
+  BadStatusLine oder HTTPException ergeben 502, socket.timeout ergibt 504,
+  OSError ergibt 502. Client-Abbrüche werden bewusst geschluckt, damit die
+  Abbrechkaskade wirkt.
+- Eine Verbindungs-Wiederverwendung unterbleibt, wenn der Body nicht vollständig
+  gelesen wurde oder das Framing mehrdeutig war (`Connection: close` auf Reject-
+  und Abort-Pfaden).
+- Der Speicherbedarf ist unabhängig von der Upload-Größe (kein Voll-Puffern);
+  `test_bounded_memory_for_large_upload` weist ein RSS-Delta unter 4 MiB bei einem
+  16-MiB-Upload nach.
+
+### 14.3 Größen- und Zeitlimits
+
+| Grenze | Wert | Quelle |
+| --- | --- | --- |
+| LLM-Body-Limit | 32 MiB | `MAX_LLM_BODY` (Bestand) |
+| ASR-Body-Limit | 16 MiB | `MAX_ASR_BODY` (entspricht Gateway-/asr-`max_body_bytes`) |
+| Upload-Gesamtdeadline | 120 s | `UPLOAD_TIMEOUT` (monotone Gesamtdauer, nicht pro-read) |
+| Proxy-Check-Cap | 2.0 s | `PROXY_CHECK_CAP` (Client-Lesetimeout im Body-Loop) |
+| Connect-Timeout | 10 s | `LLM_CONNECT_TIMEOUT` (Bestand) |
+| Read-Timeout | 300 s | `LLM_READ_TIMEOUT` (Bestand) |
+
+Die Upload-Begrenzung ist eine begrenzte GESAMTDauer (monotone Deadline) und
+keine Per-Read-Timeouts; slow-drip-Uploads sind dadurch gedeckelt.
+
+### 14.4 Frühzeitige Gateway-Ablehnung und verbleibende Pufferung
+
+Nachweis über die öffentliche Kette (1-MiB-Body mit ungültigem Key,
+`--limit-rate 50K`):
+
+| Kennzahl | vor R98 | nach R98 |
+| --- | --- | --- |
+| Status | 401 | 401 |
+| `time_total` | 20.49 s | 2.00 s |
+| upload | 1048576 B (100 %) | 102400 B (10 %) |
+
+Die 401 erfolgte nach dem Fix, nachdem nur etwa 10 % des Bodys gesendet waren —
+die frühzeitige Gateway-Ablehnung erzwingt keinen vollständigen Upload mehr. Die
+Uberspace-Plattformproxy puffert den Body nicht vollständig (die 401 erreichte
+den Client, während dieser noch uploadete); der kleine Restwert von rund 100 KiB
+bzw. 2 s entspricht der Chunked-Granularität des Forwardings und keinem
+Voll-Puffern.
+
+### 14.5 Tests und Pre-Fix-Nachweis
+
+Die neue Suite `staging/test_serve_staging.py` (21 Tests; `serve-staging.py`
+besaß keine Suite) nutzt einen lokalen Raw-Socket-Mock-Upstream und echte
+HTTP-Verbindungen und deckt ab: reguläre JSON- und Multipart-Requests,
+byte-identische Weiterleitung, inkrementelle Weiterleitung vor Abschluss des
+Client-Uploads (5×64-KiB-Drip), begrenzter Speicher bei großem Upload,
+fehlender/ungültiger Key (401-Relay), fehlende Berechtigung (403-Relay), früher
+Gateway-Fehler mitten im Upload, Überschreiten der Größenlimits (413),
+ungültiger/mehrfacher `Content-Length` (400), `Transfer-Encoding` und
+widersprüchliches Framing (400), abgebrochener Upload, slow-drip,
+Verbindungs-Freigabe nach Fehler, erfolgreiche Folgeanfrage, unveränderte
+SSE-Relay und Abbruch während der Generierung.
+
+Pre-Fix-Nachweis in einem temporären Worktree bei 8edc2c9 (altes Buffering
+verifiziert): 7 Failure und 2 Error von 21, alle R98 zurechenbar; 12 Tests
+bestanden auch vor dem Fix (Grundweiterleitung, SSE-Relay, einfaches 401/403-
+Relay). Nach dem Fix: 21/21 grün.
+
+### 14.6 Deployment, Rollback und Grenzen
+
+Deployment (nur Staging, über den bestehenden Watchdog-Mechanismus): Sicherung
+`serve-staging.py.pre-15f3-20261215-094554` (0600, md5 `17dd7e67` = Vor-R98-Stand),
+neue `serve-staging.py` (md5 `a77cb957`), alten Prozess beendet, Watchdog startet
+den neuen Prozess mit `--llm-upstream 127.0.0.1:18889`.
+
+Rollback: `serve-staging.py.pre-15f3-20261215-094554` auf
+`~/ai-buddy-staging/serve-staging.py` zurückspielen (md5 gegen `17dd7e67`
+prüfen), Prozess beenden; der Watchdog startet automatisch den alten Stand.
+
+Grenzen der Lösung:
+- `Expect: 100-continue` wird bewusst nicht genutzt, weil sich dessen Semantik
+  entlang der Uberspace-Plattformproxy nicht verifizieren lässt.
+- Der `Handler` setzt `protocol_version` nicht auf HTTP/1.1; alle Antworten sind
+  HTTP/1.0 (Bestand, von R98 nicht geändert).
+- POST-Bodies an Nicht-Proxy-Routen (etwa `/mic/*`) werden weiterhin nicht
+  gelesen (vorbestehende Lücke, bewusst außerhalb von R98).
+- Die Uberspace-Plattformproxy puffert nicht vollständig, behält aber eine kleine
+  Chunked-Granularität (im Nachweis rund 100 KiB) bei.

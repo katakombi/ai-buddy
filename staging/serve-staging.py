@@ -41,6 +41,7 @@ import time
 import urllib.parse
 import mimetypes
 import re
+import select
 
 try:
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -67,6 +68,17 @@ DEFAULT_LLM_UPSTREAM = "127.0.0.1:18889"
 DEFAULT_MIC_DIR = os.path.expanduser("~/ai-buddy-staging/mic")
 MIC_MAX_SECONDS_DEFAULT = 60
 MAX_LLM_BODY = 32 * 1024 * 1024
+# task 15f.3 (R98): bounded streaming proxy for the gateway-routed paths.
+# MAX_ASR_BODY mirrors the gateway /asr max_body_bytes so an oversized
+# recording is rejected by the proxy before a round trip is wasted.
+MAX_ASR_BODY = 16 * 1024 * 1024
+PROXY_CHUNK = 65536              # bytes per streaming step (bounded memory)
+UPLOAD_TIMEOUT = 120.0           # total body-transfer deadline (R78 pattern)
+PROXY_CHECK_CAP = 2.0            # max seconds a body read blocks before the
+                                 # gateway is re-checked for an early response
+REJECT_DRAIN_LIMIT = 65536       # R58: bounded drain of a rejected body
+REJECT_DRAIN_SECONDS = 1.0       # R78: total drain budget
+CONTENT_LENGTH_RE = re.compile(r"[0-9]+")  # R79: single non-negative integer
 LLM_CONNECT_TIMEOUT = 10.0
 LLM_READ_TIMEOUT = 300.0
 MAX_CONNECTIONS = 32
@@ -734,104 +746,312 @@ class Handler(BaseHTTPRequestHandler):
         body = self._seed_html(body)
         self._send(404, body, "text/html; charset=utf-8")
 
+    def _validate_proxy_framing(self, max_body):
+        """R98/R79: central, unambiguous request-framing validation for the
+        gateway-routed paths (/llm/*, /asr/*).
+
+        Returns the validated body length, or None after sending a controlled
+        400 for invalid or ambiguous framing. Transfer-Encoding is rejected
+        (unsupported framing, also in combination with Content-Length);
+        Content-Length must be a single non-negative decimal integer --
+        duplicates (even with identical values), signs, comma-separated lists,
+        empty or non-numeric values are rejected instead of guessed. Extremely
+        large digit strings are treated as oversized without an unbounded
+        integer conversion. On rejection the connection is closed and no body
+        is drained, because the body extent is unknown.
+        """
+        if self.headers.get_all("transfer-encoding"):
+            self._reject_proxy(400, "transfer-encoding is not supported",
+                               "invalid_request_error")
+            return None
+        cl_values = self.headers.get_all("content-length")
+        if not cl_values:
+            return 0  # no declared body
+        if len(cl_values) > 1:
+            self._reject_proxy(400, "ambiguous content-length",
+                               "invalid_request_error")
+            return None
+        value = cl_values[0].strip()
+        if not CONTENT_LENGTH_RE.fullmatch(value):
+            self._reject_proxy(400, "invalid content-length",
+                               "invalid_request_error")
+            return None
+        digits = value.lstrip("0") or "0"
+        if len(digits) > len(str(max_body)):
+            return max_body + 1  # certainly oversized, no huge int conversion
+        return int(digits)
+
+    def _reject_proxy(self, status, message, ctype, length=0):
+        """Answer an error for a gateway-routed request that may carry a body.
+
+        The response goes out FIRST so a slowly arriving body can never delay
+        it (R58), then at most REJECT_DRAIN_LIMIT bytes are drained within a
+        total budget of REJECT_DRAIN_SECONDS (R78), and the connection is
+        closed so unread bytes can never desync a reused keep-alive socket
+        (R60). The error shape matches _error so clients parse it uniformly.
+        """
+        self.close_connection = True
+        body = json.dumps({"error": {"message": message,
+                                     "type": "invalid_request_error",
+                                     "code": ctype}}).encode("utf-8")
+        self._send(status, body, extra={"connection": "close"})
+        self._drain_request_bounded(length)
+
+    def _drain_request_bounded(self, length):
+        """Bounded best-effort drain of a rejected request body (R58/R78).
+
+        Reads at most REJECT_DRAIN_LIMIT bytes within a total budget of
+        REJECT_DRAIN_SECONDS. Every round performs a single underlying socket
+        read via read1(), which returns as soon as any data is available;
+        the socket timeout is re-armed from the remaining deadline before
+        every round and restored afterwards. Any timeout or reset simply ends
+        the drain -- the connection is closed by the caller either way.
+        """
+        if not (0 < length <= MAX_LLM_BODY):
+            return  # nothing sensible to drain (absent or oversized)
+        deadline = time.monotonic() + REJECT_DRAIN_SECONDS
+        remaining = min(length, REJECT_DRAIN_LIMIT)
+        read1 = getattr(self.rfile, "read1", None)
+        saved = None
+        try:
+            saved = self.connection.gettimeout()
+            while remaining > 0:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                try:
+                    self.connection.settimeout(left)
+                    if read1 is not None:
+                        chunk = read1(min(65536, remaining))
+                    else:
+                        chunk = self.rfile.read(min(65536, remaining))
+                except OSError:
+                    break  # timeout or reset: the drain budget is spent
+                if not chunk:
+                    break  # EOF
+                remaining -= len(chunk)
+        finally:
+            try:
+                self.connection.settimeout(saved)
+            except (OSError, TypeError, ValueError):
+                pass
+
     def _proxy_gateway(self):
         """Forward a gateway-routed path (/llm/* or /asr/*) to the gateway
         through the local wireproxy tunnel.
 
-        Streams the response back without extra buffering (SSE line by line),
-        propagates client cancellation by closing the upstream connection, and
-        bounds connect/read timeouts. Never logs headers, bodies or keys.
+        The request body is streamed incrementally (task 15f.3, R98): headers
+        go to the gateway first, then the body is forwarded in bounded chunks
+        while watching for an early gateway rejection, so a rejected request
+        never forces a full client upload and per-upload memory stays at one
+        chunk regardless of body size. The gateway remains the only
+        authentication instance; Authorization and x-api-key are forwarded
+        transparently and no preflight request is made. The response is
+        streamed back without extra buffering (SSE line by line), client
+        cancellation closes the upstream connection, and all timeouts are
+        bounded overall durations. Never logs headers, bodies or keys.
         """
         upstream = self.server.llm_upstream
         if not upstream:
             self._error(503, "gateway forwarding disabled", "server_error")
             return
         host, port = upstream
-        length_header = self.headers.get("content-length")
-        try:
-            length = int(length_header) if length_header else 0
-        except ValueError:
-            length = 0
-        if length > MAX_LLM_BODY:
-            self._error(413, "request body too large", "request_too_large")
+        # R98/R79: unambiguous framing first, then the per-service size cap.
+        path = self.path.split("?", 1)[0]
+        max_body = MAX_ASR_BODY if path.startswith("/asr") else MAX_LLM_BODY
+        length = self._validate_proxy_framing(max_body)
+        if length is None:
             return
-        body = self.rfile.read(length) if length else b""
-
+        if length > max_body:
+            self._reject_proxy(413, "request body too large",
+                               "request_too_large")
+            return
+        # R98: stream the request body incrementally instead of buffering it
+        # fully in RAM. The client's Content-Length is replaced by the single
+        # validated length so no duplicate or ambiguously framed header is
+        # ever forwarded; the gateway stays the only authentication instance.
         headers = {}
         for name, value in self.headers.items():
             low = name.lower()
             if low in HOP_BY_HOP or low.startswith("x-ai-buddy-") \
-                    or low.startswith("x-forwarded-") or low == "x-real-ip":
+                    or low.startswith("x-forwarded-") or low == "x-real-ip" \
+                    or low == "content-length":
                 continue
             headers[name] = value
-        if body:
-            headers["content-length"] = str(len(body))
+        if length:
+            headers["Content-Length"] = str(length)
 
-        conn = None
+        gw = None
         try:
-            # http.client takes a single scalar timeout (create_connection
-            # rejects tuples), so connect with the short timeout and then raise
-            # the per-operation timeout for the response: SSE reads may
-            # legitimately wait a long time between events.
-            conn = http.client.HTTPConnection(host, port, timeout=LLM_CONNECT_TIMEOUT)
-            conn.connect()
-            if conn.sock is not None:
-                conn.sock.settimeout(LLM_READ_TIMEOUT)
-            conn.request(self.command, self.path, body=body or None, headers=headers)
-            resp = conn.getresponse()
+            gw = socket.create_connection((host, port),
+                                          timeout=LLM_CONNECT_TIMEOUT)
+            gw.settimeout(LLM_READ_TIMEOUT)
+            head = ("%s %s HTTP/1.1\r\n" % (self.command, self.path)).encode(
+                "utf-8", "surrogateescape")
+            for name, value in headers.items():
+                head += ("%s: %s\r\n" % (name, value)).encode(
+                    "utf-8", "surrogateescape")
+            head += b"\r\n"
+            gw.sendall(head)
+            outcome = self._stream_request_body(gw, length)
+            if outcome == "abort":
+                # client disappeared mid-upload: the upstream connection is
+                # closed in the finally block so the cancellation propagates
+                return
+            self._relay_gateway_response(gw)
         except socket.timeout:
             self._error(504, "gateway timeout", "gateway_timeout")
-            if conn is not None:
-                conn.close()
-            return
         except OSError:
             self._error(502, "gateway unavailable", "server_error")
-            if conn is not None:
-                conn.close()
-            return
-
-        self.send_response(resp.status)
-        for name, value in resp.getheaders():
-            if name.lower() in HOP_BY_HOP or name.lower() == "content-length":
-                continue
-            self.send_header(name, value)
-        declared = resp.headers.get("content-length")
-        try:
-            if declared is not None and declared.isdigit():
-                self.send_header("content-length", declared)
-                self.end_headers()
-                remaining = int(declared)
-                while remaining > 0:
-                    chunk = resp.read(min(65536, remaining))
-                    if not chunk:
-                        break
-                    self.wfile.write(chunk)
-                    remaining -= len(chunk)
-            else:
-                # server-sent events: forward line by line as they arrive,
-                # chunked, with no extra buffering or pacing
-                self.send_header("transfer-encoding", "chunked")
-                self.end_headers()
-                while True:
-                    line = resp.readline()
-                    if not line:
-                        break
-                    self.wfile.write(b"%x\r\n" % len(line) + line + b"\r\n")
-                    self.wfile.flush()
-                self.wfile.write(b"0\r\n\r\n")
-            self.wfile.flush()
-        except socket.timeout:
-            # the gateway went silent mid-response: headers (and possibly part
-            # of the body) are already on the wire, so end the stream and close
-            # rather than hang on a dead upstream
-            self.close_connection = True
-        except (BrokenPipeError, ConnectionResetError):
-            # client cancelled: stop reading the gateway and close the upstream
-            # connection so the cancellation propagates to the adapter/upstream
-            pass
         finally:
-            if conn is not None:
-                conn.close()
+            if gw is not None:
+                try:
+                    gw.close()
+                except OSError:
+                    pass
+
+    def _stream_request_body(self, gw, length):
+        """Stream the request body to the gateway in bounded chunks while
+        watching for an early gateway rejection (task 15f.3, R98).
+
+        Returns "relay" when a gateway response is pending on the raw socket
+        (the body was fully forwarded, or the gateway answered early and the
+        remaining upload must not be forced), or "abort" when the client
+        disappeared mid-upload. Memory stays at one PROXY_CHUNK buffer
+        regardless of the total upload size. The whole transfer is bounded by
+        UPLOAD_TIMEOUT (R78: an overall duration, not just per-read timeouts);
+        each client read is capped at PROXY_CHECK_CAP so a stalled client
+        cannot hide a pending gateway rejection for long, and a send that
+        blocks beyond the remaining deadline fails the upload (gateway stall).
+        """
+        if length == 0:
+            return "relay"
+        deadline = time.monotonic() + UPLOAD_TIMEOUT
+        remaining = length
+        saved_timeout = None
+        try:
+            saved_timeout = self.connection.gettimeout()
+            while remaining > 0:
+                # early gateway response? non-blocking, checked every round
+                if select.select([gw], [], [], 0)[0]:
+                    # the gateway answered before the body was complete (an
+                    # early 401/403/413/429/503 or its own upload timeout):
+                    # stop forwarding and let the caller relay that response
+                    self.close_connection = True
+                    return "relay"
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise socket.timeout("upload deadline exceeded")
+                self.connection.settimeout(min(left, PROXY_CHECK_CAP))
+                try:
+                    chunk = self.rfile.read1(min(PROXY_CHUNK, remaining))
+                except socket.timeout:
+                    continue  # no client data yet: re-check the gateway
+                except (BrokenPipeError, ConnectionResetError):
+                    self.close_connection = True
+                    return "abort"
+                if not chunk:
+                    self.close_connection = True
+                    return "abort"  # client closed mid-upload
+                try:
+                    gw.settimeout(left)
+                    gw.sendall(chunk)
+                except socket.timeout:
+                    raise  # gateway stopped reading: bounded overall failure
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    # the gateway closed mid-upload; an error response may be
+                    # pending, so let the caller try to relay it
+                    self.close_connection = True
+                    return "relay"
+                remaining -= len(chunk)
+            return "relay"
+        finally:
+            if saved_timeout is not None:
+                try:
+                    self.connection.settimeout(saved_timeout)
+                except (OSError, TypeError, ValueError):
+                    pass
+
+    def _relay_gateway_response(self, gw):
+        """Read the gateway response from the raw socket and stream it to the
+        client without extra buffering (existing behavior preserved): a
+        declared Content-Length is copied in bounded chunks, otherwise (SSE)
+        lines are forwarded chunk-encoded as they arrive. A mid-stream timeout
+        or client cancellation ends the stream and closes rather than hanging
+        on a dead upstream. Errors before the first response byte is relayed
+        are mapped to 502/504; this method never raises to the caller.
+        """
+        resp = http.client.HTTPResponse(gw)
+        try:
+            gw.settimeout(LLM_READ_TIMEOUT)
+            try:
+                resp.begin()
+            except http.client.RemoteDisconnected:
+                self._error(502, "gateway closed without response",
+                            "server_error")
+                return
+            except http.client.BadStatusLine:
+                self._error(502, "gateway protocol error", "server_error")
+                return
+            except http.client.HTTPException:
+                self._error(502, "gateway protocol error", "server_error")
+                return
+            except socket.timeout:
+                self._error(504, "gateway timeout", "gateway_timeout")
+                return
+            except OSError:
+                self._error(502, "gateway unavailable", "server_error")
+                return
+            self.send_response(resp.status)
+            for name, value in resp.getheaders():
+                if (name.lower() in HOP_BY_HOP
+                        or name.lower() == "content-length"):
+                    continue
+                self.send_header(name, value)
+            declared = resp.headers.get("content-length")
+            try:
+                if declared is not None and declared.isdigit():
+                    self.send_header("content-length", declared)
+                    self.end_headers()
+                    remaining = int(declared)
+                    while remaining > 0:
+                        chunk = resp.read(min(65536, remaining))
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        remaining -= len(chunk)
+                else:
+                    # server-sent events: forward line by line as they arrive,
+                    # chunked, with no extra buffering or pacing
+                    self.send_header("transfer-encoding", "chunked")
+                    self.end_headers()
+                    while True:
+                        line = resp.readline()
+                        if not line:
+                            break
+                        self.wfile.write(b"%x\r\n" % len(line) + line
+                                         + b"\r\n")
+                        self.wfile.flush()
+                    self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+            except socket.timeout:
+                # the gateway went silent mid-response: headers (and possibly
+                # part of the body) are already on the wire, so end the stream
+                # and close rather than hang on a dead upstream
+                self.close_connection = True
+            except (BrokenPipeError, ConnectionResetError):
+                # client cancelled: stop reading the gateway so the
+                # cancellation propagates to the adapter/upstream
+                pass
+        except OSError:
+            # failed before or while starting the relay; the connection is
+            # closed by the caller's finally block
+            self.close_connection = True
+        finally:
+            try:
+                resp.close()
+            except OSError:
+                pass
 
 
 def main():
