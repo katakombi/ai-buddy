@@ -1,0 +1,192 @@
+diff --git a/frontend/components/chat/view/ChatEmptyState.tsx b/frontend/components/chat/view/ChatEmptyState.tsx
+index 27201fb..093b95b 100644
+--- a/frontend/components/chat/view/ChatEmptyState.tsx
++++ b/frontend/components/chat/view/ChatEmptyState.tsx
+@@ -3,6 +3,7 @@
+ import { FileWarning } from "lucide-react";
+ import { useTranslations } from "next-intl";
+ 
++import { AIBuddyLogo } from "@/components/common/AIBuddyLogo";
+ import { useStore } from "@/hooks/useStore";
+ import { modelsStore } from "@/lib/stores/models";
+ 
+@@ -19,6 +20,7 @@ export function ChatEmptyState() {
+ 
+     return (
+         <div className="flex flex-col items-center gap-4 px-8 pb-6 text-center">
++            <AIBuddyLogo className="mb-2" />
+             <h2 className="font-display text-2xl font-semibold">
+                 {t("emptyTitle", { name: appName || t("emptyTitleDefaultName") })}
+             </h2>
+diff --git a/frontend/components/common/AIBuddyLogo.tsx b/frontend/components/common/AIBuddyLogo.tsx
+new file mode 100644
+index 0000000..f33eff0
+--- /dev/null
++++ b/frontend/components/common/AIBuddyLogo.tsx
+@@ -0,0 +1,66 @@
++"use client";
++
++import { useId } from "react";
++
++/*
++ * Geometry of the operator-provided AI-Buddy logo, taken verbatim from
++ * website/src/assets/aibuddy-icon.svg (two overlapping speech bubbles plus
++ * the face group). Colors are derived from the active HyoAI design tokens
++ * with exactly the same expressions as the website build (website/build.py,
++ * logo_svg): large bubble --primary, front bubble a 55% primary tint, the
++ * intersection a 22% tint, the face --foreground. No separate palette, no
++ * theme listeners and no storage access: the CSS variables restyle the logo
++ * immediately whenever a skin or mode changes.
++ */
++const BUBBLE_LARGE =
++    "M126 15 C64 8 15 48 15 108 C15 135 26 156 40 170 L30 198 Q28 207 38 203 L72 187 C91 195 113 198 135 192 C187 179 211 137 204 91 C198 48 169 20 126 15Z";
++const BUBBLE_SMALL =
++    "M146 76 C205 67 243 104 243 157 C243 183 232 202 218 216 L223 240 Q224 247 215 243 L185 229 C164 238 139 240 115 232 C67 216 48 180 55 140 C62 102 98 82 146 76Z";
++const EYES = [
++    { cx: 110, cy: 124, r: 9 },
++    { cx: 154, cy: 124, r: 9 },
++];
++const SMILE =
++    "M102 145 Q132 149 162 145 Q166 145 165 151 C161 190 104 190 99 151 Q98 145 102 145Z";
++const FACE_TRANSFORM = "rotate(-10 132 140)";
++
++const FILL_LARGE = "var(--primary)";
++const FILL_SMALL = "color-mix(in oklab, var(--primary) 55%, var(--background))";
++const FILL_OVERLAP = "color-mix(in oklab, var(--primary) 22%, var(--background))";
++const FILL_FACE = "var(--foreground)";
++
++export function AIBuddyLogo({ className }: { className?: string }) {
++    // useId yields per-instance unique ids; only alphanumerics are kept so
++    // the ids stay safe inside href="#..." and url(#...) references.
++    const uid = useId().replace(/[^A-Za-z0-9]/g, "");
++    const idLarge = `ab-logo-large-${uid}`;
++    const idSmall = `ab-logo-small-${uid}`;
++    const idOverlap = `ab-logo-overlap-${uid}`;
++
++    return (
++        <svg
++            className={className ? `size-24 ${className}` : "size-24"}
++            viewBox="0 0 256 256"
++            role="img"
++            aria-label="AI-Buddy"
++            xmlns="http://www.w3.org/2000/svg"
++        >
++            <defs>
++                <path id={idLarge} d={BUBBLE_LARGE} />
++                <path id={idSmall} d={BUBBLE_SMALL} />
++                <clipPath id={idOverlap}>
++                    <use href={`#${idLarge}`} />
++                </clipPath>
++            </defs>
++            <use href={`#${idLarge}`} fill={FILL_LARGE} />
++            <use href={`#${idSmall}`} fill={FILL_SMALL} />
++            <use href={`#${idSmall}`} clipPath={`url(#${idOverlap})`} fill={FILL_OVERLAP} />
++            <g fill={FILL_FACE} transform={FACE_TRANSFORM}>
++                {EYES.map((eye) => (
++                    <circle key={`${eye.cx}`} cx={eye.cx} cy={eye.cy} r={eye.r} />
++                ))}
++                <path d={SMILE} />
++            </g>
++        </svg>
++    );
++}
+\ No newline at end of file
+diff --git a/frontend/components/common/__tests__/AIBuddyLogo.test.tsx b/frontend/components/common/__tests__/AIBuddyLogo.test.tsx
+new file mode 100644
+index 0000000..c34ac9a
+--- /dev/null
++++ b/frontend/components/common/__tests__/AIBuddyLogo.test.tsx
+@@ -0,0 +1,92 @@
++import { readFileSync } from "node:fs";
++import { fileURLToPath } from "node:url";
++
++import { renderToStaticMarkup } from "react-dom/server";
++import { describe, expect, it } from "vitest";
++
++import { AIBuddyLogo } from "@/components/common/AIBuddyLogo";
++
++// The operator-provided source geometry the component must reproduce verbatim.
++const SOURCE_SVG = readFileSync(
++    fileURLToPath(new URL("../../../../website/src/assets/aibuddy-icon.svg", import.meta.url)),
++    "utf-8",
++);
++
++function sourceGeometry() {
++    const defsPaths = [...SOURCE_SVG.matchAll(/<path id="\w+" d="([^"]+)"/g)].map((m) => m[1]);
++    const circles = [...SOURCE_SVG.matchAll(/<circle cx="(\d+)" cy="(\d+)" r="(\d+)"/g)].map(
++        (m) => ({ cx: Number(m[1]), cy: Number(m[2]), r: Number(m[3]) }),
++    );
++    const face = SOURCE_SVG.match(/<g fill="[^"]+" transform="([^"]+)"/);
++    const smile = SOURCE_SVG.match(/<path d="(M102[^"]+)"/);
++    return { paths: defsPaths, circles, transform: face ? face[1] : null, smile: smile ? smile[1] : null };
++}
++
++// All ids defined and all references used inside one rendered markup.
++function idSets(html: string) {
++    const defined = [...html.matchAll(/ id="([^"]+)"/g)].map((m) => m[1]);
++    const referenced = [
++        ...[...html.matchAll(/href="#([^"]+)"/g)].map((m) => m[1]),
++        ...[...html.matchAll(/url\(#([^)]+)\)/g)].map((m) => m[1]),
++    ];
++    return { defined, referenced };
++}
++
++describe("AIBuddyLogo", () => {
++    it("renders unique internal ids per instance and resolves every reference", () => {
++        // both instances inside one render, like two logos on one page
++        const html = renderToStaticMarkup(
++            <>
++                <AIBuddyLogo />
++                <AIBuddyLogo />
++            </>,
++        );
++        const svgs = html.split("<svg").slice(1);
++        expect(svgs).toHaveLength(2);
++        const sets = svgs.map(idSets);
++        const [a, b] = sets;
++        expect(a.defined.length).toBeGreaterThan(0);
++        expect(b.defined.length).toBeGreaterThan(0);
++        // ids of different instances never collide
++        expect(a.defined.filter((id) => b.defined.includes(id))).toEqual([]);
++        // every reference inside each instance resolves within that instance
++        for (const set of sets) {
++            expect(set.referenced.filter((ref) => !set.defined.includes(ref))).toEqual([]);
++        }
++    });
++
++    it("derives all colors from the active HyoAI design tokens", () => {
++        const html = renderToStaticMarkup(<AIBuddyLogo />);
++        expect(html).toContain('fill="var(--primary)"');
++        expect(html).toContain("color-mix(in oklab, var(--primary) 55%, var(--background))");
++        expect(html).toContain("color-mix(in oklab, var(--primary) 22%, var(--background))");
++        expect(html).toContain('fill="var(--foreground)"');
++        // no hardcoded palette colors anywhere in the logo
++        expect(html).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
++    });
++
++    it("reproduces the source SVG geometry verbatim", () => {
++        const geo = sourceGeometry();
++        const html = renderToStaticMarkup(<AIBuddyLogo />);
++        expect(geo.paths).toHaveLength(2);
++        expect(geo.circles).toHaveLength(2);
++        expect(html).toContain(`d="${geo.paths[0]}"`);
++        expect(html).toContain(`d="${geo.paths[1]}"`);
++        for (const circle of geo.circles) {
++            expect(html).toContain(
++                `<circle cx="${circle.cx}" cy="${circle.cy}" r="${circle.r}"`,
++            );
++        }
++        expect(html).toContain(`transform="${geo.transform}"`);
++        expect(html).toContain(`d="${geo.smile}"`);
++    });
++
++    it("is an accessible 96px image without extra wordmark", () => {
++        const html = renderToStaticMarkup(<AIBuddyLogo />);
++        expect(html).toContain('role="img"');
++        expect(html).toContain('aria-label="AI-Buddy"');
++        expect(html).toContain('class="size-24"');
++        // no text nodes: the logo carries no wordmark of its own
++        expect(html).not.toMatch(/<text[\s>]/);
++    });
++});
+\ No newline at end of file
