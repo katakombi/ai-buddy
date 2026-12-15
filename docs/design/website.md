@@ -1191,3 +1191,32 @@ innerhalb ihres Wrappers).
 - Font-Auslieferung setzt den HyoAI-Static-Export voraus (9.2); ohne Export kein
   Build.
 - Kein Deployment, keine Staging-/Produktionsänderung (Umfang Task 17.2).
+
+### 9.10 Hosting der Testseite auf aibuddy4.me (2026-12-15)
+
+Auf Betreiber-Wunsch wird die gebaute Testseite statisch auf Uberspace
+(diphda) gehostet und über den Uberspace-Web-Backend-Mechanismus unter
+`https://aibuddy4.me` erreichbar gemacht:
+
+- Inhalt: `website/dist/` (Build-Artefakt, gitignored) wird per tar nach
+  `~/aibuddy4-site/` auf diphda kopiert (Verzeichnisse 0755, Dateien 0644);
+  Inhalts-Updates benötigen keinen Dienst-Neustart.
+- Server: `python3.12 -m http.server 8891 --bind 0.0.0.0 --directory
+  ~/aibuddy4-site` (0.0.0.0, weil der Uberspace-Plattform-Proxy Loopback
+  nicht erreicht — gleiche Präzedenz wie serve-staging.py); PID-Datei
+  `~/aibuddy4-site.pid`, Log `~/logs/aibuddy4-site.log`.
+- Backend-Schaltung: `uberspace web backend set aibuddy4.me --http --port
+  8891`. Zuvor zeigte der Web-Backend-Eintrag von `aibuddy4.me` auf
+  `http:8888` (Produktions-Tunnel); diese Alias-Bereitstellung wird durch
+  das statische Test-Backend ersetzt.
+- Seiten: `/` (Hub mit Links zu beiden Demoseiten), `/layout-test.html`,
+  `/theme-test.html`; Assets unter `/assets/` (inkl. Fonts und i18n-Katalogen).
+  Keine Seed-Injektion (reiner Static-Server), damit die Testseite niemals
+  HyoAI-Einstellungen ändern kann (R116).
+- Rollback: `uberspace web backend set aibuddy4.me --http --port 8888`
+  (früherer Zustand) sowie Stoppen des Servers über die PID-Datei.
+- Verifikation (2026-12-15): alle Seiten und Assets 200; `ai.kombrink.page`
+  und `ai-dev.kombrink.page` unverändert (identische Content-Length wie vor
+  der Umschaltung).
+- Hinweis: der Hub (`website/src/pages/index.html`) wurde im Build als
+  `dist/index.html` ergänzt, damit die Domain eine Root-Seite hat.

@@ -727,6 +727,11 @@ def assemble(out_dir: Path, repo_root: Path) -> dict:
         raise BuildError(f"missing layout test page source: {layout_src}")
     render_page(repo_root, layout_src, out_dir / "layout-test.html", "Layout-Demo")
 
+    index_src = repo_root / "website" / "src" / "pages" / "index.html"
+    if not index_src.is_file():
+        raise BuildError(f"missing index page source: {index_src}")
+    render_page(repo_root, index_src, out_dir / "index.html", "Testseiten")
+
     config_src = repo_root / "config" / "config.json"
     if not config_src.is_file():
         raise BuildError(f"missing config source: {config_src}")
