@@ -709,4 +709,6 @@ Adapter nicht (Fail-Closed, kein schutzloser Betrieb). Die
 Applikations-Prüfungen (Gateway-Secret, vertrauenswürdige Quell-IP) bleiben
 unverändert bestehen. Zugriffsschutz-Tests, Rollback und der Task-16b-Plan
 für die spätere Produktionshärtung: `docs/deployment/staging.md` §§ 9.11
-und 10.
+und 10. Die Isolation-Artefakte sind seit Task 15f.1 unter
+`adapter/deploy/isolation/` versioniert (Rules-Datei, gehärtetes Apply-
+Skript, Unit, Install-/Rollback-README); Details: `docs/deployment/staging.md` § 12.

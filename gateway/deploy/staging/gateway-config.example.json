@@ -9,6 +9,16 @@
       "required_privilege": "service.llm",
       "resource_pool": "llm-staging",
       "upstream_secret_file": "gateway-auth.txt"
+    },
+    {
+      "prefix": "/asr",
+      "upstream": "http://10.78.0.10:5092",
+      "strip_prefix": true,
+      "required_privilege": "service.asr",
+      "resource_pool": "stt-staging",
+      "max_body_bytes": 16777216,
+      "upload_timeout_seconds": 30,
+      "response_header_timeout_seconds": 120
     }
   ],
   "resource_pools": {
@@ -18,6 +28,13 @@
       "max_concurrent": 2,
       "max_queue_size": 4,
       "max_wait_seconds": 10
+    },
+    "stt-staging": {
+      "requests_per_minute": 30,
+      "burst": 2,
+      "max_concurrent": 1,
+      "max_queue_size": 2,
+      "max_wait_seconds": 30
     }
   }
 }

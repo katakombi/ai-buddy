@@ -1,0 +1,64 @@
+#!/bin/sh
+# Idempotently and atomically apply the AI-Buddy interface isolation ruleset
+# (task 15d.5c, R81; extended for STT in task 15e.2; hardened in task 15f.1,
+# R84).
+#
+# Hardening compared to the previous two-step version:
+# - The ruleset is installed as ONE nft transaction: an optional
+#   "delete table" statement and the table definition are concatenated into a
+#   single temporary file and applied with one "nft -f" call. nft executes the
+#   whole file atomically, so the protected ports (8886, 5092) are never
+#   briefly unprotected during a reload (the old delete-then-create sequence
+#   had a gap between the two commands).
+# - The marker /run/aibuddy-isolation.active is removed BEFORE any rule
+#   change, so a stale marker can never survive a failed installation and the
+#   adapter start gate stays fail-closed.
+# - After installation the active rules are verified against the expected
+#   rule signatures; the marker is only set once the verification passes.
+# - Any failure exits non-zero; the unit then fails and the adapter refuses
+#   to start (no unprotected start).
+#
+# Known limit (documented, task 15f.1): if the table is removed MANUALLY while
+# the unit stays active, nothing detects it here (no polling daemon by design).
+# Fail-closed protection covers installation and service lifecycle failures.
+set -eu
+
+RULES_FILE=/etc/aibuddy-isolation.nft
+MARKER=/run/aibuddy-isolation.active
+NFT=/usr/sbin/nft
+
+# Fail closed from the start: drop any stale marker before touching rules.
+rm -f "$MARKER"
+
+# Build a single transaction file so the reload is atomic (delete + create in
+# one "nft -f" call). On first install the table does not exist, so the delete
+# statement is only added when the table is present.
+TX_FILE=$(mktemp /tmp/aibuddy-isolation.XXXXXX)
+trap 'rm -f "$TX_FILE"' EXIT
+: > "$TX_FILE"
+if $NFT list table inet aibuddy_isolation >/dev/null 2>&1; then
+	printf 'delete table inet aibuddy_isolation;\n' >> "$TX_FILE"
+fi
+cat "$RULES_FILE" >> "$TX_FILE"
+
+# One transaction: everything is applied together or not at all.
+$NFT -f "$TX_FILE"
+
+# Verify the rules are actually active before declaring success. If this
+# fails the marker stays absent and the unit fails (fail-closed).
+INSTALLED=$($NFT list chain inet aibuddy_isolation input)
+for RULE in \
+	'iifname "lo" accept' \
+	'tcp dport 8886 iifname != "aibuddy-backend" drop' \
+	'tcp dport 8886 ip saddr != 10.78.0.1 drop' \
+	'tcp dport 5092 iifname != "aibuddy-backend" drop' \
+	'tcp dport 5092 ip saddr != 10.78.0.1 drop'
+do
+	printf '%s\n' "$INSTALLED" | grep -qF "$RULE" || {
+		echo "isolation verification failed: missing rule: $RULE" >&2
+		exit 1
+	}
+done
+
+# Rules verified active: set the marker the adapter start gate waits for.
+touch "$MARKER"

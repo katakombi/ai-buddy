@@ -1,0 +1,40 @@
+# AI-Buddy adapter interface isolation rules (gpu25, staging).
+#
+# System-level oneshot unit that installs the dedicated nftables table
+# aibuddy_isolation (task 15d.5c, R81; extended for the STT port in task
+# 15e.2; hardened in task 15f.1, R84). It only ever touches its own table:
+# no global firewall rules are replaced and no foreign tables are modified.
+#
+# Hardened marker handling (R84): the apply script removes the marker BEFORE
+# any rule change, installs the rules as one atomic nft transaction and only
+# sets the marker after verifying the active rules. ExecStartPost re-checks
+# the marker, so a failed rule installation can never leave a stale marker
+# behind and the adapter start gate stays fail-closed.
+#
+# Deploy with (see README.md in this directory):
+#   sudo cp aibuddy-isolation.nft /etc/
+#   sudo install -m 0755 aibuddy-isolation-apply /usr/local/sbin/
+#   sudo cp aibuddy-isolation.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now aibuddy-isolation.service
+
+[Unit]
+Description=AI-Buddy adapter interface isolation rules (task 15d.5c, R81)
+Documentation=file:/etc/aibuddy-isolation.nft
+After=network-pre.target
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/aibuddy-isolation-apply
+# Marker for the adapter start gate: the user unit cannot read the nftables
+# ruleset without root, so it waits for this marker instead. The apply script
+# manages the marker itself (removed before any change, set only after the
+# rules are verified active); this post-check fails the unit if the marker is
+# missing, keeping the start gate fail-closed (task 15f.1, R84).
+ExecStartPost=/bin/sh -c 'test -e /run/aibuddy-isolation.active || { echo "isolation marker missing after rule installation" >&2; exit 1; }'
+# Stopping the unit removes the table and the marker (clean targeted rollback).
+ExecStop=/bin/sh -c '/usr/sbin/nft delete table inet aibuddy_isolation 2>/dev/null; rm -f /run/aibuddy-isolation.active'
+
+[Install]
+WantedBy=multi-user.target

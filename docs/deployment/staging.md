@@ -694,3 +694,129 @@ Parakeet (gpu25, 10.78.0.10:5092).
 - **Key-Handling:** Key fehlt/ungültig 401, Basic-Auth-alone 401 (kein
   API-Zugriff), gültiger Key ohne service.asr 403.
 - **Monitore:** beide vollständig grün (staging 4 Checks, prod 3 Checks).
+
+## 12. Task 15f.1: Backend-Isolation-Härtung und reproduzierbares Deployment (2026-12-15)
+
+### 12.1 Versionierte Firewall-Artefakte (R83/R95)
+
+Die in Task 15d.5c (R81) eingeführte und in Task 15e.2 um den STT-Port
+(TCP 5092) erweiterte Isolation existierte nur als Live-Artefakt auf gpu25.
+Seit diesem Task sind die Artefakte unter `adapter/deploy/isolation/`
+versioniert:
+
+- `aibuddy-isolation.nft` — Ruleset (Regeln inhaltsgleich zum Live-Stand):
+  Tabelle `inet aibuddy_isolation`, Chain `input` (Priorität `filter - 10`,
+  Policy `accept`), Loopback-Akzept als erste Regel, danach je zwei Drop-
+  Regeln für TCP 8886 und 5092 (alles außer `aibuddy-backend` von `10.78.0.1`
+  wird verworfen). Die Regeln sind inet-Familie, damit IPv6-Pfade zu den
+  geschützten Ports ebenfalls verworfen werden.
+- `aibuddy-isolation-apply` — gehärtetes Apply-Skript (siehe 12.2).
+- `aibuddy-isolation.service` — gehärtete System-Unit (siehe 12.2).
+- `README.md` — Install-, Update- und Rollback-Verfahren.
+
+Das Repository ist damit die einzige Quelle; die Live-Dateien auf gpu25
+wurden daraus installiert (md5-identisch verifiziert). Keine globalen
+Firewall-Regeln ersetzt, keine fremden Tabellen verändert, keine Änderungen
+an WireGuard-Topologie oder Schlüsseln.
+
+### 12.2 Gehärtete Isolation (R84)
+
+Das bisherige Apply-Skript entfernte und erzeugte die Tabelle in zwei
+getrennten Schritten — mit einem kurzzeitigen Fenster, in dem die Ports
+8886/5092 ungeschützt waren — und die Unit setzte den Marker bedingungslos;
+ein fehlgeschlagener Reload konnte einen veralteten Marker hinterlassen.
+Härtung:
+
+- Das Apply-Skript entfernt den Marker VOR jeder Regeländerung (kein
+  veralteter Marker überlebt eine fehlgeschlagene Installation).
+- Die Regeln werden als EINE atomare nft-Transaktion installiert:
+  `delete table` und die Table-Definition werden in einer temporären Datei
+  zusammengeführt und mit einem einzigen `nft -f`-Aufruf angewendet — keine
+  kurzzeitige Freigabe beim regulären Reload.
+- Nach der Installation verifiziert das Skript die aktiven Regeln gegen die
+  fünf erwarteten Regel-Signaturen; der Marker wird erst nach der
+  Verifikation gesetzt.
+- Bei Fehler endet das Skript mit Exit-Code ungleich Null; die Unit schlägt
+  fehl, der Marker fehlt, und das Adapter-Startgate bleibt Fail-Closed.
+- Das `ExecStartPost` der Unit prüft den Marker nach (kein bedingungsloses
+  `touch` mehr).
+
+**Verbleibende Grenze (explizit):** Ein manuelles Entfernen der Tabelle bei
+aktiver Unit (`nft delete table inet aibuddy_isolation`) wird nicht erkannt
+— es gibt bewusst keinen Polling-Daemon. Der Fail-Closed-Schutz deckt
+Installations- und Service-Lifecycle-Fehler ab; nach manuellem Entfernen
+stellt erneutes Anwenden der Unit die Regeln wieder her. Die Marker-Datei ist
+ein Lifecycle-Signal, kein nachträglicher Beweis für einen aktiven Ruleset.
+
+### 12.3 Exakte IP-Prüfung im Adapter-Gate (R85)
+
+Das `ExecStartPre`-Gate der Adapter-Unit verwendete einen Substring-Grep
+(`grep -q "10.78.0.10/24"`); seit diesem Task nutzt es den exakten awk-
+Feldvergleich (`ip -4 -o addr show dev aibuddy-backend | awk '$4 ==
+"10.78.0.10/24" { found=1 } END { exit !found }'`). Pre-Fix-Beweis: das
+alte Gate ließ `110.78.0.10/24` als Substring-Fehlalarm durch, das neue
+Gate verweigert es. Die begrenzte 30-s-Wartezeit, die Marker-Prüfung und
+das Restart-Verhalten bleiben unverändert. systemd parst die verschachtelten
+Quotes korrekt (verifiziert per `systemctl --user show`).
+
+### 12.4 Gateway-Konfigurationsbeispiel (R96)
+
+`gateway/deploy/staging/gateway-config.example.json` wurde um die tatsächlich
+verwendete `/asr`-Route (Upstream `http://10.78.0.10:5092`,
+`strip_prefix: true`, `required_privilege: service.asr`, Pool `stt-staging`,
+`max_body_bytes` 16 MiB, Upload-Timeout 30 s, Response-Header-Timeout 120 s)
+und den `stt-staging`-Pool (30 rpm, Burst 2, max_concurrent 1, Queue 2, Wait
+30 s) ergänzt — passend zur Live-Konfiguration auf Flint 2. Die Feldnamen
+wurden gegen `gateway/config.go` verifiziert. Die `/llm`-Route und der
+`llm-staging`-Pool bleiben unverändert (Beobachtung: der `/llm`-Upstream im
+Beispiel ist weiterhin der historische `192.168.0.37:8886`, live ist
+`10.78.0.10:8886` — im Auftrag explizit nicht geändert). Keine API-Keys,
+Digests oder Secrets übernommen.
+
+### 12.5 Tests
+
+- Isolierte Suite `scripts/test_isolation_deploy.py` (29 Tests, grün):
+  strukturelle Gültigkeit der Rules-Datei (Loopback-Akzept zuerst, nur
+  8886/5092 gefiltert, kein Default-Deny, keine fremden Tabellen),
+  idempotente Installation über einen nft-Shim, atomare Einzeln-Transaktion
+  (delete+create in einer Datei), keine veralteten Marker bei
+  Installations-/Verifikationsfehler, Temp-Datei-Cleanup, exaktes IP-Gate
+  mit positiven und negativen Fällen, Unit-Lifecycle-Semantik, Gateway-
+  Beispiel (Werte, Schema-Feldnamen, keine Secrets). Destruktive Szenarien
+  wurden ausschließlich über Shim/Netzwerk-Namespace simuliert, nie an der
+  Live-Tabelle.
+- `nft -c -f`-Syntaxprüfung der Rules-Datei auf gpu25 (nur Check-Modus,
+  temporärer Tabellenname): bestanden.
+- Live-Smoke-Tests (alle bestanden): Adapter-Healthz lokal 200; Parakeet
+  über 127.0.0.1 und 10.78.0.10 je 200; Adapter und Parakeet über das
+  Backend-Netz von Flint 2 je 200; direkter WLAN-Zugriff auf 8886/5092
+  verworfen (LAN-Pfad dieselbe Regelklasse, in Task 15e.2 empirisch
+  gezeigt); IPv6-Isolation empirisch per Netzwerk-Namespace-Nachweis
+  (Port 22 unfiltered verbindet sich mit SSH-Banner, SYNs auf 8886/5092
+  treffen ein aber bleiben unbeantwortet = Drop); öffentliche Staging-LLM-
+  und STT-API mit gültigem Key 200 (Transkription akkurat); fehlende und
+  ungültige Keys 401; Produktion unverändert (200, Monitor ok); beide
+  Monitore vollständig grün.
+
+### 12.6 Vorgenommene Live-Änderungen
+
+Es wurden nur unmittelbar notwendige Datei-Installationen durchgeführt, KEINE
+Dienst-Neustarts (der Live-Zustand war bereits korrekt):
+
+- gpu25: `/etc/aibuddy-isolation.nft`, `/usr/local/sbin/aibuddy-isolation-apply`
+  (0755) und `/etc/systemd/system/aibuddy-isolation.service` aus dem
+  Repository installiert (md5-identisch); `daemon-reload`; die
+  Isolation-Service bleibt aktiv — das gehärtete Skript/die Unit wirkt bei
+  der nächsten Aktivierung.
+- gpu25: User-Unit `ai-buddy-adapter.service` aktualisiert plus
+  `daemon-reload --user`; der Adapter läuft ununterbrochen weiter — das neue
+  Gate wirkt beim nächsten Start.
+- Backups: `/root/backups-aibuddy-20261215/*pre-15f1*` (Isolation-Artefakte,
+  Verzeichnis 0700, Dateien 0600) und
+  `~/.config/systemd/user/ai-buddy-adapter.service.pre-15f1`.
+- Flint 2 und diphda: unverändert (die Live-Gateway-Konfiguration enthielt
+  die /asr-Route bereits; die Beispieldatei existiert nur im Repository).
+
+Rollback: die Artefakte aus dem Backup-Verzeichnis wiederherstellen und die
+Isolation-Unit neu starten; die Adapter-Unit aus der `.pre-15f1`-Sicherung
+wiederherstellen und per `daemon-reload --user` übernehmen.
