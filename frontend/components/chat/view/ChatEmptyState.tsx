@@ -3,6 +3,7 @@
 import { FileWarning } from "lucide-react";
 import { useTranslations } from "next-intl";
 
+import { AIBuddyLogo } from "@/components/common/AIBuddyLogo";
 import { useStore } from "@/hooks/useStore";
 import { modelsStore } from "@/lib/stores/models";
 
@@ -19,6 +20,7 @@ export function ChatEmptyState() {
 
     return (
         <div className="flex flex-col items-center gap-4 px-8 pb-6 text-center">
+            <AIBuddyLogo className="mb-2" />
             <h2 className="font-display text-2xl font-semibold">
                 {t("emptyTitle", { name: appName || t("emptyTitleDefaultName") })}
             </h2>
