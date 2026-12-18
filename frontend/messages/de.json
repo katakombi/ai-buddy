@@ -13,7 +13,9 @@
         "linkCopied": "Link kopiert",
         "edit": "Bearbeiten",
         "loading": "Lädt",
-        "downloadSvg": "SVG herunterladen"
+        "downloadSvg": "SVG herunterladen",
+        "showSvgImage": "Bild anzeigen",
+        "showSvgCode": "Code anzeigen"
     },
     "sidebar": {
         "newChat": "Neue Unterhaltung",
