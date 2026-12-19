@@ -746,9 +746,11 @@ Hinweise:
   `DEFAULT_SETTINGS`), `app/globals.css` + `app/appearance/*.css` (Token-Blöcke),
   `app/layout.tsx` (Pre-Paint-Muster), relative `fetch("config.json")`.
 - Lokale HyoAI-Mods bleiben über `config/patches/`
-  (`ai-buddy-title.patch`, `german-locale.patch`) + `make-hyoai-pr.sh` nachvollziehbar;
-  die Theme-Extraktion ist von diesen Patches unabhängig (sie arbeitet auf den
-  extrahierten Token-Blöcken).
+  (`ai-buddy-title.patch`, `german-locale.patch`, `ai-buddy-autoscroll.patch`)
+  + `make-hyoai-pr.sh` nachvollziehbar; nach einem Upstream-Sync wird
+  `ai-buddy-autoscroll.patch` aus `frontend/` mit `git apply -p1` wieder
+  eingespielt, bevor gebaut wird. Die Theme-Extraktion ist von diesen Patches
+  unabhängig (sie arbeitet auf den extrahierten Token-Blöcken).
 
 ---
 

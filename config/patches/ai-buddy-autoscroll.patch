@@ -1,0 +1,165 @@
+From 0830ced98d44ea3d715125b2547c1eba76a24f8e Mon Sep 17 00:00:00 2001
+From: katakombi <5052427+katakombi@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 09:41:21 +0100
+Subject: [PATCH] Feature: add auto-scroll setting for the chat
+
+---
+ components/chat/message/MessageList.tsx  | 28 +++++++++++++++++++++---
+ components/settings/tabs/BehaviorTab.tsx |  9 ++++++++
+ messages/de.json                         |  2 ++
+ messages/en.json                         |  2 ++
+ messages/fr.json                         |  2 ++
+ types/settings.ts                        |  2 ++
+ 6 files changed, 42 insertions(+), 3 deletions(-)
+
+diff --git a/components/chat/message/MessageList.tsx b/components/chat/message/MessageList.tsx
+index 95efe67..bb69156 100644
+--- a/components/chat/message/MessageList.tsx
++++ b/components/chat/message/MessageList.tsx
+@@ -11,6 +11,7 @@ import { Button } from "@/components/ui/button";
+ import { useActivePathIds, useMessageNode } from "@/hooks/chat/useActiveChat";
+ import { useStore } from "@/hooks/useStore";
+ import { useChatInstance } from "@/lib/chat/context";
++import { settingsStore } from "@/lib/stores/settings";
+ import { isToolCallNode } from "@/lib/tools/flow";
+ import { cn } from "@/lib/utils";
+ import type { MessageNode } from "@/types/chat";
+@@ -361,11 +362,15 @@ export function MessageList({
+     const ids = useActivePathIds();
+     const conversationId = useStore(store, (state) => state.conversationId);
+     const running = useStore(store, (state) => state.running);
++    const autoScroll = useStore(settingsStore, (state) => state.settings.display.autoScroll);
+     const fresh = useFreshRows(conversationId, ids, running);
+     const containerRef = useRef<HTMLDivElement>(null);
+     const stickRef = useRef(true);
+     const lastTopRef = useRef(0);
+     const flashRef = useRef<Animation | null>(null);
++    const firstRun = useRef(true);
++    const prevRunning = useRef(running);
++    const prevConversation = useRef(conversationId);
+     const [showJump, setShowJump] = useState(false);
+ 
+     // The pill stays mounted while it fades out; its animation end unmounts it.
+@@ -392,12 +397,29 @@ export function MessageList({
+         setShowJump(false);
+     }, []);
+ 
++    // With auto-scroll off the list only follows at mount, on a conversation
++    // switch and when a turn starts; streaming ticks and the jump to the end of
++    // the finished answer then leave the reader where they are.
+     useEffect(() => {
++        const switched = prevConversation.current !== conversationId;
++        const started = running && !prevRunning.current;
++        const allowed = autoScroll || firstRun.current || switched || started;
++        firstRun.current = false;
++        prevRunning.current = running;
++        prevConversation.current = conversationId;
++
++        if (!allowed) return;
+         if (stickRef.current && !revealTarget) scrollToBottom("auto");
+-    }, [ids, streamTick, agentTick, bottomInset, scrollToBottom, revealTarget]);
++    }, [ids, agentTick, bottomInset, scrollToBottom, revealTarget, running, autoScroll]);
+ 
++    // Streaming follow is opt-in: with the setting off the viewport stays where the reader is.
+     useEffect(() => {
+-        if (!agentTick) return;
++        if (!autoScroll) return;
++        if (stickRef.current && !revealTarget) scrollToBottom("auto");
++    }, [streamTick, autoScroll, scrollToBottom, revealTarget]);
++
++    useEffect(() => {
++        if (!agentTick || !autoScroll) return;
+ 
+         let frame = 0;
+         let height = -1;
+@@ -415,7 +437,7 @@ export function MessageList({
+         };
+         frame = requestAnimationFrame(follow);
+         return () => cancelAnimationFrame(frame);
+-    }, [agentTick]);
++    }, [agentTick, autoScroll]);
+ 
+     useEffect(() => {
+         if (!revealTarget) return;
+diff --git a/components/settings/tabs/BehaviorTab.tsx b/components/settings/tabs/BehaviorTab.tsx
+index df9a43f..7449be1 100644
+--- a/components/settings/tabs/BehaviorTab.tsx
++++ b/components/settings/tabs/BehaviorTab.tsx
+@@ -99,6 +99,15 @@ export function BehaviorTab() {
+                 disabled={visionBlocked}
+                 onCheckedChange={(checked) => updateSettings({ pdfAsImage: checked })}
+             />
++            <SettingToggle
++                id="behavior-auto-scroll"
++                label={t("autoScroll")}
++                description={t("autoScrollDescription")}
++                checked={settings.display.autoScroll}
++                onCheckedChange={(checked) =>
++                    updateSettings({ display: { ...settings.display, autoScroll: checked } })
++                }
++            />
+             <div className={cn(visionBlocked && "opacity-50")}>
+                 <SettingRow
+                     label={t("imageMaxDimension")}
+diff --git a/messages/de.json b/messages/de.json
+index 0a9d278..542d0ed 100644
+--- a/messages/de.json
++++ b/messages/de.json
+@@ -514,6 +514,8 @@
+             "compactInputDescription": "Platziert den + Button, das Textfeld und die Steuerelemente in einer Zeile, bis die Nachricht umbricht.",
+             "animations": "Animationen",
+             "animationsDescription": "Ein- und Ausblendeffekte, Gleitbewegungen und sanfte Hover-Effekte. Deaktiviert ändern sich Oberflächenelemente sofort, wie bei reduzierter Bewegung im System.",
++            "autoScroll": "Automatisches Scrollen beim Generieren der Antwort",
++            "autoScrollDescription": "Hält den Chat beim Streamen der Antwort unten. Aus bleibt der Viewport dort, wo du liest.",
+             "showStats": "Nachrichten-Statistiken",
+             "showStatsDescription": "Token, Geschwindigkeit und Dauer unter jeder Antwort.",
+             "showProjectContext": "Projekt-Kontext im Modell-Menü",
+diff --git a/messages/en.json b/messages/en.json
+index e4bd697..2ccc88c 100644
+--- a/messages/en.json
++++ b/messages/en.json
+@@ -514,6 +514,8 @@
+             "compactInputDescription": "Puts the + button, the text field and the controls on a single line, until the message wraps.",
+             "animations": "Animations",
+             "animationsDescription": "Fades, slides and eased hovers. Off, the interface changes at once, as when your system asks for reduced motion.",
++            "autoScroll": "Auto-scroll while generating",
++            "autoScrollDescription": "Keep the chat at the bottom while the answer streams in. Off, the view stays where you are reading.",
+             "showStats": "Message statistics",
+             "showStatsDescription": "Tokens, speed and duration under each answer.",
+             "showProjectContext": "Project context in the model menu",
+diff --git a/messages/fr.json b/messages/fr.json
+index 4d0cd30..ae06fb2 100644
+--- a/messages/fr.json
++++ b/messages/fr.json
+@@ -514,6 +514,8 @@
+             "compactInputDescription": "Place le bouton +, le champ de saisie et les contrôles sur une seule ligne, jusqu'à ce que le message passe à la ligne.",
+             "animations": "Animations",
+             "animationsDescription": "Fondus, glissements et survols adoucis. Désactivées, l'interface change d'un coup, comme quand votre système demande de réduire les animations.",
++            "autoScroll": "Défilement automatique pendant la génération",
++            "autoScrollDescription": "Garde le chat en bas pendant le streaming de la réponse. Désactivé, la vue reste où vous lisez.",
+             "showStats": "Statistiques des messages",
+             "showStatsDescription": "Tokens, vitesse et durée sous chaque réponse.",
+             "showProjectContext": "Contexte du projet dans le menu des modèles",
+diff --git a/types/settings.ts b/types/settings.ts
+index d2b9577..1cd35a9 100644
+--- a/types/settings.ts
++++ b/types/settings.ts
+@@ -82,6 +82,7 @@ export interface DisplaySettings {
+     chatWidth: ChatWidth;
+     compactInput: boolean;
+     animations: boolean;
++    autoScroll: boolean;
+ }
+ 
+ // How partial chapter analyses are combined into the final answer.
+@@ -202,6 +203,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
+         chatWidth: "medium",
+         compactInput: false,
+         animations: true,
++        autoScroll: false,
+     },
+     chunking: {
+         enabled: true,
+-- 
+2.43.0
+
