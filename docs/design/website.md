@@ -748,9 +748,12 @@ Hinweise:
 - Lokale HyoAI-Mods bleiben über `config/patches/`
   (`ai-buddy-title.patch`, `german-locale.patch`, `ai-buddy-autoscroll.patch`)
   + `make-hyoai-pr.sh` nachvollziehbar; nach einem Upstream-Sync wird
-  `ai-buddy-autoscroll.patch` aus `frontend/` mit `git apply -p1` wieder
-  eingespielt, bevor gebaut wird. Die Theme-Extraktion ist von diesen Patches
-  unabhängig (sie arbeitet auf den extrahierten Token-Blöcken).
+  `ai-buddy-autoscroll.patch` vom Repository-Root mit
+  `git apply -p1 --directory=frontend config/patches/ai-buddy-autoscroll.patch`
+  wieder eingespielt, bevor gebaut wird (git apply löst Pfade gegen den
+  Repository-Root auf, nicht gegen das aktuelle Verzeichnis). Die
+  Theme-Extraktion ist von diesen Patches unabhängig (sie arbeitet auf den
+  extrahierten Token-Blöcken).
 
 ---
 
