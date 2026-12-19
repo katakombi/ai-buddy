@@ -625,7 +625,11 @@ def ui_defaults(config_path, _cache={}) :
         "var EF=(d.enforce||FORCE);"
         "function merge(o){"
         "var cur=null;try{var t=raw('lc:settings');if(t)cur=JSON.parse(t)}catch(e){}"
-        "if(cur==null){if(!EF)return;cur={}}"
+        # First sight (no stored settings yet) is normal seeding, not an
+        # overwrite: the declared values land in lc:settings even when
+        # enforce is false, so a fresh browser shows the configured skin.
+        # A stored choice is overwritten only under enforce or a bump.
+        "if(cur==null){cur={}}"
         "if(o.skin&&(EF||!cur.skin))cur.skin=o.skin;"
         "if(o.display)cur.display=Object.assign({},cur.display||{},o.display);"
         ""
