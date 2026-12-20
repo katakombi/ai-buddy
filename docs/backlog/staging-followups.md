@@ -351,3 +351,17 @@ WireGuard-Tunnel; Gating, Pool und Limits bleiben unverändert. Option B
 verliert dann zwar den Nachteil des dritten Tunnels (der Proxy erreicht
 Parakeet lokal), behält aber die zwei Authz-Punkte und den Proxy-Code-Pfad,
 also bleibt auch bei dieser Platzierung A die bessere Option.
+
+### 8.5 Monitoring-Folge: Langzeitaggregation der Inferenz-Metriken (0.1.0-FINAL, Teil 5)
+
+Der Produktionsmonitor prüft seit 2026-12-20 fünf Checks (WebUI, HTTPS,
+authentifizierter LLM-Endpunkt, Gate ohne Key, authentifizierter ASR-Health)
+und passive Log-Auswertung (`log_stats` je Sample-Event: Request-Anzahl,
+4xx/5xx aus dem Proxy-Serverlog). Nicht auswertbar bleibt von diphda aus:
+Queue-Wartezeit, Prefill-/Decode-Geschwindigkeit, tokengewichtete
+Cache-Hit-Rate und Betriebsdauer der Inferenz-Engine — Gewells `/metrics`
+ist auf gpu25 nur loopback erreichbar und die Gateway-Logs liegen im
+logd von Flint 2. Eine Langzeitaggregation (z. B. ein kleiner Metrics-
+Endpunkt am Adapter oder ein Export nach diphda) ist bewusst nicht
+umgesetzt und bleibt offen; keine öffentliche Statistikseite, keine
+Statistik-Datenbank.

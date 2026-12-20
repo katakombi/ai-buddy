@@ -55,6 +55,8 @@ ASR_HEALTH_BODY = json.dumps(
     }
 ).encode()
 
+MODELS_BODY = json.dumps({"data": [{"id": "gemma4"}]}).encode()
+
 
 class _MockHandler(BaseHTTPRequestHandler):
     """Configurable local mock endpoint.
@@ -110,6 +112,21 @@ class _MockHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(self.asr_health_body)))
             self.end_headers()
             self.wfile.write(self.asr_health_body)
+            return
+        if self.path == "/llm/v1/models":
+            # Stands in for the gateway's authenticated /llm route: with a
+            # Bearer header the model list is served, without one the gate
+            # must answer 401 (models_unauth_status overrides for failure
+            # tests).
+            if self.headers.get("Authorization"):
+                status, body = 200, MODELS_BODY
+            else:
+                status, body = getattr(self, "models_unauth_status", 401), MODELS_BODY
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
             return
         self.send_response(404)
         self.send_header("Content-Length", "0")
@@ -392,6 +409,86 @@ class AsrCheckTests(_MonitorTestCase):
         self.assertEqual(
             staging.DEFAULT_CONFIG["intervals_seconds"].get("asr_health"), 60
         )
+
+
+class ProdChainCheckTests(_MonitorTestCase):
+    """Release 0.1.0-FINAL section 5: the production monitor checks the
+    authenticated LLM endpoint, the unauthenticated gate and the ASR health
+    endpoint, plus passive log evaluation without extra requests."""
+
+    def make_monitor(self, base, **overrides):
+        config = self.write_config(prod, target_base=base, **overrides)
+        log_dir = os.path.join(self.tmp, "logs-prod")
+        monitor = prod.Monitor(config, log_dir)
+        monitor.load_config()
+        monitor.load_state()
+        return monitor
+
+    def test_llm_gate_ok_when_gateway_rejects_unauthenticated(self):
+        server, base = _start_mock()
+        self.addCleanup(server.server_close)
+        monitor = self.make_monitor(base)
+        status, detail = monitor.check_llm_gate(None)
+        self.assertEqual(status, "ok")
+        self.assertEqual(detail.get("status_code"), 401)
+
+    def test_llm_gate_fails_when_unauthenticated_is_accepted(self):
+        server, base = _start_mock(models_unauth_status=200)
+        self.addCleanup(server.server_close)
+        monitor = self.make_monitor(base)
+        status, detail = monitor.check_llm_gate(None)
+        self.assertEqual(status, "fail")
+
+    def test_asr_health_ok_with_key(self):
+        server, base = _start_mock()
+        self.addCleanup(server.server_close)
+        monitor = self.make_monitor(base)
+        status, _ = monitor.check_asr_health("test-key")
+        self.assertEqual(status, "ok")
+
+    def test_asr_health_not_ready_is_body_error(self):
+        not_ready = json.dumps({"status": "healthy", "ready": False}).encode()
+        server, base = _start_mock(asr_health_body=not_ready)
+        self.addCleanup(server.server_close)
+        monitor = self.make_monitor(base)
+        status, detail = monitor.check_asr_health("test-key")
+        self.assertEqual(status, "fail")
+        self.assertEqual(detail.get("reason"), "body_error")
+
+    def test_asr_health_without_key_is_config_error(self):
+        server, base = _start_mock()
+        self.addCleanup(server.server_close)
+        monitor = self.make_monitor(base)
+        status, detail = monitor.check_asr_health(None)
+        self.assertEqual(status, "fail")
+        self.assertEqual(detail.get("reason"), "config_error")
+
+    def test_collect_log_stats_counts_since_last_call(self):
+        log_path = os.path.join(self.tmp, "server.log")
+        with open(log_path, "w", encoding="utf-8") as fh:
+            fh.write('127.0.0.1 - - [20/Dec/2026:10:00:00 +0100] '
+                     '"GET /llm/v1/models HTTP/1.1" 200 -\n')
+        monitor = self.make_monitor("https://example.invalid",
+                                    server_log=log_path)
+        first = monitor.collect_log_stats()
+        self.assertEqual(first, {"requests": 0, "errors_4xx": 0,
+                                 "errors_5xx": 0})
+        with open(log_path, "a", encoding="utf-8") as fh:
+            fh.write('127.0.0.1 - - [20/Dec/2026:10:01:00 +0100] '
+                     '"GET / HTTP/1.1" 200 -\n')
+            fh.write('127.0.0.1 - - [20/Dec/2026:10:02:00 +0100] '
+                     '"GET /llm/v1/models HTTP/1.1" 401 -\n')
+            fh.write('127.0.0.1 - - [20/Dec/2026:10:03:00 +0100] '
+                     '"POST /llm/v1/chat/completions HTTP/1.1" 500 -\n')
+        second = monitor.collect_log_stats()
+        self.assertEqual(second, {"requests": 3, "errors_4xx": 1,
+                                  "errors_5xx": 1})
+
+    def test_new_checks_registered_with_default_intervals(self):
+        for name in ("asr_health", "llm_gate"):
+            self.assertIn(name, prod.CHECK_NAMES)
+            self.assertEqual(
+                prod.DEFAULT_CONFIG["intervals_seconds"].get(name), 60)
 
 
 if __name__ == "__main__":
