@@ -152,3 +152,46 @@ es werden keine Firewall-Regeln, kein WireGuard/wireproxy, kein Routing,
 kein DNS, kein WoL und keine bestehenden Dienste geändert oder entfernt.
 Das Gateway bindet standardmäßig nur `127.0.0.1` (isolierte Testinstanz);
 eine öffentliche Freigabe erfolgt bewusst **nicht**.
+## Zweite Instanz: Produktion (`ai-buddy-gateway-prod`)
+
+Seit Release 0.1.0-2/3 läuft auf demselben Router eine zweite,
+unabhängige Gateway-Instanz für die Produktion. Sie teilt Binary und
+Verzeichnis `/etc/ai-buddy-gateway`, hat aber eigene Konfiguration,
+Key-Store und Secret-Datei:
+
+| Artefakt | Repo-Quelle | Ziel auf dem Router |
+| --- | --- | --- |
+| Init-Script | `gateway/deploy/production/ai-buddy-gateway-prod.init` | `/etc/init.d/ai-buddy-gateway-prod` (755) |
+| Konfiguration | `gateway/deploy/production/gateway-config.example.json` | `/etc/ai-buddy-gateway/config-prod.json` (640 root:nogroup) |
+| Key-Store | (hostlokal, nicht im Repo) | `/etc/ai-buddy-gateway/keys-prod.json` (640 root:nogroup) |
+| Upstream-Secret | (hostlokal, nicht im Repo) | `/etc/ai-buddy-gateway/gateway-auth-prod.txt` (640 root:nogroup) |
+
+Installation (Reihenfolge wie am 2026-12-20 ausgeführt):
+
+```sh
+cp gateway/deploy/production/ai-buddy-gateway-prod.init /etc/init.d/ai-buddy-gateway-prod
+chmod 755 /etc/init.d/ai-buddy-gateway-prod
+# config-prod.json und keys-prod.json ablegen, dann:
+chown root:nogroup /etc/ai-buddy-gateway/config-prod.json \
+    /etc/ai-buddy-gateway/keys-prod.json \
+    /etc/ai-buddy-gateway/gateway-auth-prod.txt
+chmod 640 /etc/ai-buddy-gateway/config-prod.json \
+    /etc/ai-buddy-gateway/keys-prod.json \
+    /etc/ai-buddy-gateway/gateway-auth-prod.txt
+/etc/init.d/ai-buddy-gateway-prod enable
+/etc/init.d/ai-buddy-gateway-prod start
+```
+
+Besonderheiten aus dem Betrieb (2026-12-20):
+
+- Die Secret-Datei muss `640 root:nogroup` sein: das Gateway läuft als
+  `nobody/nogroup`, und eine `0600 root:root`-Datei führt zu einer
+  Crash-Loop-Schleife (`permission denied` beim Öffnen von
+  `upstream_secret_file`).
+- Eine crash-loopende procd-Instanz startet unter Umständen nicht von
+  allein wieder; nach der Fehlerbehebung explizit
+  `/etc/init.d/ai-buddy-gateway-prod restart` ausführen.
+- Die Instanz lauscht auf `10.77.0.2:8888` (WireGuard-Adresse des Routers);
+  diphda erreicht sie über den bestehenden wireproxy-Tunnel
+  `127.0.0.1:18888 -> 10.77.0.2:8888`. Die Staging-Instanz lauscht auf
+  `10.77.0.2:9100` (Tunnel `18889`).

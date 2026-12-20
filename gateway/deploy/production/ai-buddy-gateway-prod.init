@@ -1,0 +1,55 @@
+#!/bin/sh /etc/rc.common
+# AI-Buddy Gateway - procd service definition.
+#
+# The gateway is a static Go binary. It reads its configuration from
+# /etc/ai-buddy-gateway/config-prod.json and the key store from the keys_file
+# referenced there. JSON logs are written to stderr; procd forwards them
+# to the OpenWrt system log (logd), so they show up in logread.
+#
+# Service account (R34, task 15a): a dedicated system user is not cleanly
+# creatable on a minimal OpenWrt (busybox adduser reports "no uids left" for
+# system users — re-checked 2026-12-12, still exhausted — and a plain adduser
+# assigns a reserved UID with group errors), so the service runs unprivileged
+# as the existing nobody/nogroup accounts. The config and key store are owned
+# by root and group-readable by nogroup, which lets the service read them but
+# not modify them.
+
+START=99
+STOP=10
+USE_PROCD=1
+
+PROG=/usr/bin/ai-buddy-gateway
+CONF=/etc/ai-buddy-gateway/config-prod.json
+
+SVC_USER=nobody
+SVC_GROUP=nogroup
+
+start_service() {
+	[ -x "$PROG" ] || {
+		echo "ai-buddy-gateway-prod: binary not found: $PROG" >&2
+		return 1
+	}
+	[ -f "$CONF" ] || {
+		echo "ai-buddy-gateway-prod: config not found: $CONF" >&2
+		return 1
+	}
+
+	procd_open_instance
+	procd_set_param command "$PROG" -config "$CONF"
+	# Restart the service if it crashes; the gateway handles SIGTERM for a
+	# graceful shutdown on its own.
+	procd_set_param respawn
+	# R36 (task 15a): the gateway drains in-flight requests for up to
+	# shutdown_timeout_seconds (default 30) after SIGTERM. Give procd's
+	# termination window enough headroom so it never SIGKILLs a gateway
+	# that is still draining.
+	procd_set_param term_timeout 35
+	# Forward stdout/stderr to the system log so the JSON access log and
+	# the startup/shutdown messages reach logread.
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	# Run unprivileged as the existing nobody/nogroup accounts.
+	procd_set_param user "$SVC_USER"
+	procd_set_param group "$SVC_GROUP"
+	procd_close_instance
+}

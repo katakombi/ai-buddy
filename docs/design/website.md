@@ -745,15 +745,39 @@ Hinweise:
   überwachen): `types/storage.ts` (Key-Layout), `types/settings.ts` (`SKIN_IDS`,
   `DEFAULT_SETTINGS`), `app/globals.css` + `app/appearance/*.css` (Token-Blöcke),
   `app/layout.tsx` (Pre-Paint-Muster), relative `fetch("config.json")`.
-- Lokale HyoAI-Mods bleiben über `config/patches/`
-  (`ai-buddy-title.patch`, `german-locale.patch`, `ai-buddy-autoscroll.patch`)
-  + `make-hyoai-pr.sh` nachvollziehbar; nach einem Upstream-Sync wird
-  `ai-buddy-autoscroll.patch` vom Repository-Root mit
-  `git apply -p1 --directory=frontend config/patches/ai-buddy-autoscroll.patch`
-  wieder eingespielt, bevor gebaut wird (git apply löst Pfade gegen den
-  Repository-Root auf, nicht gegen das aktuelle Verzeichnis). Die
-  Theme-Extraktion ist von diesen Patches unabhängig (sie arbeitet auf den
+- Lokale HyoAI-Mods bleiben über `config/patches/` nachvollziehbar; der
+  komplette Build-Weg ist unten dokumentiert («Reproduzierbarer HyoAI-Build»).
+  Die Theme-Extraktion ist von diesen Patches unabhängig (sie arbeitet auf den
   extrahierten Token-Blöcken).
+
+**Reproduzierbarer HyoAI-Build (Stand v1.10.1, Aufnahmereihenfolge nach jedem
+Subtree-Pull):**
+
+1. Upstream-Stand: `git subtree pull --prefix=frontend --squash hyoai-upstream <tag>`
+   (zuletzt v1.10.1); vorher darf der Arbeitsbaum nicht schmutzig sein
+   (Subtree-Pull verweigert das), Feature-Änderungen laufen deshalb als
+   Patch-Dateien, nicht als Commits auf develop.
+2. Patches in dieser Reihenfolge vom Repository-Root einspielen (jeder Patch
+   zuerst mit `git apply --check` prüfen; schlägt er fehl, weil Upstream ihn
+   inzwischen selbst integriert hat, überspringen und im Changelog notieren —
+   doppelte Anwendung ist der zu vermeidende Fehler):
+   1. `git apply -p1 --directory=frontend config/patches/ai-buddy-title.patch`
+   2. `git apply -p1 --directory=frontend config/patches/german-locale.patch`
+   3. `git apply -p1 --directory=frontend config/patches/ai-buddy-autoscroll.patch`
+   4. `git apply -p1 config/patches/ai-buddy-logo-17xb.patch` (dieser Patch
+      trägt repository-relative Pfade und wird daher ohne `--directory`
+      angewendet)
+3. Prüfung: `cd frontend && npm test && npm run build` (statischer Export nach
+   `frontend/out/`; `out/index.html` ist das Deploy-Artefakt).
+4. Deploy-Pfade: Produktion `diphda:~/ai-buddy-prod/hyoai/` (Inhalt direkt in
+   das Verzeichnis, kein `out/`-Unterbau) und Staging
+   `diphda:~/ai-buddy-staging/hyoai/`; Auslieferung per tar-Pipe ohne Löschungen
+   (`tar -C frontend/out -cf - . | ssh <host> 'tar -C <ziel> -xf -'`), keine
+   Service-Neustarts (beide Proxies lesen Dateien pro Request). Der frühere
+   Pfad `gpu25:~/hyoai/out` gehört zur legacy Monolith-Kette.
+5. Konfiguration ist vom Build unabhängig: `scripts/config-deploy.py deploy
+   --env <staging|production>` schreibt `hyoai-config.json` getrennt vom
+   Frontend-Build.
 
 ---
 

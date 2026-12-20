@@ -102,10 +102,31 @@ folgt nach der Canary-Phase und separater Freigabe.
 6. Hinweis: ab dem Cutover nutzen beide Gateways denselben Adapter; ein
    Adapter-Neustart berührt dann auch die Produktion und braucht Freigabe.
 
+## Betriebsartefakte und Cron (diphda)
+
+Beide Proxy-Instanzen auf diphda laufen ohne systemd, sondern unter
+Cron-Watchdogs (jede Minute und `@reboot`, flock-geschützt):
+
+| Instanz | Watchdog-Skript | Cron-Zeile |
+| --- | --- | --- |
+| Staging (`ai-buddy-staging`, Port 8887) | `~/ai-buddy-staging/watchdog.sh` (Repo: `staging/watchdog.sh`) | `* * * * * /home/kombrink/ai-buddy-staging/watchdog.sh >/dev/null 2>&1` + `@reboot` |
+| Produktion (`ai-buddy-prod`, Port 8888) | `~/ai-buddy-prod/watchdog.sh` (Repo: `staging/watchdog-prod.sh`) | `* * * * * /home/kombrink/ai-buddy-prod/watchdog.sh >/dev/null 2>&1` + `@reboot` |
+| Produktionsmonitor | `~/ai-buddy-monitor/monitor-watchdog.sh` (Repo: `monitoring/monitor-watchdog.sh`) | analog |
+| Staging-Monitor | `~/ai-buddy-staging-monitor/staging-monitor-watchdog.sh` (Repo: `monitoring/staging-monitor-watchdog.sh`) | analog |
+
+Das Produktions-Watchdog-Skript startet die Instanz mit
+`--port 8888 --llm-upstream 127.0.0.1:18888` und den Pfaden
+`~/ai-buddy-prod/hyoai`, `hyoai-config.json`, `keys.json`, `mic`; das
+Staging-Watchdog ohne `--port` (Default 8887) und
+`--llm-upstream 127.0.0.1:18889`. Beide sind über die Flag-Datei
+`~/etc/<instanz>/llm-forward.enabled` schaltbar: ohne die Flag bleibt die
+Statusseite erreichbar, `/llm/*` bleibt deaktiviert.
+
 ## Offene Punkte
 
-- Der Cutover selbst (0.1.0-6), Monitoring/Backups/Baseline (0.1.0-7),
-  Abnahme-Matrix und Rollback-Übung (0.1.0-8) sowie die Release-
-  Versionierung (0.1.0-9) bleiben offen.
+- Der Cutover (0.1.0-6) ist am 2026-12-20 ausgeführt (siehe oben);
+  Monitoring/Backups/Baseline (0.1.0-7), Abnahme-Matrix und Rollback-
+  Übung (0.1.0-8) sowie die Release-Versionierung (0.1.0-9) folgen in
+  Task 0.1.0-FINAL.
 - Flux und MCP bleiben zurückgestellt; die Produktions-Config der neuen
   Chain trägt weder den MCP-Server `images` noch Bild-/Audio-Suggestions.
