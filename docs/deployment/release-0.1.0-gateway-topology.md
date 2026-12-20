@@ -119,6 +119,7 @@ Cron-Watchdogs (jede Minute und `@reboot`, flock-geschützt):
 | Produktion (`ai-buddy-prod`, Port 8888) | `~/ai-buddy-prod/watchdog.sh` (Repo: `staging/watchdog-prod.sh`) | `* * * * * /home/kombrink/ai-buddy-prod/watchdog.sh >/dev/null 2>&1` + `@reboot` |
 | Produktionsmonitor | `~/ai-buddy-monitor/monitor-watchdog.sh` (Repo: `monitoring/monitor-watchdog.sh`) | analog |
 | Staging-Monitor | `~/ai-buddy-staging-monitor/staging-monitor-watchdog.sh` (Repo: `monitoring/staging-monitor-watchdog.sh`) | analog |
+| Wireproxy-Tunnels | `~/bin/wireproxy-guard.sh` (Repo: `staging/wireproxy-guard.sh`) | `* * * * * /home/kombrink/bin/wireproxy-guard.sh >/dev/null 2>&1` + `@reboot` |
 
 Das Produktions-Watchdog-Skript startet die Instanz mit
 `--port 8888 --llm-upstream 127.0.0.1:18888` und den Pfaden
@@ -149,15 +150,17 @@ Statusseite erreichbar, `/llm/*` bleibt deaktiviert.
 ### Boot-Pfade diphda und Flint 2
 
 - diphda: zusätzlich zu den vier Watchdogs ein neuer Wireproxy-Guard:
-  `* * * * *` und `@reboot` führen
-  `pgrep -x wireproxy >/dev/null || setsid /home/kombrink/bin/wireproxy -c
-  /home/kombrink/etc/wireproxy/wireproxy.conf >>~/logs/wireproxy.log 2>&1 &`
-  aus (Trunkierung ab 1 MiB). Der Guard muss stumm bleiben: `pgrep` ohne
-  Umleitung druckte jede Minute die PID in die Cron-Mail (Fehlerursache
-  vom 2026-12-20); die Pfade müssen `kombrink` heißen (`/home/holu/…`
-  existiert auf diphda nicht). Ohne den Guard würde wireproxy (manuell
-  gestartet am 2026-12-14) nach einem Reboot nicht zurückkommen; nach
-  einem Neustart erholt sich die Chain in ~1–2 min (Endpoint-Lernung).
+  die Zeilen `* * * * *` und `@reboot` führen
+  `/home/kombrink/bin/wireproxy-guard.sh >/dev/null 2>&1` aus (Repo:
+  `staging/wireproxy-guard.sh`). Das Skript startet wireproxy nur, wenn es
+  nicht läuft (`pgrep` stumm — ohne Umleitung landete jede Minute die PID
+  in der Cron-Mail) und trunkiert `~/logs/wireproxy.log` ab 1 MiB. Die
+  vorher inline in der Cron-Zeile verschachtelten Quotes waren die Ursache
+  der Fehler-Mails vom 2026-12-20 (letzte Mail 18:42, danach stumm);
+  die Skript-Form schließt diese Fehlerklasse aus. Ohne den Guard würde
+  wireproxy (manuell gestartet am 2026-12-14) nach einem Reboot nicht
+  zurückkommen; nach einem Neustart erholt sich die Chain in ~1–2 min
+  (Endpoint-Lernung).
 - Flint 2: `rc.d/S20network` (netifd, inklusive der WireGuard-Interfaces
   `uberspace` und `aibuddy_backend`, beide nicht disabled) läuft vor
   `S99ai-buddy-gateway` und `S99ai-buddy-gateway-prod`; beide Instanzen
