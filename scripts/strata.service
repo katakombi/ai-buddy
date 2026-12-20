@@ -1,4 +1,8 @@
 # AIBuddy strata LLM server (qwen4-35b-a3b MoE on GPU 0).
+# Not enabled for boot since 2026-12-20: qwen4-35b.service carries port 8890
+# (both units would race for the port at boot). Kept for manual use and as
+# the strata-launch design reference; see
+# docs/deployment/release-0.1.0-gateway-topology.md.
 # `strata launch` (strata >= 0.1.76) hands the runtime over to a detached
 # process tree and exits 0 once serving starts. With plain Type=simple that
 # exit made systemd consider the service dead and kill the fresh runtime with

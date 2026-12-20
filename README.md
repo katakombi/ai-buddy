@@ -167,7 +167,8 @@ auf gpu25 als systemd-User-Unit `parakeet.service` (siehe
 
 User-S systemd-Units (Linger=yes): `gewell.service` (Engine),
 `parakeet.service` (ASR), `ai-buddy-adapter.service` (Adapter),
-`strata.service` (VRAM-Orchestrierung, idle), `hyoai-proxy.service` (legacy
+`qwen4-35b.service` (LLM-Server Port 8890; `strata.service` seit 2026-12-20
+für den Boot deaktiviert), `hyoai-proxy.service` (legacy
 Monolith, Rollback-Pfad) und `autossh-tunnel.service` (deaktiviert).
 Templates: `scripts/*.service`, `adapter/deploy/`,
 `gateway/deploy/openwrt/`. Die Boot-Persistenz-Lehre aus dem

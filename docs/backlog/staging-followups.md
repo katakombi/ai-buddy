@@ -254,6 +254,7 @@ mit erneuter Prüfung jedes Features auf Bugs und Sinnhaftigkeit (2026-12-19).
 | 0.1.0-8 | Abnahme-Matrix (Streaming, STT, Auth, Nebenläufigkeit, 12 Skin/Mode, Mobil) und Rollback-Übung | **erledigt 2026-12-20**: Matrix grün (Keys, Privilegien, props, Chat, Stream, long, cancel, STT, Bild-Input, Zeit-Tool, Config, Overlays, Rendering, Theme/Locale); Concurrency-Verifikation grün; Rollback-Übung als isolierte Verifikation (Archive + Runbook geprüft), echte Übung erst mit separater Freigabe |
 | 0.1.0-9 | Release-Versionierung 0.1.0 (Tag, Changelog, Doku-Abschlüsse) | offen bis nach Canary-Ende und Betreiberfreigabe |
 | 0.1.0-RC1 | Irreführende Modell-Fehlermeldungen bei ungültiger oder fehlender Konfiguration (RC1-Untersuchung) | **erledigt 2026-12-20**: `modalities.audio` als Boolean, Validator lehnt nicht-Boolean-Werte vor dem Fernschreiben ab, Regressionstests gegen das HyoAI-Schema; Ausrollung Staging und Produktion (semantische Gleichheit nachgewiesen); Upstream-Issue-Entwurf zurückgestellt (8.7) |
+| 0.1.0-BOOT | Boot-Garantie für gpu25 und Flint 2 ohne echten Reboot | **erledigt 2026-12-20**: Boot-Pfade inventarisiert und simuliert (gpu25-Units und Flint-2-Gateways gestoppt und boot-gemäß gestartet, Chain grün); `strata.service` für den Boot deaktiviert (`qwen4-35b.service` trägt 8890); Wireproxy-Cron-Guard auf diphda; Details in `docs/deployment/release-0.1.0-gateway-topology.md` |
 
 ### 8.6 Zurückgestellte Funktionen für Release 0.1.0 (bewusst nicht umgesetzt)
 

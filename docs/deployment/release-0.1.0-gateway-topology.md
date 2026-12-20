@@ -128,11 +128,58 @@ Staging-Watchdog ohne `--port` (Default 8887) und
 `~/etc/<instanz>/llm-forward.enabled` schaltbar: ohne die Flag bleibt die
 Statusseite erreichbar, `/llm/*` bleibt deaktiviert.
 
+## Boot-Verhalten und Reboot-Simulation (2026-12-20)
+
+### Boot-Pfad gpu25
+
+- `wg-quick@aibuddy-backend.service` ist enabled; die Konfiguration liegt
+  in `/etc/wireguard/aibuddy-backend.conf` (0600 root:root); der Link
+  `aibuddy-backend` trägt 10.78.0.10/24.
+- `aibuddy-isolation.service` (System, enabled) installiert die nft-Regeln
+  und legt `/run/aibuddy-isolation.active` an, bevor `user@1000.service`
+  startet; das `ExecStartPre` des Adapter wartet auf Adresse und Marker
+  (30 s).
+- Linger ist aktiviert (`Linger=yes`), damit User-Units zur Boot-Zeit
+  starten: `gewell`, `parakeet`, `qwen4-35b`, `ai-buddy-adapter` und
+  `hyoai-proxy` sind enabled; `strata.service` ist für den Boot
+  **deaktiviert** (Entscheid 2026-12-20: `qwen4-35b.service` trägt Port
+  8890, sonst konkurrieren beide Units zur Boot-Zeit um den Port);
+  `autossh-tunnel.service` bleibt disabled (Rollback-Pfad).
+
+### Boot-Pfade diphda und Flint 2
+
+- diphda: zusätzlich zu den vier Watchdogs ein neuer Wireproxy-Guard:
+  `* * * * *` und `@reboot` führen `pgrep -x wireproxy || setsid wireproxy
+  -c …` aus und hängen an `~/logs/wireproxy.log` an (Trunkierung ab 1 MiB).
+  Ohne den Guard würde wireproxy (manuell gestartet am 2026-12-14) nach
+  einem Reboot nicht zurückkommen.
+- Flint 2: `rc.d/S20network` (netifd, inklusive der WireGuard-Interfaces
+  `uberspace` und `aibuddy_backend`, beide nicht disabled) läuft vor
+  `S99ai-buddy-gateway` und `S99ai-buddy-gateway-prod`; beide Instanzen
+  sind enabled und setzen `procd_set_param respawn` sowie
+  `term_timeout 35`.
+
+### Reboot-Simulation (ohne echten Reboot, 2026-12-20)
+
+- gpu25: alle User-Units gestoppt und boot-gemäß gestartet. Grün nach
+  ~10 s: gewell (8889), parakeet (5092), hyoai-proxy (8888); qwen4-35b
+  (8890) nach ~65 s (Modellload); der Adapter läuft — lokale Proben
+  beantworten 401, was die korrekte Trust-Antwort ist (der Adapter
+  vertraut nur 10.78.0.1). `strata.service` bleibt inactive, keine
+  Crash-Schleife.
+- Flint 2: beide Gateways über die Init-Skripte gestoppt und über denselben
+  Pfad wie zur Boot-Zeit gestartet; die Chain war nach 5 s grün (models
+  200/401, asr 200); genau zwei Gateway-Prozesse mit korrekter Config.
+- Wireproxy-Restart: nach einem Restart erholt sich die Chain in ~1–2 min
+  (Endpoint-Lernung über die Keepalives von Flint); der Minutenguard
+  startet nach einem Crash innerhalb einer Minute neu.
+- Endverifikation nach beiden Simulationen: Monitor 5/5 Checks ok,
+  `/llm/props` n_ctx 105216, Staging und Produktion 200, Gate 401/401/200.
+
 ## Offene Punkte
 
 - Der Cutover (0.1.0-6) ist am 2026-12-20 ausgeführt (siehe oben);
-  Monitoring/Backups/Baseline (0.1.0-7), Abnahme-Matrix und Rollback-
-  Übung (0.1.0-8) sowie die Release-Versionierung (0.1.0-9) folgen in
-  Task 0.1.0-FINAL.
+  0.1.0-7 und 0.1.0-8 sind erledigt, 0.1.0-9 folgt nach Canary-Ende
+  (~2026-12-22) und Betreiberfreigabe.
 - Flux und MCP bleiben zurückgestellt; die Produktions-Config der neuen
   Chain trägt weder den MCP-Server `images` noch Bild-/Audio-Suggestions.

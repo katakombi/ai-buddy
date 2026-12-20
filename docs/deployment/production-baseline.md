@@ -19,7 +19,7 @@ gekennzeichnet. Secrets bleiben hostlokal und erscheinen hier nie im Klartext.
 | Inferenz-Adapter | `gpu25:~/ai-buddy-staging/app/inference_adapter.py`, Unit `ai-buddy-adapter.service` | Repo-Stand `0b620c5` (2026-12-20); lauscht 10.78.0.10:8886 |
 | gewell | `gpu25:~/gewell-main`, Unit `gewell.service` | Commit `305b28c`, Port 8889 |
 | Parakeet | Unit `parakeet.service`, Port 5092 | ONNX int8, Modell `parakeet-primeline-de` |
-| Strata | llama-server auf Port 8890 | Unit `strata.service` inactive (Runtime detached by design) |
+| Strata | llama-server auf Port 8890 | Träger `qwen4-35b.service` (active); `strata.service` für den Boot deaktiviert (Entscheid 2026-12-20, siehe Reboot-Simulation) |
 | Proxies (diphda) | Produktion `:8888` (`~/ai-buddy-prod`), Staging `:8887` (`~/ai-buddy-staging`) | `staging/serve-staging.py`, Cron-Watchdogs |
 | Alt-Kette | `hyoai-proxy.service` active (Rollback-Pfad), `autossh-tunnel` disabled/failed | gpu25 |
 | Key-Stores | Produktion 10 Keys (acht alte plus `pat`, `monitor`), Staging 11 Keys (acht alte plus `staging-llm`, `staging-bare`, `pat`) | Digeste in `keys-prod.json`/`keys-staging.json` |

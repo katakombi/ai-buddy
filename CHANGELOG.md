@@ -68,6 +68,13 @@ API-Keys, keine öffentliche Selbstregistrierung.**
   `modalities.audio: off`); Reaktivierung nur per expliziter
   Basis-Config-Änderung.
 
+### Changed
+
+- Boot-Garantie für gpu25 und Flint 2: Boot-Pfade inventarisiert und ohne
+  echten Reboot simuliert; `qwen4-35b.service` trägt Port 8890 zur Boot-Zeit
+  (`strata.service` für den Boot deaktiviert); Wireproxy auf diphda erhält
+  einen Cron-Guard (pro Minute plus `@reboot`, begrenztes Log).
+
 ### Fixed
 
 - Config-Schema-Konflikt: `modalities.audio` wurde als String `"off"`
