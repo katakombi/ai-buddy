@@ -339,3 +339,11 @@ Parakeet, umwegig zum Gateway bzw. ohne Privileg-Prüfung):**
   einen dritten Wireproxy-Tunnel (diphda kennt nur Flint 2 als WG-Peer) und
   widerspricht der Zwei-Tunnel-Entscheidung; der Stt-Pool liefe leer; die
   alte `_asr`-Logik wäre Proxy-Code zu pflegen.
+
+**Parakeet perspektivisch auf Uberspace:** unter Option A ist der Umzug eine
+reine Config-Änderung — der Upstream der Route wird die WG-Adresse von
+diphda (10.77.0.1) und der Parakeet-Port, erreichbar über den bestehenden
+WireGuard-Tunnel; Gating, Pool und Limits bleiben unverändert. Option B
+verliert dann zwar den Nachteil des dritten Tunnels (der Proxy erreicht
+Parakeet lokal), behält aber die zwei Authz-Punkte und den Proxy-Code-Pfad,
+also bleibt auch bei dieser Platzierung A die bessere Option.
