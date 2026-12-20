@@ -125,7 +125,7 @@ class GenerationTests(unittest.TestCase):
         for env in cd.VALID_ENVS:
             cfg = cd.generate(env)
             self.assertIsNone(cfg.get("mcp"))
-            self.assertEqual(cfg["models"][0]["modalities"]["audio"], "off")
+            self.assertIs(cfg["models"][0]["modalities"]["audio"], False)
             self.assertEqual(cfg["seedVersion"], 4)
 
     def test_suggestion_groups_per_environment(self):
@@ -1172,6 +1172,59 @@ class NestedRemoveTests(unittest.TestCase):
         self.assertEqual(cfg["uiDefaults"]["sampling"], {"maxTokens": -1})
         self.assertEqual(cfg["models"],
                          [{"id": "only", "baseUrl": "/llm", "model": "m"}])
+
+
+class ModalityBooleanTests(unittest.TestCase):
+    """R95: modalities.image/audio must be booleans.
+
+    The HyoAI schema (frontend/lib/config/config.ts) declares both fields
+    as z.boolean(); a capability string such as "off" fails the whole
+    normalization, empties the model list and renders misleading
+    "model no longer in configuration" messages.  The validator therefore
+    rejects non-boolean values before any remote write, and the generated
+    configs are checked to carry boolean values only.
+    """
+
+    def test_effective_configs_carry_boolean_modalities(self):
+        for env in cd.VALID_ENVS:
+            cfg = cd.generate(env)
+            self.assertEqual(cd.validate(cfg, env=env), [])
+            for model in cfg["models"]:
+                modalities = model.get("modalities") or {}
+                for field in ("image", "audio"):
+                    if field in modalities:
+                        self.assertIsInstance(modalities[field], bool)
+
+    def test_string_audio_modality_rejected_by_validation(self):
+        cfg = _minimal_config()
+        cfg["models"][0]["modalities"] = {"audio": "off"}
+        errors = cd.validate(cfg)
+        self.assertTrue(any("modalities.audio" in e for e in errors), errors)
+
+    def test_string_image_modality_rejected_by_validation(self):
+        cfg = _minimal_config()
+        cfg["models"][0]["modalities"] = {"image": "on"}
+        errors = cd.validate(cfg)
+        self.assertTrue(any("modalities.image" in e for e in errors), errors)
+
+    def test_non_object_modalities_rejected_by_validation(self):
+        cfg = _minimal_config()
+        cfg["models"][0]["modalities"] = "off"
+        errors = cd.validate(cfg)
+        self.assertTrue(any("modalities is not an object" in e
+                            for e in errors), errors)
+
+    def test_deploy_refuses_string_modality_before_remote_write(self):
+        bad = _minimal_config()
+        bad["models"][0]["modalities"] = {"audio": "off"}
+        with mock.patch.object(cd, "generate", return_value=bad), \
+             mock.patch.object(cd, "_run_remote") as remote, \
+             mock.patch.object(cd.subprocess, "run") as scp:
+            rc = cd.cmd_deploy("staging", yes=True, ssh_override=None,
+                               path_override=None)
+        self.assertEqual(rc, 1)
+        remote.assert_not_called()
+        scp.assert_not_called()
 
 
 if __name__ == "__main__":

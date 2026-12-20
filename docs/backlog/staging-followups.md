@@ -253,6 +253,7 @@ mit erneuter Prüfung jedes Features auf Bugs und Sinnhaftigkeit (2026-12-19).
 | 0.1.0-7 | Monitoring, Backups und Produktionsbaseline-Doku für die neue Chain | **erledigt 2026-12-20**: Monitor um Gate-/ASR-Checks und passive Log-Auswertung erweitert, hostbezogene Backups mit MANIFEST und Restore-Schritten (`docs/deployment/backup-restore.md`), aktuelle Baseline in `docs/deployment/production-baseline.md` |
 | 0.1.0-8 | Abnahme-Matrix (Streaming, STT, Auth, Nebenläufigkeit, 12 Skin/Mode, Mobil) und Rollback-Übung | **erledigt 2026-12-20**: Matrix grün (Keys, Privilegien, props, Chat, Stream, long, cancel, STT, Bild-Input, Zeit-Tool, Config, Overlays, Rendering, Theme/Locale); Concurrency-Verifikation grün; Rollback-Übung als isolierte Verifikation (Archive + Runbook geprüft), echte Übung erst mit separater Freigabe |
 | 0.1.0-9 | Release-Versionierung 0.1.0 (Tag, Changelog, Doku-Abschlüsse) | offen bis nach Canary-Ende und Betreiberfreigabe |
+| 0.1.0-RC1 | Irreführende Modell-Fehlermeldungen bei ungültiger oder fehlender Konfiguration (RC1-Untersuchung) | **erledigt 2026-12-20**: `modalities.audio` als Boolean, Validator lehnt nicht-Boolean-Werte vor dem Fernschreiben ab, Regressionstests gegen das HyoAI-Schema; Ausrollung Staging und Produktion (semantische Gleichheit nachgewiesen); Upstream-Issue-Entwurf zurückgestellt (8.7) |
 
 ### 8.6 Zurückgestellte Funktionen für Release 0.1.0 (bewusst nicht umgesetzt)
 
@@ -277,6 +278,44 @@ mit erneuter Prüfung jedes Features auf Bugs und Sinnhaftigkeit (2026-12-19).
   offen (z. B. B02 Slot-Metadaten, P01 Prefill/Decode-Interferenz).
 - **Gewell-Cache-Langzeitbeobachtung:** offen; Issue-Entwurf für Upstream aus
   Task 17.Y bleibt unveröffentlicht.
+
+### 8.7 Upstream-Issue-Entwurf RC1 (zurückgestellt, 2026-12-20)
+
+Die RC1-Untersuchung zu den irreführenden Modell-Fehlermeldungen („Dieses
+Modell ist nicht mehr in der Konfiguration. Wähle ein anderes.“ und „Kein
+Modell verfügbar: config.json-Datei prüfen …“) ergab einen lokalen
+Config-Fehler — der String `"off"` in `modalities.audio` gegen das
+Boolean-Schema von HyoAI — und Upstream-Schwächen bei der Fehlerdarstellung.
+Der lokale Teil ist am 2026-12-20 behoben (`config/config.json`, Validator
+lehnt nicht-Boolean-Werte vor dem Fernschreiben ab, Regressionstests prüfen
+die generierten Configs gegen das HyoAI-Schema). Der Issue-Entwurf für den
+upstream-Anteil wird hier dokumentiert; Veröffentlichung und Upstream-PR
+bleiben per Betreiberentscheid zurückgestellt.
+
+> **Title:** Config validation failure is reported as "model no longer in
+> configuration" and hides the offending field
+>
+> **What happens:** `normalizeConfig` validates the whole config with a
+> single `safeParse`. One malformed field — e.g. `"modalities": {"audio":
+> "off"}` (string instead of boolean) — fails the entire config, `entries`
+> stays empty, and the UI shows "Kein Modell verfügbar: config.json-Datei
+> prüfen…" (fair) plus, in the composer, "Dieses Modell ist nicht mehr in
+> der Konfiguration. Wähle ein anderes." — which is misleading: the model
+> **is** in the config; the config failed validation. The stored
+> `configError` is only visible in the settings dialog, and the settings
+> form silently misreads non-boolean capability values as "auto" and drops
+> them when any override is saved.
+>
+> **Expected:** a config validation failure should surface as a config
+> problem at the place it hurts (empty state and composer), naming or at
+> least distinguishing it from a missing model; ideally one malformed model
+> entry should not invalidate the remaining config (per-entry handling,
+> like `mcpServers`).
+>
+> **Proposal:** when `configStatus` is `error` or `missing`, render the
+> config health detail (`selectConfigHealth`) instead of
+> `availability.reasonMissing`; optionally validate each model entry with
+> its own `safeParse` and flag only the bad entry.
 
 ### 8.1 Feature-Parität: Review-Befund (2026-12-19)
 

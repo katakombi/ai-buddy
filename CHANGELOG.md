@@ -68,6 +68,18 @@ API-Keys, keine öffentliche Selbstregistrierung.**
   `modalities.audio: off`); Reaktivierung nur per expliziter
   Basis-Config-Änderung.
 
+### Fixed
+
+- Config-Schema-Konflikt: `modalities.audio` wurde als String `"off"`
+  ausgeliefert, das HyoAI-Schema erwartet jedoch ein Boolean. Das fehlerhafte
+  Feld ließ die gesamte Konfigurationsnormalisierung scheitern, leerte die
+  Modellliste und zeigte irreführende Meldungen („Dieses Modell ist nicht
+  mehr in der Konfiguration“, „Kein Modell verfügbar“). In beiden Umgebungen
+  durch den Boolean-Wert `false` ersetzt; der Deploy-Validator lehnt
+  nicht-Boolean-Werte in `modalities` jetzt vor jedem Fernschreiben ab, und
+  Regressionstests prüfen die generierten Configs gegen das HyoAI-Schema
+  (Task 0.1.0-RC1).
+
 ### Known limitations
 
 - Queue-Wartezeit, Prefill/Decode-Geschwindigkeit, Cache-Hit-Rate und

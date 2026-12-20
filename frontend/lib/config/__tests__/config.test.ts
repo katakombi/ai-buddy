@@ -1,6 +1,11 @@
+import { readFileSync } from "node:fs";
+
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { loadAppConfig, normalizeConfig, noticeText, placeholdersFor } from "@/lib/config/config";
+import { mergeConfig } from "@/lib/config/merge";
+import { resolveModalityGate } from "@/lib/chat/modalities";
+import type { ServerProps } from "@/types/server";
 import { readModelScope } from "@/lib/mcp/config";
 import type { AppConfig, SuggestionCategory } from "@/types/server";
 
@@ -395,5 +400,56 @@ describe("isEmbedOriginAllowed", () => {
         expect(config.isEmbedOriginAllowed("http://localhost:4303")).toBe(false);
         expect(config.isEmbedOriginAllowed("null")).toBe(false);
         vi.unstubAllGlobals();
+    });
+});
+
+describe("deployed AI-Buddy configs against the HyoAI schema", () => {
+    // The generated configs are the base plus the per-environment overrides
+    // merged the same way scripts/config-deploy.py does. A future '_remove'
+    // directive would make the frontend merge diverge from the generated
+    // shape, so fail loudly instead of testing a stale equivalence.
+    const readRepoConfig = (name: string) =>
+        JSON.parse(
+            readFileSync(new URL(`../../../../config/${name}`, import.meta.url),
+                "utf-8"),
+        ) as Record<string, unknown>;
+    const base = readRepoConfig("config.json");
+    const stagingOverrides = readRepoConfig("staging.overrides.json");
+
+    it("normalizes the base config with boolean modalities", () => {
+        const config = ready(base);
+        expect(config.models).toHaveLength(1);
+        expect(config.models[0].modalities?.audio).toBe(false);
+    });
+
+    it("normalizes the generated staging config", () => {
+        expect(stagingOverrides).not.toHaveProperty("_remove");
+        const config = ready(mergeConfig(base, stagingOverrides));
+        expect(config.models).toHaveLength(1);
+        expect(config.models[0].modalities?.audio).toBe(false);
+    });
+
+    it("rejects a capability string in modalities", () => {
+        const raw = mergeConfig(base, { models: [{ id: "gemma4" }] });
+        (raw.models[0] as Record<string, unknown>).modalities = { audio: "off" };
+        const result = normalizeConfig(raw);
+        expect(result.status).toBe("error");
+    });
+
+    it("keeps audio attachments blocked for the deployed configs", () => {
+        const props = { modalities: { audio: true, vision: true } } as ServerProps;
+        for (const raw of [base, mergeConfig(base, stagingOverrides)]) {
+            const config = ready(raw);
+            // Without a probe every modality defaults to blocked.
+            expect(resolveModalityGate(config.models[0], null)).toEqual({
+                visionBlocked: true,
+                audioBlocked: true,
+            });
+            // A config `false` always denies audio, even when a probed
+            // endpoint advertises it; vision stays allowed.
+            const gate = resolveModalityGate(config.models[0], props);
+            expect(gate.audioBlocked).toBe(true);
+            expect(gate.visionBlocked).toBe(false);
+        }
     });
 });

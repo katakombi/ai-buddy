@@ -414,6 +414,21 @@ def validate(cfg, env=None, shared_hosts=None):
                 value = model.get(field)
                 if not isinstance(value, str) or not value.strip():
                     errors.append(f"models[{index}].{field} missing or empty")
+            # R95: the HyoAI schema declares modalities.image/audio as
+            # booleans; a capability string such as "off" fails the whole
+            # config normalization, so reject non-boolean values here,
+            # before any remote write.
+            modalities = model.get("modalities")
+            if modalities is not None:
+                if not isinstance(modalities, dict):
+                    errors.append(f"models[{index}].modalities is not an object")
+                else:
+                    for field in ("image", "audio"):
+                        if field in modalities and not isinstance(
+                                modalities[field], bool):
+                            errors.append(
+                                f"models[{index}].modalities.{field} must be "
+                                f"a boolean, got {modalities[field]!r}")
             if isinstance(model.get("id"), str):
                 ids.append(model["id"])
         default_model = cfg.get("defaultModel")

@@ -13,8 +13,8 @@ gekennzeichnet. Secrets bleiben hostlokal und erscheinen hier nie im Klartext.
 |---|---|---|
 | Frontend (Produktion) | `diphda:~/ai-buddy-prod/hyoai`, index md5 `d49f669ac3e8fb9d1a20b86653a17331` | Build aus develop (HyoAI v1.10.1 + vier Overlays) |
 | Frontend (Staging) | `diphda:~/ai-buddy-staging/hyoai`, index md5 `370a1e68cbea609ae966dd90c37589cf` | gleicher Content-Stand; nur die Next.js-Build-Id unterscheidet sich (Chunk-Hashes identisch) |
-| Config Produktion | `diphda:~/ai-buddy-prod/hyoai-config.json`, md5 `47f7586ba1d65c453b3ac72be279d523` | generiert aus `config/config.json` ohne Overrides |
-| Config Staging | `diphda:~/ai-buddy-staging/hyoai-config.json`, md5 `18f4bc88499579d48bf4ee20fe7f238f` | Basis plus `staging.overrides.json` |
+| Config Produktion | `diphda:~/ai-buddy-prod/hyoai-config.json`, md5 `01fd936c42845a59c58ca762a6aaab06` | generiert aus `config/config.json` ohne Overrides |
+| Config Staging | `diphda:~/ai-buddy-staging/hyoai-config.json`, md5 `d2b70b1240189795a2b9131c9cb6a9fb` | Basis plus `staging.overrides.json` |
 | Gateway (beide Instanzen) | `/usr/bin/ai-buddy-gateway` (2026-12-12 18:41, 7143584 Bytes) | Code-Stand `140d548` (2026-12-12); Produktion `config-prod.json` auf 10.77.0.2:8888, Staging `config.json` auf 10.77.0.2:9100 |
 | Inferenz-Adapter | `gpu25:~/ai-buddy-staging/app/inference_adapter.py`, Unit `ai-buddy-adapter.service` | Repo-Stand `0b620c5` (2026-12-20); lauscht 10.78.0.10:8886 |
 | gewell | `gpu25:~/gewell-main`, Unit `gewell.service` | Commit `305b28c`, Port 8889 |
@@ -24,6 +24,7 @@ gekennzeichnet. Secrets bleiben hostlokal und erscheinen hier nie im Klartext.
 | Alt-Kette | `hyoai-proxy.service` active (Rollback-Pfad), `autossh-tunnel` disabled/failed | gpu25 |
 | Key-Stores | Produktion 10 Keys (acht alte plus `pat`, `monitor`), Staging 11 Keys (acht alte plus `staging-llm`, `staging-bare`, `pat`) | Digeste in `keys-prod.json`/`keys-staging.json` |
 | Abnahme | 2026-12-20: Keys/Privilegien/props/Chat/Stream/long/cancel/STT/Bild-Input/Zeit-Tool/Config/Overlays/Rendering (Desktop+Mobile)/Theme/Locale grün; Concurrency-Verifikation grün | Task 0.1.0-FINAL Abschnitte 6 und 7 |
+| RC1-Nachtrag | 2026-12-20: `modalities.audio` als Boolean (Schema-konform) in beiden Umgebungen deployed; Deploy-Validator lehnt nicht-Boolean-Werte vor dem Fernschreiben ab; Regressionstests prüfen die generierten Configs gegen das HyoAI-Schema; frische Browser-Kontexte zeigen keine irreführenden Modellmeldungen mehr | Task 0.1.0-RC1 |
 
 Der finale Release-Commit wird beim Tagging (`v0.1.0`) festgeschrieben; die
 Baseline verweist dann auf diesen Commit.

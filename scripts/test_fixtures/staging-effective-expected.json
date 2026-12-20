@@ -53,7 +53,7 @@
         "disabled": true
       },
       "modalities": {
-        "audio": "off"
+        "audio": false
       }
     }
   ],
