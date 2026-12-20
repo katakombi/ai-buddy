@@ -149,10 +149,15 @@ Statusseite erreichbar, `/llm/*` bleibt deaktiviert.
 ### Boot-Pfade diphda und Flint 2
 
 - diphda: zusätzlich zu den vier Watchdogs ein neuer Wireproxy-Guard:
-  `* * * * *` und `@reboot` führen `pgrep -x wireproxy || setsid wireproxy
-  -c …` aus und hängen an `~/logs/wireproxy.log` an (Trunkierung ab 1 MiB).
-  Ohne den Guard würde wireproxy (manuell gestartet am 2026-12-14) nach
-  einem Reboot nicht zurückkommen.
+  `* * * * *` und `@reboot` führen
+  `pgrep -x wireproxy >/dev/null || setsid /home/kombrink/bin/wireproxy -c
+  /home/kombrink/etc/wireproxy/wireproxy.conf >>~/logs/wireproxy.log 2>&1 &`
+  aus (Trunkierung ab 1 MiB). Der Guard muss stumm bleiben: `pgrep` ohne
+  Umleitung druckte jede Minute die PID in die Cron-Mail (Fehlerursache
+  vom 2026-12-20); die Pfade müssen `kombrink` heißen (`/home/holu/…`
+  existiert auf diphda nicht). Ohne den Guard würde wireproxy (manuell
+  gestartet am 2026-12-14) nach einem Reboot nicht zurückkommen; nach
+  einem Neustart erholt sich die Chain in ~1–2 min (Endpoint-Lernung).
 - Flint 2: `rc.d/S20network` (netifd, inklusive der WireGuard-Interfaces
   `uberspace` und `aibuddy_backend`, beide nicht disabled) läuft vor
   `S99ai-buddy-gateway` und `S99ai-buddy-gateway-prod`; beide Instanzen
