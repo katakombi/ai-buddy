@@ -12,10 +12,11 @@ The effective configuration is generated deterministically::
                                               # lists and scalars replaced
     effective = remove_paths(effective, overrides["_remove"])
 
-``config.json`` is a *runtime* configuration: the production proxy
-(``proxy/hyoai-serve.py``) and the staging server (``staging/serve-staging.py``)
-read it per request behind an mtime cache, and the Next.js build never embeds
-it.  A config update therefore needs NO rebuild and NO service restart.
+``config.json`` is a *runtime* configuration: ``staging/serve-staging.py``
+serves both environments (staging and, since the release 0.1.0 cutover,
+production on diphda) and reads it per request behind an mtime cache; the
+legacy Python monolith ``proxy/hyoai-serve.py`` is no longer part of the
+production chain.  The Next.js build never embeds the config.  A config update therefore needs NO rebuild and NO service restart.
 
 Subcommands
 -----------
@@ -120,15 +121,16 @@ TARGETS = {
         "description": "staging HyoAI config on diphda (serve-staging.py)",
     },
     "production": {
-        "ssh": "holu@192.168.0.37",
-        "remote_path": "hyoai/public/config.json",
-        "description": "production HyoAI config on gpu25 (hyoai-serve.py)",
+        "ssh": "kombrink@diphda.uberspace.de",
+        "remote_path": "ai-buddy-prod/hyoai-config.json",
+        "description": "production HyoAI config on diphda (serve-staging.py)",
     },
 }
 
 # R86: endpoint hosts derived from the actual deployment concept.  Staging is
-# served at https://ai-dev.kombrink.page (Flint 2 gateway), production at
-# https://ai.kombrink.page (gpu25 proxy).  Absolute endpoints in a config pin
+# served at https://ai-dev.kombrink.page and production at
+# https://ai.kombrink.page; both proxies run on diphda behind the Flint 2
+# gateways.  Absolute endpoints in a config pin
 # one of these hosts; relative endpoints (/llm, /mcp) resolve against the
 # serving origin and are therefore environment-neutral.  Hostnames are compared
 # exactly (urlsplit().hostname, lowercased) — never as substrings.

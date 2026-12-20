@@ -1,7 +1,4 @@
 {
-  "_remove": [
-    "mcp"
-  ],
   "suggestions": {
     "de": [
       {
@@ -61,6 +58,7 @@
   "uiDefaults": {
     "sampling": {
       "maxTokens": -1
-    }
+    },
+    "skin": "forest"
   }
 }

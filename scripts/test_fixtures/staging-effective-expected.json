@@ -1,7 +1,8 @@
 {
-  "seedVersion": 3,
+  "seedVersion": 4,
   "appName": "AIBuddy",
   "defaultModel": "gemma4",
+  "mcp": null,
   "models": [
     {
       "id": "gemma4",
@@ -50,6 +51,9 @@
       },
       "thinking": {
         "disabled": true
+      },
+      "modalities": {
+        "audio": "off"
       }
     }
   ],
@@ -113,7 +117,7 @@
     ]
   },
   "uiDefaults": {
-    "skin": "warm",
+    "skin": "forest",
     "lang": "de",
     "theme": "system",
     "enforce": false,

@@ -28,8 +28,13 @@ und durch Overrides plus Generierung ersetzt (Task 15d.6).
 | `config/config.json` | Basis, manuell gepflegt | ja | verbindliche Quelle |
 | `config/staging.overrides.json` | Override, manuell gepflegt, klein | ja | Abweichungen für Staging |
 | effektive Konfiguration | zur Deploymentzeit erzeugt | nein | wird pro Zielumgebung generiert |
-| `~/hyoai/public/config.json` (gpu25) | Deploy-Artefakt (Produktion) | nein | wird per Deployment gesetzt |
+| `~/ai-buddy-prod/hyoai-config.json` (diphda) | Deploy-Artefakt (Produktion) | nein | wird per Deployment gesetzt |
 | `~/ai-buddy-staging/hyoai-config.json` (diphda) | Deploy-Artefakt (Staging) | nein | wird per Deployment gesetzt |
+
+Seit dem Cutover von Release 0.1.0-6 liegt die Produktionskonfiguration auf
+diphda (`~/ai-buddy-prod/hyoai-config.json`, gelesen vom Produktions-Proxy
+`serve-staging.py`); der frühere Pfad `~/hyoai/public/config.json` auf gpu25
+gehört zur legacy Python-Monolith-Kette und wird nicht mehr deployed.
 
 Die effektive Konfiguration ist ein **Deployment-Artefakt**, das im Repo nicht
 versioniert wird. `out/config.json` existiert bewusst nicht: Der Next.js-Build
@@ -41,6 +46,21 @@ Laufzeit vom Server aus der Deploy-Datei ausgeliefert.
 Umgebungsspezifische Abweichungen liegen in kleinen, expliziten
 Override-Dateien `config/<env>.overrides.json` (derzeit nur
 `config/staging.overrides.json`; Produktion nutzt die Basis unverändert).
+
+Die Basis trägt seit der Konsolidierung von Release 0.1.0-FINAL (Teil 3.2)
+alle gemeinsamen Werte: `mcp: null` (Bildgenerierung aus),
+`models[0].modalities.audio: "off"` (Audio-Anhänge aus), `seedVersion: 4`
+und die gekürzten Vorschlagslisten (ohne Bild-/Audio-Einträge, Multimedia-
+Gruppe leer). Staging weicht per Override ab: Skin `forest`,
+`sampling.maxTokens: -1` und die zweigruppigen Vorschlagslisten ohne
+leere Multimedia-Gruppe. Ein späteres reguläres Config-Deployment aktiviert
+die Bildgenerierung daher nicht versehentlich wieder: dafür ist eine
+explizite Änderung der Basis (`mcp`-Server und Vorschläge) nötig.
+
+Die effektiven Konfigurationen beider Umgebungen stimmen semantisch mit den
+Live-Datei­en auf diphda überein (Stand 2026-12-20, jeweils null
+Abweichungen); ein Live-Deployment war wegen der Inhaltsgleichheit nicht
+nötig.
 
 Merge-Regeln (deterministisch, keine Mehrdeutigkeit):
 
@@ -111,7 +131,7 @@ Ziele (nur nicht-geheim; per `--ssh`/`--remote-path` übersteuerbar):
 | Umgebung | Ziel | Pfad (relativ zum Home) |
 |---|---|---|
 | staging | `kombrink@diphda.uberspace.de` | `ai-buddy-staging/hyoai-config.json` |
-| production | `holu@192.168.0.37` | `hyoai/public/config.json` |
+| production | `kombrink@diphda.uberspace.de` | `ai-buddy-prod/hyoai-config.json` |
 
 Das vorhandene `scripts/sync-to-gpu25.sh --with-live-config` bleibt für
 breitere Repo-Synchronisierungen bestehen; `config-deploy.py` ist der

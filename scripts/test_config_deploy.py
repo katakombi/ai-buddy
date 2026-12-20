@@ -103,7 +103,7 @@ class GenerationTests(unittest.TestCase):
     def test_staging_override_effects(self):
         cfg = cd.generate("staging")
         base = _load(BASE_PATH)
-        self.assertNotIn("mcp", cfg)                      # removed via _remove
+        self.assertIsNone(cfg.get("mcp"))                 # image generation off
         self.assertEqual(cfg["systemPrompt"], base["systemPrompt"])
         self.assertEqual(cfg["seedVersion"], base["seedVersion"])
         self.assertFalse(cfg["uiDefaults"]["enforce"])
@@ -117,6 +117,105 @@ class GenerationTests(unittest.TestCase):
     def test_unknown_environment_rejected(self):
         with self.assertRaises(cd.ConfigError):
             cd.generate("bogus")
+
+
+    def test_disabled_features_in_effective_configs(self):
+        # Image generation and audio attachments stay disabled in both
+        # environments; re-enabling requires an explicit base-config change.
+        for env in cd.VALID_ENVS:
+            cfg = cd.generate(env)
+            self.assertIsNone(cfg.get("mcp"))
+            self.assertEqual(cfg["models"][0]["modalities"]["audio"], "off")
+            self.assertEqual(cfg["seedVersion"], 4)
+
+    def test_suggestion_groups_per_environment(self):
+        staging = cd.generate("staging")
+        production = cd.generate("production")
+        self.assertEqual(len(staging["suggestions"]["de"]), 2)
+        self.assertEqual(len(staging["suggestions"]["en"]), 2)
+        self.assertNotIn("Multimedia",
+                         [g["label"] for g in staging["suggestions"]["de"]])
+        prod_de = production["suggestions"]["de"]
+        self.assertEqual([g["label"] for g in prod_de],
+                         ["Schreiben", "Multimedia", "Technik"])
+        self.assertEqual(prod_de[1]["items"], [])
+
+
+class DeployTargetsTests(unittest.TestCase):
+    """Release 0.1.0-FINAL 3.3: deploy and rollback hit the right environment."""
+
+    def test_production_target_is_diphda_prod_config(self):
+        target = cd.TARGETS["production"]
+        self.assertEqual(target["ssh"], "kombrink@diphda.uberspace.de")
+        self.assertEqual(target["remote_path"],
+                         "ai-buddy-prod/hyoai-config.json")
+
+    def test_staging_target_unchanged(self):
+        target = cd.TARGETS["staging"]
+        self.assertEqual(target["ssh"], "kombrink@diphda.uberspace.de")
+        self.assertEqual(target["remote_path"],
+                         "ai-buddy-staging/hyoai-config.json")
+
+    def test_deploy_uses_default_production_target(self):
+        calls = []
+
+        def fake_remote(ssh_target, command):
+            calls.append((ssh_target, command))
+            if "EXISTS" in command:
+                out = "EXISTS"
+            elif "BACKED_UP" in command:
+                out = "BACKED_UP"
+            elif "SWAPPED" in command:
+                out = "SWAPPED"
+            else:
+                out = ""
+            return subprocess.CompletedProcess(args=[], returncode=0,
+                                               stdout=out, stderr="")
+
+        with mock.patch.object(cd, "_run_remote", side_effect=fake_remote), \
+             mock.patch.object(cd.subprocess, "run",
+                               return_value=subprocess.CompletedProcess(
+                                   args=[], returncode=0, stdout="",
+                                   stderr="")):
+            rc = cd.cmd_deploy("production", yes=True, ssh_override=None,
+                               path_override=None)
+        self.assertEqual(rc, 0)
+        self.assertTrue(calls)
+        self.assertTrue(all(ssh == "kombrink@diphda.uberspace.de"
+                            for ssh, _ in calls))
+        self.assertTrue(any("ai-buddy-prod/hyoai-config.json" in c
+                            for _, c in calls))
+        self.assertFalse(any("ai-buddy-staging/hyoai-config.json" in c
+                             for _, c in calls))
+
+    def test_rollback_uses_default_production_target(self):
+        calls = []
+
+        def fake_remote(ssh_target, command):
+            calls.append((ssh_target, command))
+            if "ls -1" in command and ".bak-*" in command:
+                out = ("ai-buddy-prod/hyoai-config.json.bak-"
+                       "20260101-000000-abcdef\n")
+            elif "cat " in command:
+                out = json.dumps(_minimal_config())
+            elif "echo PRESAVED" in command:
+                out = "PRESAVED"
+            elif "echo RESTORED" in command:
+                out = "RESTORED"
+            else:
+                out = ""
+            return subprocess.CompletedProcess(args=[], returncode=0,
+                                               stdout=out, stderr="")
+
+        with mock.patch.object(cd, "_run_remote", side_effect=fake_remote):
+            rc = cd.cmd_rollback("production", yes=True, ssh_override=None,
+                                 path_override=None)
+        self.assertEqual(rc, 0)
+        self.assertTrue(all(ssh == "kombrink@diphda.uberspace.de"
+                            for ssh, _ in calls))
+        self.assertTrue(any("ai-buddy-prod/hyoai-config.json.bak-"
+                            "20260101-000000-abcdef" in c
+                            for _, c in calls))
 
 
 class ValidateTests(unittest.TestCase):
@@ -182,8 +281,8 @@ class EndpointValidationTests(unittest.TestCase):
         self.assertTrue(cd.validate(cfg2, env="production"))
 
     def test_mcp_service_endpoint_checked(self):
-        cfg = cd.generate("production")          # base carries the images mcp
-        cfg["mcp"]["servers"][0]["url"] = "https://ai-dev.kombrink.page/mcp"
+        cfg = cd.generate("production")
+        cfg["mcp"] = {"servers": [{"url": "https://ai-dev.kombrink.page/mcp"}]}
         errors = cd.validate(cfg, env="production")
         self.assertTrue(any("mcp.servers[0].url" in e for e in errors))
 
@@ -322,7 +421,7 @@ class StrictJsonTests(unittest.TestCase):
     def test_remove_metadata_absent_from_effective(self):
         cfg = cd.generate("staging")
         self.assertNotIn("_remove", cfg)
-        self.assertNotIn("mcp", cfg)
+        self.assertIsNone(cfg.get("mcp"))
 
     def test_missing_remove_path_still_noop(self):
         base = _write_temp(json.dumps({"appName": "A", "keep": 1}))
@@ -386,7 +485,7 @@ class RemotePathSafetyTests(unittest.TestCase):
         self.assertEqual(cd.TARGETS["staging"]["remote_path"],
                          "ai-buddy-staging/hyoai-config.json")
         self.assertEqual(cd.TARGETS["production"]["remote_path"],
-                         "hyoai/public/config.json")
+                         "ai-buddy-prod/hyoai-config.json")
 
     def test_command_builders_quote_paths(self):
         path = "my dir/cfg.json"

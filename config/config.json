@@ -1,18 +1,8 @@
 {
-  "seedVersion": 3,
+  "seedVersion": 4,
   "appName": "AIBuddy",
   "defaultModel": "gemma4",
-  "mcp": {
-    "servers": [
-      {
-        "id": "images",
-        "label": "Image generation",
-        "url": "/mcp",
-        "transport": "auto",
-        "enabled": true
-      }
-    ]
-  },
+  "mcp": null,
   "models": [
     {
       "id": "gemma4",
@@ -61,6 +51,9 @@
       },
       "thinking": {
         "disabled": true
+      },
+      "modalities": {
+        "audio": "off"
       }
     }
   ],
@@ -80,33 +73,12 @@
           {
             "title": "Antwort formulieren",
             "prompt": "Formuliere eine freundliche, knappe Antwort auf die folgende Nachricht:"
-          },
-          {
-            "title": "Bild beschreiben",
-            "send": false,
-            "prompt": "Beschreibe das hochgeladene Bild in zwei Sätzen."
           }
         ]
       },
       {
         "label": "Multimedia",
-        "items": [
-          {
-            "title": "Bild erzeugen",
-            "send": false,
-            "prompt": "Generiere ein Bild eines freudigen Hundes, der in eine Pfütze springt, sodass Wassertropfen durch die Luft fliegen und das Sonnenlicht die Spritzer zum Leuchten bringt. Das Bild besticht durch lebendige Farben, eine geringe Schärfentiefe mit einem verschwommenen Naturhintergrund und ist als extreme Nahaufnahme eines Action-Moments gestaltet."
-          },
-          {
-            "title": "Audiodatei zusammenfassen",
-            "send": false,
-            "prompt": "Ich lade dir eine Sprachaufnahme als Datei hoch, bitte fasse deren Inhalt zusammen!"
-          },
-          {
-            "title": "Diktieren",
-            "send": false,
-            "prompt": "Benutze den Mic-Button, um mit AIBuddy zu sprechen, und er wird dir antworten. Wenn du den Button gedrückt hälst während der Aufnahme, wird die Anfrage automatisch abgeschickt."
-          }
-        ]
+        "items": []
       },
       {
         "label": "Technik",
@@ -132,33 +104,12 @@
           {
             "title": "Summarize a text",
             "prompt": "Summarize the following text in five bullet points:"
-          },
-          {
-            "title": "Describe an image",
-            "send": false,
-            "prompt": "Describe the uploaded picture in two sentences."
           }
         ]
       },
       {
         "label": "Multimedia",
-        "items": [
-          {
-            "title": "Generate an image",
-            "send": false,
-            "prompt": "Create an image of "
-          },
-          {
-            "title": "Summarize audio",
-            "send": false,
-            "prompt": "Summarize the following audio recording in five bullet points:"
-          },
-          {
-            "title": "Tidy a dictation",
-            "send": false,
-            "prompt": "Clean up the following dictated text and summarize it briefly:"
-          }
-        ]
+        "items": []
       },
       {
         "label": "Technical",
