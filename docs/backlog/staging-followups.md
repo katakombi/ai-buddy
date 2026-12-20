@@ -244,7 +244,7 @@ mit erneuter Prüfung jedes Features auf Bugs und Sinnhaftigkeit (2026-12-19).
 
 | Teil | Inhalt | Status |
 | --- | --- | --- |
-| 0.1.0-1 | Feature-Parität Alt- vs. Neu-Chain prüfen (Review je Feature, kein 1:1-Port) | Review 2026-12-19 erledigt, Pläne je Feature offen |
+| 0.1.0-1 | Feature-Parität Alt- vs. Neu-Chain prüfen (Review je Feature, kein 1:1-Port) | Review und Umsetzung erledigt 2026-12-19 (siehe 8.1/8.2); Rest nur noch die Cutover-Teile 0.1.0-2 bis 0.1.0-9 |
 | 0.1.0-2 | Gateway-Topologie für zwei Instanzen (Staging/Produkt) inkl. Adapter-Vertrauen und Secret-Handhabung | offen |
 | 0.1.0-3 | Neue Produktions-Proxy-Instanz auf diphda (eigener Port, Verzeichnis, Key-Store, Watchdog) | offen |
 | 0.1.0-4 | Produktions-Keys und Privilege-Profile in den Gateway-Key-Store übernehmen (Kopie, keine Rotation) | offen |
@@ -263,8 +263,8 @@ sowie den Frontend-Verbrauch (`lib/api/`, `lib/tools/support.ts`):
 | --- | --- | --- | --- |
 | `/llm`-Weiterleitung, SSE | Proxy, zeilenweises Chunking | Gateway + Adapter, Pufferung behoben (B04) | parity, Bug-frei |
 | Auth für `/llm`, `/asr` | Proxy-Key-Gate (401) | Gateway als einzige Authz-Instanz (401/403), Adapter-Privilege | parity, neues Modell sinnvoll |
-| `/props`-Synthese (ctx, slots, toolCalls) | synthetisiert, no-store, TTL | fehlt; Weiterleitung an Gewell, das `/props` nicht implementiert | **Lücke**: Frontend liest `nCtx` und `toolCalls`; Tool-Support und Kontextbudget degradieren |
-| max-tokens-Injektion + Budget-Retry | injiziert Cap, Retry mit Cap/4 und 256 bei Budget-400 | Adapter-Budget-Modus (cap/ceiling/fallback) | Konzept prüfen; Retry verdoppelt Prefill bei Ablehnung |
+| `/props`-Synthese (ctx, slots, toolCalls) | synthetisiert, no-store, TTL | **der Adapter synthetisiert es bereits** (Blockade vor der Weiterleitung, R74: `min(--ctx, physikalische Horizon)` aus gewell-`/metrics`, TTL-Cache, Alias aus `/v1/models`) | keine Lücke; der erste Befund (nur Gewell geprüft, nicht der Adapter) war irrtehrend; ein kurzfristiger Proxy-egenstand wurde als redundante Doppellogik wieder zurückgebaut |
+| max-tokens-Injektion + Budget-Retry | injiziert Cap, Retry mit Cap/4 und 256 bei Budget-400 | Adapter-Budget-Modus (cap/ceiling/fallback) und eigene streng fallende Cap-Leiter bei Budget-Ablehnung | Alt-Proxy-Retry ist durch die Adapter-Leiter ersetzt; kein Code-Change, der Alt-Proxy behält seine Schleife bis zum Cutover |
 | System-Prompt serverseitig | injiziert in jeden Chat-Completion | entfällt; Seed schreibt Prompt clientseitig in `lc:settings` | bewusst weglassen (Browser besitzt den Prompt) |
 | Stream-Pacing | optional, Produktion läuft mit 0 | fehlt | entfällt (SSE-Zeilenlesen ersetzt den Bedarf) |
 | `/asr` + Upload-Limit + Gate | ja | ja (Gateway-Gate) | parity |
@@ -272,3 +272,23 @@ sowie den Frontend-Verbrauch (`lib/api/`, `lib/tools/support.ts`):
 | Audio-Transkription im Chat (`input_audio`) | transkribiert vor Weiterleitung | fehlt; Parts gehen ungeprüft an das Textmodell | **Lücke** oder bewusster Scope-Entschluss |
 | `/mcp` + Bildgenerierung (Flux) + imgview | ja, inkl. Rate-Limit 6/h/IP und exempt-IPs | fehlt komplett | **Scope-Entschluss** (Integration vs. Rückstellung) |
 | Static, `/config.json`, Seed-Injektion | no-store überall | immutable für gehashte Assets, Seed-Merge-Fix 2026-12-19 | Neu-Chain verbessert Cache-Verhalten |
+
+### 8.2 Umsetzung der Feature-Parität (2026-12-19)
+
+- **P1 `/props`:** keine Code-Änderung nötig — die Kette liefert echte Werte
+  über den Adapter (siehe 8.1). Die im Review zuerst vorgesehene Synthese im
+  neuen Proxy wurde implementiert, als redundant erkannt und wieder
+  zurückgebaut; `staging/serve-staging.py` und seine Suite stehen damit auf
+  dem Stand vor dem Versuch (36 Tests grün).
+- **P2 Audio:** die Staging-Config setzt für die Modell-Einträge
+  `modalities.audio: "off"` (Backup `hyoai-config.json.pre-audio-off-*`,
+  0600); das Attach-Menü deaktiviert den Audio-Eintrag damit über die
+  bestehende Frontend-Logik (`fromCapability` → `audioBlocked`). Die
+  Audio-Suggestions fehlen in der Staging-Config ohnehin.
+- **P3 Bildgenerierung:** zurückgestellt für 0.1.0. Die Staging-Config trägt
+  weder den MCP-Server `images` noch Bild-/Audio-Suggestions; die
+  Produktions-Config behält sie bis zum Cutover (Teil 0.1.0-5/6), wo sie
+  dieselbe Bereinigung erhält.
+- **P4 Retry-Verifikation:** der Adapter führt bei Budget-Ablehnung eine
+  streng fallende Cap-Leiter; die Alt-Proxy-Schleife (Cap/4, 256) ist damit
+  konzeptionell ersetzt und wird beim Cutover stillgelegt, nicht portiert.
