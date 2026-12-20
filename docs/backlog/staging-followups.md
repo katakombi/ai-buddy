@@ -292,3 +292,50 @@ sowie den Frontend-Verbrauch (`lib/api/`, `lib/tools/support.ts`):
 - **P4 Retry-Verifikation:** der Adapter führt bei Budget-Ablehnung eine
   streng fallende Cap-Leiter; die Alt-Proxy-Schleife (Cap/4, 256) ist damit
   konzeptionell ersetzt und wird beim Cutover stillgelegt, nicht portiert.
+
+### 8.3 Entscheidungen zur Gateway-Topologie (2026-12-20, Teil 0.1.0-2)
+
+- **Zwei Gateway-Instanzen auf Flint 2:** die bestehende Instanz auf 9100
+  (Staging) und eine Produktions-Instanz (vorgesehener Port 9101) mit
+  eigener Config, eigenem Key-Store und eigenen Pools. Da beide Instanzen
+  dieselbe Host-IP 10.78.0.1 gegenüber dem Adapter haben, bleibt das
+  Adapter-Vertrauen (`--trusted-gateway`, eine Secret-Datei) unverändert.
+- **Gateway-Secrets pro Instanz:** getrennte Secret-Dateien je Instanz;
+  explizites Teilen einzelner Secrets bleibt als Option offen.
+- **Pools:** Produktions-Pool `max_concurrent` 2 (entspricht Gewell
+  `--max-batch 2`), Staging-Pool `max_concurrent` 1 (llm-staging von 2 auf
+  1 senken), damit Staging-Last die Produktions-Concurrency nicht frisst.
+- **Wireproxy:** zwei TCP-Tunnels, einer je Umgebung — der bestehende
+  18889 für Staging und ein neuer Forward für die Produktions-Instanz.
+  Der autossh-Reverse-Tunnel gpu25→diphda wird erst beim Cutover entfernt,
+  nicht vorher (er ist bis dahin der Produktions-Eintritt und der
+  Rollback-Pfad). Der bestehende Tunnel 18888→Flint 2:8888 ist im Plan
+  zweckmäßig zu klären.
+- **Asr-Route:** soll gated sein. Entscheidung offen zwischen der
+  Gateway-Route mit `required_privilege: service.asr` (Staging-Muster,
+  Empfehlung) und einem Proxy-Gate mit eigener Weiterleitung.
+
+### 8.4 Asr-Route: Gateway-Route vs. Proxy-Gate
+
+**Gateway-Route (`/asr` → 10.78.0.10:5092, `service.asr`):**
+
+- Plus: ein Authz-Punkt (Gateway), ein Key-Pfad — der Browser-Key mit
+  `service.asr` bedient `/llm` und `/asr`; keine Code-Änderung, nur Config;
+  Staging-Muster bewährt; Body- und Timeout-Limits sowie der eigene
+  Stt-Pool über die Gateway-Config.
+- Minus: der Produktions-Key muss `service.asr` tragen; `max_body_bytes`
+  muss bewusst gesetzt werden (Staging 16 MiB, Alt-Proxy erlaubte 64 MiB);
+  ASR umgeht den Adapter (keine Adapter-Telemetrie für Audio, vernachlässigbar).
+
+**Proxy-Gate (neuer Proxy gattet `/asr` mit `keys.json` und leitet zu
+Parakeet, umwegig zum Gateway bzw. ohne Privileg-Prüfung):**
+
+- Plus: folgt dem Alt-Proxy-Vorbild (413-Limit, Content-Type-Forwarding);
+  die Gateway-Config bleibt minimal.
+- Minus: zwei Authz-Punkte — derselbe Browser-Key müsste in beiden Stores
+  hinterlegt oder das Gate auf einen der beiden Stores relaxed werden
+  (Lektion `/props`: der Browser-Key ist der Gateway-Key, nicht der
+  Proxy-Store-Key); ein Forward direkt zu Parakeet von diphda aus bräuchte
+  einen dritten Wireproxy-Tunnel (diphda kennt nur Flint 2 als WG-Peer) und
+  widerspricht der Zwei-Tunnel-Entscheidung; der Stt-Pool liefe leer; die
+  alte `_asr`-Logik wäre Proxy-Code zu pflegen.
