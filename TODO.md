@@ -39,78 +39,78 @@ Umbenennung bestehender Ports.
 
 ### 1. Adapter akzeptiert Secret-Liste (Repo-Code)
 
-- [ ] `adapter/inference_adapter.py`: `evaluate_trust` vergleicht das
+- [x] `adapter/inference_adapter.py`: `evaluate_trust` vergleicht das
   übergebene Gateway-Secret mit JEDEM Eintrag der Secret-Datei
   (konstanter Zeitvergleich pro Eintrag); Verhalten bei einem Eintrag
   bleibt unverändert.
-- [ ] `adapter/test_inference_adapter.py`: Test mit zwei Secrets in der
+- [x] `adapter/test_inference_adapter.py`: Test mit zwei Secrets in der
   Datei (zweites gültig, erstes fremd) plus Regressionstest, dass ein
   unbekanntes Secret weiterhin abgelehnt wird.
-- [ ] Adapter-Tests grün; Commit und Push ausschließlich nach develop.
+- [x] Adapter-Tests grün; Commit und Push ausschließlich nach develop.
 
 ### 2. Adapter-Rollout auf gpu25 (Wirkung nur Staging)
 
-- [ ] Neues Secret-Wert-Paar für die Produktions-Instanz erzeugen und auf
+- [x] Neues Secret-Wert-Paar für die Produktions-Instanz erzeugen und auf
   Flint 2 als `gateway-auth-prod.txt` ablegen (0600/640, nie ausgeben).
-- [ ] Das Produktions-Secret als zweite Zeile an die Adapter-Secret-Datei
+- [x] Das Produktions-Secret als zweite Zeile an die Adapter-Secret-Datei
   auf gpu25 anhängen (0600).
-- [ ] `adapter/inference_adapter.py` auf gpu25 ausrollen und die Adapter-
+- [x] `adapter/inference_adapter.py` auf gpu25 ausrollen und die Adapter-
   User-Unit neu starten; Verifikation: Staging-Chat 200, `/asr/health` mit
   Key 200 und ohne Key 401.
 
 ### 3. Produktions-Gateway-Instanz auf Flint 2
 
-- [ ] `/etc/ai-buddy-gateway/config-prod.json` anlegen: Listen
+- [x] `/etc/ai-buddy-gateway/config-prod.json` anlegen: Listen
   `10.77.0.2:8888`; Route `/llm` → `http://10.78.0.10:8886`
   (`service.llm`, Pool `llm-prod`, `upstream_secret_file`
   `gateway-auth-prod.txt`); Route `/asr` → `http://10.78.0.10:5092`
   (`service.asr`, `max_body_bytes` 16777216, Pool `stt-prod`); Pools
   `llm-prod` mit `max_concurrent` 2 und `stt-prod` mit `max_concurrent` 1
   (übrige Felder gespiegelt zum Staging-Beispiel).
-- [ ] `keys-prod.json` anlegen: Digeste aller acht alten
+- [x] `keys-prod.json` anlegen: Digeste aller acht alten
   Produktions-Keys, Privilegien `service.llm` und `service.asr`.
-- [ ] Init-Skript `/etc/init.d/ai-buddy-gateway-prod` und Autostart-Eintrag
+- [x] Init-Skript `/etc/init.d/ai-buddy-gateway-prod` und Autostart-Eintrag
   gespiegelt zum Staging-Artefakt; Instanz starten.
-- [ ] Verifikation über den bestehenden Tunnel (diphda `127.0.0.1:18888`):
+- [x] Verifikation über den bestehenden Tunnel (diphda `127.0.0.1:18888`):
   `/llm/v1/models` mit altem Produktions-Key 200, ohne Key 401;
   `/asr/health` mit Key 200, ohne Key 401; Key ohne `service.asr` 403.
 
 ### 4. Staging-Pool senken
 
-- [ ] `llm-staging` in der Staging-Gateway-Config auf `max_concurrent` 1
+- [x] `llm-staging` in der Staging-Gateway-Config auf `max_concurrent` 1
   setzen; Staging-Gateway neu starten (Config hat kein Hot-Reload);
   Verifikation: Staging-Chat 200 und parallele Anfragen werden gequeueet.
 
 ### 5. Neue Produktions-Proxy-Instanz auf diphda (0.1.0-3)
 
-- [ ] Verzeichnis `~/ai-buddy-prod/` (0700) anlegen: Site-Kopie von
+- [x] Verzeichnis `~/ai-buddy-prod/` (0700) anlegen: Site-Kopie von
   gpu25 `~/hyoai/out`, Produktions-Config (Audio aus, kein MCP-Server
   `images`, keine Bild-/Audio-Suggestions, Skin warm, Seed-Stand
   unverändert), Mic-Verzeichnis, Keys-Datei (0600, alte Produktions-Keys).
-- [ ] Supervision nach dem Staging-Muster (Watchdog bzw. No-Hup mit Log-
+- [x] Supervision nach dem Staging-Muster (Watchdog bzw. No-Hup mit Log-
   Verzeichnis); Start auf dem temporären Port 8885 mit
   `--llm-upstream 127.0.0.1:18888`.
-- [ ] Verifikation: `/` 200 mit Seed-Skript und Mic-Tag; `/config.json`
+- [x] Verifikation: `/` 200 mit Seed-Skript und Mic-Tag; `/config.json`
   mit `modalities.audio: "off"`; `/llm/v1/models` mit altem Key 200 und
   ohne Key 401; `/asr/health` mit Key 200; `/mic/mic.js` 200;
   `/img/*` 404 (Flux zurückgestellt); `/_status` mit Key 200.
 
 ### 6. Doku, Backlog und Cutover-Runbook
 
-- [ ] Doku (`docs/deployment/`): Topologie-Tabelle mit allen Ports
+- [x] Doku (`docs/deployment/`): Topologie-Tabelle mit allen Ports
   (8888 Flint-2-Prod-Gateway, 9100 Staging-Gateway, 18888/18889
   wireproxy-Tunnels, 8885 temporärer Proxy-Port, 8888 diphda-Produktionsein-
   tritt ab Cutover, 8886 Adapter, 8889/5092/8890 unverändert), Artefakt-
   Pfade und Rollback-Pfade je Baustein.
-- [ ] Cutover-Runbook als Abschnitt: autossh `-R 0.0.0.0:8888` stoppen,
+- [x] Cutover-Runbook als Abschnitt: autossh `-R 0.0.0.0:8888` stoppen,
   Proxy-Instanz von 8885 auf 8888 umziehen, Verifikation, Rollback =
   Proxy stoppen und autossh mit `-R 0.0.0.0:8888` neu starten; Hinweis,
   dass ein Adapter-Neustart ab dem Cutover Produktion berührt und daher
   Freigabe braucht.
-- [ ] Backlog `docs/backlog/staging-followups.md`: 0.1.0-2 und 0.1.0-3 als
+- [x] Backlog `docs/backlog/staging-followups.md`: 0.1.0-2 und 0.1.0-3 als
   erledigt markieren, 0.1.0-6 als offen stehen lassen, Flux/MCP-Rückstellung
   dokumentieren.
-- [ ] Commit und Push ausschließlich nach develop; deutscher Abschluss-
+- [x] Commit und Push ausschließlich nach develop; deutscher Abschluss-
   bericht.
 
 ## Notes

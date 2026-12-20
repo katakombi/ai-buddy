@@ -1,0 +1,89 @@
+# Release 0.1.0 — Gateway-Topologie mit zwei Instanzen (Teile 0.1.0-2 und 0.1.0-3)
+
+Stand 2026-12-20. Dieser Abschnitt dokumentiert die neue Gateway-Topologie
+für Release 0.1.0 und den Cutover-Runbook-Entwurf für Teil 0.1.0-6. Die
+Backlog-Zeilen 0.1.0-2 bis 0.1.0-5 in `docs/backlog/staging-followups.md`
+verweisen hierher.
+
+## Topologie
+
+| Komponente | Host | Port / Bind | Artefakte | Rollback |
+| --- | --- | --- | --- | --- |
+| Produktions-Gateway-Instanz | Flint 2 | `10.77.0.2:8888` | `/etc/ai-buddy-gateway/config-prod.json`, `keys-prod.json`, `gateway-auth-prod.txt` (alle 640 `root:nogroup`), Init `/etc/init.d/ai-buddy-gateway-prod`, Autostart `S99ai-buddy-gateway-prod` | Instanz stoppen und disabled; die Alt-Chain läuft bis dahin unverändert |
+| Staging-Gateway-Instanz | Flint 2 | `10.77.0.2:9100` | `/etc/ai-buddy-gateway/config.json` (`llm-staging` jetzt `max_concurrent` 1, Backup `config.json.pre-pool1-*`) | Backup zurückspielen, Neustart |
+| Inferenz-Adapter | gpu25 | `10.78.0.10:8886` | User-Unit `ai-buddy-adapter.service`, Code `~/ai-buddy-staging/app/inference_adapter.py`, Secret-Datei `~/ai-buddy-staging/config/gateway-auth.txt` (zwei Zeilen: Staging- und Produktions-Secret) | Vorangehenden Commit-Stand des Adapters erneut ausrollen und Unit neu starten |
+| Produktions-Proxy-Instanz | diphda | `0.0.0.0:8885` (temporär; ab Cutover `8888`) | `~/ai-buddy-prod/` (0700): `serve-staging.py`, `hyoai/` (Site-Wurzeln direkt, nicht `out/`), `hyoai-config.json`, `keys.json` (0600), `mic/`, `watchdog.sh`; Logs `~/logs/ai-buddy-prod/`; Cron-Watchdog minute-genau und `@reboot` | Instanz stoppen und Cron-Zeile entfernen; der Web-Layer zeigt weiterhin auf die Alt-Chain |
+| Wireproxy-Tunnels | diphda | `18888 → 10.77.0.2:8888`, `18889 → 10.77.0.2:9100` | `~/etc/wireproxy/wireproxy.conf` | unverändert; beide Tunnels bestanden schon, 18888 war bis dahin tot |
+| Alt-Chain (bis Cutover) | gpu25 → diphda | autossh `-R 0.0.0.0:8888:localhost:8888`, Alt-Proxy gpu25:8888 | unverändert | ist selbst der Rollback-Pfad |
+| Backends | gpu25 | gewell 8889, parakeet 5092, strata 8890 | unverändert | unverändert |
+
+Der Web-Layer von `ai.kombrink.page` zeigt bis zum Cutover auf
+diphda:8888 (autossh-Endpunkt); ab dem Cutover bindet die neue
+Proxy-Instanz 8888 direkt (siehe Runbook unten).
+
+## Keys, Secrets und Privilegien
+
+- `keys-prod.json` enthält die acht alten Produktions-Keys (Digeste aus
+  `~/ai-buddy/auth/keys.json` auf gpu25, keine Rotation) im Profil
+  `llm-user` mit `service.llm`, `tool.time` und `service.asr` — die alten
+  API-Keys bleiben damit auf der neuen Chain gültig.
+- Zusätzlich ein `llm-only`-Test-Key (Profil `llm-only` ohne
+  `service.asr`) mit einem zufälligen Secret in
+  `~/ai-buddy-staging/config/llm-only.txt` (0600); er dient der
+  Verifikation des 403-Pfads auf `/asr`.
+- Secrets pro Gateway-Instanz: die Produktions-Instanz liest
+  `gateway-auth-prod.txt`; die Adapter-Secret-Datei auf gpu25 führt beide
+  Secrets als eigene Zeilen, `evaluate_trust` akzeptiert jedes davon.
+- Dateien, die der Gateway-Prozess als `nobody/nogroup` liest, müssen
+  `640 root:nogroup` sein; `0600 root:root` führte beim ersten Start in
+  eine Crash-Loop (`permission denied` auf das Secret).
+
+## Verifikation (2026-12-20)
+
+Über den bestehenden Tunnel `18888` auf diphda, mit dem alten
+Produktions-Key aus gpu25:
+
+| Prüfung | Ergebnis |
+| --- | --- |
+| `/llm/v1/models` mit altem Key | 200 |
+| `/llm/v1/models` ohne Key | 401 |
+| `/asr/health` mit altem Key | 200 |
+| `/asr/health` ohne Key | 401 |
+| `/asr/health` mit `llm-only`-Key | 403 |
+| `/llm/v1/models` mit `llm-only`-Key | 200 |
+
+Staging nach dem Adapter-Rollout und der Pool-Senkung:
+`/llm/v1/models` 200, `/asr/health` 200 mit Key und 401 ohne,
+Chat 200; zwei parallele Chats beide 200, der zweite mit
+`queue_wait_ms ≈ 525` (Nachweis von `max_concurrent` 1).
+
+Neue Proxy-Instanz auf diphda:8885: `/` 200 mit Seed-Skript und
+Mic-Tag, `/config.json` mit `modalities.audio: "off"` und ohne MCP-Server,
+`/llm/v1/models` 200 mit Key und 401 ohne, `/asr/health` 200 mit Key,
+`/mic/mic.js` 200, `/img/test.png` 404 (Flux zurückgestellt),
+`/_status` 200 mit Key.
+
+## Cutover-Runbook (Teil 0.1.0-6, noch nicht ausgeführt)
+
+1. Freigabe des Betreibers einholen (Produktionswechsel).
+2. Auf diphda: die Proxy-Instanz auf Port 8888 umziehen — Cron-Watchdog
+   und `~/ai-buddy-prod/watchdog.sh` auf `--port 8888` setzen, Instanz
+   neu starten.
+3. Autossh-Reverse-Tunnel auf gpu25 stoppen (`-R 0.0.0.0:8888:...`), damit
+   diphda:8888 frei wird; der Web-Layer zeigt unverändert auf 8888.
+4. Verifikation: `https://ai.kombrink.page/` 200 mit Seed und Mic-Tag,
+   Chat und Streaming, STT, `/_status`, Produktionsmonitor grün,
+   aibuddy4.me unverändert.
+5. Rollback: Proxy-Instanz stoppen, Autossh mit
+   `-R 0.0.0.0:8888:localhost:8888` neu starten, Alt-Proxy gpu25:8888
+   übernimmt wieder; keine Datenmigration nötig.
+6. Hinweis: ab dem Cutover nutzen beide Gateways denselben Adapter; ein
+   Adapter-Neustart berührt dann auch die Produktion und braucht Freigabe.
+
+## Offene Punkte
+
+- Der Cutover selbst (0.1.0-6), Monitoring/Backups/Baseline (0.1.0-7),
+  Abnahme-Matrix und Rollback-Übung (0.1.0-8) sowie die Release-
+  Versionierung (0.1.0-9) bleiben offen.
+- Flux und MCP bleiben zurückgestellt; die Produktions-Config der neuen
+  Chain trägt weder den MCP-Server `images` noch Bild-/Audio-Suggestions.
