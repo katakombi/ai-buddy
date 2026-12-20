@@ -232,3 +232,43 @@ Schlüsselrotation: `docs/deployment/staging.md` § 9. Die folgende Bewertung
   sind formatstabil; die Statistikseite selbst ist offen.
 - **Spätere Benutzerregistrierung und Cross-Key-IP-Limits:** offen; hängt mit
   Abschnitt 3 (Vertrauen in Client-IPs) zusammen.
+
+## 8. Release 0.1.0 — Ablösung der Produktionsinstanz (geplant, nicht umgesetzt)
+
+Ziel: `https://ai.kombrink.page` läuft auf der Staging-Architektur
+(diphda-Proxy → wireproxy → Flint-2-Gateway → Adapter → gewell/Parakeet),
+die Alt-Instanz (gpu25 `hyoai-serve.py` + autossh-Tunnel) wird danach
+abgelöst. Arbeitsweise: jedes Teil bekommt einen eigenen, freigegebenen
+Plan; begonnen wird mit der Feature-Parität — ohne 1:1-Portierung, sondern
+mit erneuter Prüfung jedes Features auf Bugs und Sinnhaftigkeit (2026-12-19).
+
+| Teil | Inhalt | Status |
+| --- | --- | --- |
+| 0.1.0-1 | Feature-Parität Alt- vs. Neu-Chain prüfen (Review je Feature, kein 1:1-Port) | Review 2026-12-19 erledigt, Pläne je Feature offen |
+| 0.1.0-2 | Gateway-Topologie für zwei Instanzen (Staging/Produkt) inkl. Adapter-Vertrauen und Secret-Handhabung | offen |
+| 0.1.0-3 | Neue Produktions-Proxy-Instanz auf diphda (eigener Port, Verzeichnis, Key-Store, Watchdog) | offen |
+| 0.1.0-4 | Produktions-Keys und Privilege-Profile in den Gateway-Key-Store übernehmen (Kopie, keine Rotation) | offen |
+| 0.1.0-5 | Produktions-Config-Werte für 0.1.0 (skin, Breite, sampling, tool policies, seedVersion) | offen |
+| 0.1.0-6 | Backend-Switch `ai.kombrink.page` (Blue-Green), danach Tunnel- und Alt-Instanz-Deprecation | offen |
+| 0.1.0-7 | Monitoring, Backups und Produktionsbaseline-Doku für die neue Chain | offen |
+| 0.1.0-8 | Abnahme-Matrix (Streaming, STT, Auth, Nebenläufigkeit, 12 Skin/Mode, Mobil) und Rollback-Übung | offen |
+| 0.1.0-9 | Release-Versionierung 0.1.0 (Tag, Changelog, Doku-Abschlüsse) | offen |
+
+### 8.1 Feature-Parität: Review-Befund (2026-12-19)
+
+Festgestellt gegen `proxy/hyoai-serve.py` (Alt) und `staging/serve-staging.py`
+sowie den Frontend-Verbrauch (`lib/api/`, `lib/tools/support.ts`):
+
+| Feature | Alt-Chain | Neu-Chain | Befund |
+| --- | --- | --- | --- |
+| `/llm`-Weiterleitung, SSE | Proxy, zeilenweises Chunking | Gateway + Adapter, Pufferung behoben (B04) | parity, Bug-frei |
+| Auth für `/llm`, `/asr` | Proxy-Key-Gate (401) | Gateway als einzige Authz-Instanz (401/403), Adapter-Privilege | parity, neues Modell sinnvoll |
+| `/props`-Synthese (ctx, slots, toolCalls) | synthetisiert, no-store, TTL | fehlt; Weiterleitung an Gewell, das `/props` nicht implementiert | **Lücke**: Frontend liest `nCtx` und `toolCalls`; Tool-Support und Kontextbudget degradieren |
+| max-tokens-Injektion + Budget-Retry | injiziert Cap, Retry mit Cap/4 und 256 bei Budget-400 | Adapter-Budget-Modus (cap/ceiling/fallback) | Konzept prüfen; Retry verdoppelt Prefill bei Ablehnung |
+| System-Prompt serverseitig | injiziert in jeden Chat-Completion | entfällt; Seed schreibt Prompt clientseitig in `lc:settings` | bewusst weglassen (Browser besitzt den Prompt) |
+| Stream-Pacing | optional, Produktion läuft mit 0 | fehlt | entfällt (SSE-Zeilenlesen ersetzt den Bedarf) |
+| `/asr` + Upload-Limit + Gate | ja | ja (Gateway-Gate) | parity |
+| `/mic` + mic.js | ja | ja | parity |
+| Audio-Transkription im Chat (`input_audio`) | transkribiert vor Weiterleitung | fehlt; Parts gehen ungeprüft an das Textmodell | **Lücke** oder bewusster Scope-Entschluss |
+| `/mcp` + Bildgenerierung (Flux) + imgview | ja, inkl. Rate-Limit 6/h/IP und exempt-IPs | fehlt komplett | **Scope-Entschluss** (Integration vs. Rückstellung) |
+| Static, `/config.json`, Seed-Injektion | no-store überall | immutable für gehashte Assets, Seed-Merge-Fix 2026-12-19 | Neu-Chain verbessert Cache-Verhalten |
