@@ -151,3 +151,39 @@ curl -sS -o /dev/null -w '%{http_code}\n' https://ai.kombrink.page/llm/v1/models
 - `MANIFEST.sha256` nach jedem Backup-Ergänzung erneuern.
 - Große Artefakte (Modelle, `out/`, `build/`, generierte Bilder) nicht sichern —
   Regenerationswege dokumentiert (siehe 1.1–1.3).
+## Sicherung der neuen Architektur (Release 0.1.0, Stand 2026-12-20)
+
+Hostbezogene Sicherungen der neuen Produktionsarchitektur (alle Archive
+0600, Zielverzeichnisse 0700, hostlokal, niemals in Git):
+
+| Host | Archiv | Inhalt | SHA-256 (Anfang) |
+|---|---|---|---|
+| diphda | `~/backups/ai-buddy-diphda-20261220-114320.tar.gz` | `ai-buddy-prod`, `ai-buddy-staging`, `ai-buddy-monitor`, `etc/ai-buddy-{prod,monitor,staging}` | `3cd5734b5fa667f3` |
+| Flint 2 | `/root/backups/ai-buddy-flint2-20261220-114320.tar.gz` | `/etc/ai-buddy-gateway` (Configs, Key-Stores, Secrets), Init-Skripte, `/etc/rc.d` | `32ed67a08ea0622b` |
+| gpu25 | `~/backups/ai-buddy-gpu25-20261220-114320.tar.gz` | `ai-buddy` (Keys, gewell-setup), `ai-buddy-staging` (Adapter-App, Configs) | `9f4ce1084e033a29` |
+
+Wiederherstellung (je Host, isolated verifiziert am 2026-12-20):
+
+1. Archiv prüfen: `sha256sum <archiv>` gegen die Tabelle.
+2. Entpacken nach `<host>:` mit `tar -C ~ -xzf <archiv>` bzw.
+   `tar -C / -xzf <archiv>` (Flint 2); Rechte bleiben via tar erhalten.
+3. Dienste anwenden: Gateway-Configs haben keinen Hot Reload —
+   `/etc/init.d/ai-buddy-gateway[-prod] restart`; Key-Stores laden alle 5 s
+   selbstständig nach. Proxies und Monitor starten der Cron-Watchdog neu
+   (oder manuell mit derselben argv). Adapter: `systemctl --user restart
+   ai-buddy-adapter.service`.
+4. Keine Datenbank- oder Modellzustände sind gesichert; Modelle und Gewell-
+   Cache liegen auf gpu25 und werden aus ihren Quellen rebuilt.
+
+### Obsolete Betriebsroutinen (Identifikation, Deaktivierung nach Freigabe)
+
+- `autossh-tunnel.service` (gpu25): deaktiviert und gestoppt; bleibt es bis
+  zur endgültigen Deprecation (Rollback-Pfad).
+- `hyoai-proxy.service` (gpu25, Monolith): läuft weiter als Rollback-Pfad;
+  kontrollierte Stilllegung erst nach Canary-Ende und Betreiberfreigabe.
+- `scripts/sync-to-gpu25.sh` und `gpu25:~/hyoai/out`: legacy Deploymentspfad
+  der Monolith-Kette; nach der Deprecation entfernen oder als historisch
+  markieren.
+- `~/hyoai/public/config.json` (gpu25): legacy Config-Ziel des Monolithen;
+  die aktuelle Config-Quelle ist `config/config.json` plus Overrides
+  (Deployment nach diphda per `scripts/config-deploy.py`).

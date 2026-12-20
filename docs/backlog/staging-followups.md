@@ -233,7 +233,7 @@ Schlüsselrotation: `docs/deployment/staging.md` § 9. Die folgende Bewertung
 - **Spätere Benutzerregistrierung und Cross-Key-IP-Limits:** offen; hängt mit
   Abschnitt 3 (Vertrauen in Client-IPs) zusammen.
 
-## 8. Release 0.1.0 — Ablösung der Produktionsinstanz (geplant, nicht umgesetzt)
+## 8. Release 0.1.0 — Ablösung der Produktionsinstanz (umgesetzt 2026-12-20; Rest: 0.1.0-9 und Deprecation nach Freigabe)
 
 Ziel: `https://ai.kombrink.page` läuft auf der Staging-Architektur
 (diphda-Proxy → wireproxy → Flint-2-Gateway → Adapter → gewell/Parakeet),
@@ -250,9 +250,33 @@ mit erneuter Prüfung jedes Features auf Bugs und Sinnhaftigkeit (2026-12-19).
 | 0.1.0-4 | Produktions-Keys und Privilege-Profile in den Gateway-Key-Store übernehmen (Kopie, keine Rotation) | **erledigt 2026-12-20**: `keys-prod.json` mit den acht alten Produktions-Digesten im Profil `llm-user` plus `llm-only`-Test-Key für den 403-Pfad (nach der Abnahme-Matrix wieder entfernt) |
 | 0.1.0-5 | Produktions-Config-Werte für 0.1.0 (skin, Breite, sampling, tool policies, seedVersion) | **erledigt 2026-12-20**: Werte wie Bestand (skin warm, seedVersion 4), Audio aus, kein MCP-Server, keine Bild-/Audio-Suggestions; Änderungen erst beim Cutover per Seed-Bump |
 | 0.1.0-6 | Backend-Switch `ai.kombrink.page` (Blue-Green), danach Tunnel- und Alt-Instanz-Deprecation | **Switch erledigt 2026-12-20** (siehe `docs/deployment/release-0.1.0-gateway-topology.md`, Canary bis 2026-12-22); Deprecation der Alt-Instanz offen bis nach Canary und Freigabe |
-| 0.1.0-7 | Monitoring, Backups und Produktionsbaseline-Doku für die neue Chain | offen |
-| 0.1.0-8 | Abnahme-Matrix (Streaming, STT, Auth, Nebenläufigkeit, 12 Skin/Mode, Mobil) und Rollback-Übung | offen |
-| 0.1.0-9 | Release-Versionierung 0.1.0 (Tag, Changelog, Doku-Abschlüsse) | offen |
+| 0.1.0-7 | Monitoring, Backups und Produktionsbaseline-Doku für die neue Chain | **erledigt 2026-12-20**: Monitor um Gate-/ASR-Checks und passive Log-Auswertung erweitert, hostbezogene Backups mit MANIFEST und Restore-Schritten (`docs/deployment/backup-restore.md`), aktuelle Baseline in `docs/deployment/production-baseline.md` |
+| 0.1.0-8 | Abnahme-Matrix (Streaming, STT, Auth, Nebenläufigkeit, 12 Skin/Mode, Mobil) und Rollback-Übung | **erledigt 2026-12-20**: Matrix grün (Keys, Privilegien, props, Chat, Stream, long, cancel, STT, Bild-Input, Zeit-Tool, Config, Overlays, Rendering, Theme/Locale); Concurrency-Verifikation grün; Rollback-Übung als isolierte Verifikation (Archive + Runbook geprüft), echte Übung erst mit separater Freigabe |
+| 0.1.0-9 | Release-Versionierung 0.1.0 (Tag, Changelog, Doku-Abschlüsse) | offen bis nach Canary-Ende und Betreiberfreigabe |
+
+### 8.6 Zurückgestellte Funktionen für Release 0.1.0 (bewusst nicht umgesetzt)
+
+- **Bildgenerierung und Backend-Auswahl:** MCP-Server `images`, `/img`,
+  `/imgview` und die Bild-/Audio-Suggestions fehlen in der neuen Chain;
+  Reaktivierung nur per expliziter Basis-Config-Änderung (`mcp`-Server,
+  Suggestions) und Freigabe des flux/strata-Backends.
+- **Website-Redesign:** offen (`docs/design/website.md` bleibt die Planung).
+- **Öffentliche Statistikseite und Hardware-Monitoring:** Monitor-Events sind
+  formatstabil; Seite und Langzeitaggregation offen (siehe 8.5).
+- **E-Mail-basierte Registrierung:** offen (private Launch mit Keys).
+- **Kapazitätsbegrenzung der öffentlichen Beta:** offen; die Pools begrenzen
+  derzeit pro Instanz.
+- **Key-Lifecycle, Ablauf und Renewal:** offen; Keys sind unverändert gültig,
+  keine Rotation.
+- **Cross-Key-IP-Limits:** offen; heute nur Per-IP-Fair-Share pro Pool.
+- **Android-App/PWA:** offen.
+- **Orchestrator-Integration:** offen.
+- **Agentische Websuche und Deep Research:** offen.
+- **CPU-Notfall-LLM:** offen (`cpu-emergency-llm.md`).
+- **Verbleibende technische Review-Punkte:** soweit nicht migrationskritisch
+  offen (z. B. B02 Slot-Metadaten, P01 Prefill/Decode-Interferenz).
+- **Gewell-Cache-Langzeitbeobachtung:** offen; Issue-Entwurf für Upstream aus
+  Task 17.Y bleibt unveröffentlicht.
 
 ### 8.1 Feature-Parität: Review-Befund (2026-12-19)
 
