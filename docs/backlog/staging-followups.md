@@ -249,7 +249,7 @@ mit erneuter Prüfung jedes Features auf Bugs und Sinnhaftigkeit (2026-12-19).
 | 0.1.0-3 | Neue Produktions-Proxy-Instanz auf diphda (eigener Port, Verzeichnis, Key-Store, Watchdog) | **erledigt 2026-12-20**: `~/ai-buddy-prod/` auf Port 8885 (temporär, ab Cutover 8888), eigener Key-Store und Watchdog; Verifikation grün |
 | 0.1.0-4 | Produktions-Keys und Privilege-Profile in den Gateway-Key-Store übernehmen (Kopie, keine Rotation) | **erledigt 2026-12-20**: `keys-prod.json` mit den acht alten Produktions-Digesten im Profil `llm-user` plus `llm-only`-Test-Key für den 403-Pfad |
 | 0.1.0-5 | Produktions-Config-Werte für 0.1.0 (skin, Breite, sampling, tool policies, seedVersion) | **erledigt 2026-12-20**: Werte wie Bestand (skin warm, seedVersion 4), Audio aus, kein MCP-Server, keine Bild-/Audio-Suggestions; Änderungen erst beim Cutover per Seed-Bump |
-| 0.1.0-6 | Backend-Switch `ai.kombrink.page` (Blue-Green), danach Tunnel- und Alt-Instanz-Deprecation | offen |
+| 0.1.0-6 | Backend-Switch `ai.kombrink.page` (Blue-Green), danach Tunnel- und Alt-Instanz-Deprecation | **Switch erledigt 2026-12-20** (siehe `docs/deployment/release-0.1.0-gateway-topology.md`, Canary bis 2026-12-22); Deprecation der Alt-Instanz offen bis nach Canary und Freigabe |
 | 0.1.0-7 | Monitoring, Backups und Produktionsbaseline-Doku für die neue Chain | offen |
 | 0.1.0-8 | Abnahme-Matrix (Streaming, STT, Auth, Nebenläufigkeit, 12 Skin/Mode, Mobil) und Rollback-Übung | offen |
 | 0.1.0-9 | Release-Versionierung 0.1.0 (Tag, Changelog, Doku-Abschlüsse) | offen |

@@ -63,7 +63,29 @@ Mic-Tag, `/config.json` mit `modalities.audio: "off"` und ohne MCP-Server,
 `/mic/mic.js` 200, `/img/test.png` 404 (Flux zurückgestellt),
 `/_status` 200 mit Key.
 
-## Cutover-Runbook (Teil 0.1.0-6, noch nicht ausgeführt)
+## Cutover-Ausführung (Teil 0.1.0-6, executed 2026-12-20)
+
+Der Cutover wurde am 2026-12-20 ausgeführt; die Reihenfolge und die
+Ergebnisse:
+
+1. Pre-Checks auf dem temporären Port 8885 grün (Streaming, Chat,
+   STT, Keys, Parallelbetrieb, Monitor, Staging, aibuddy4.me).
+2. `sudo systemctl stop autossh-tunnel` auf gpu25: diphda:8888 frei.
+3. Watchdog-Skript auf `--port 8888` gesetzt, die 8885-Instanz beendet,
+   der Watchdog startete die Instanz auf 8888 (das Pfad-Muster matcht
+   nicht am Port, daher manuelles Beenden der alten Instanz nötig).
+4. Verifikation auf 8888 und über `https://ai.kombrink.page/`: alle
+   Checks grün; die ausgelieferte index.html hat dieselbe md5 wie die
+   Pre-Check-Baseline (`8556cf3c7e86f15137a551c6259273d4`).
+5. `sudo systemctl disable autossh-tunnel`: Autostart aus, Unit bleibt
+   gestoppt; Rollback = `enable` + `start` plus Zurücksetzen des
+   Watchdogs auf 8885.
+6. Canary-Phase bis 2026-12-22: nur Beobachtung, keine Änderungen.
+
+Die Deprecation der Alt-Infrastruktur (`hyoai-proxy.service` auf gpu25)
+folgt nach der Canary-Phase und separater Freigabe.
+
+## Cutover-Runbook (Referenz, ausgeführt am 2026-12-20)
 
 1. Freigabe des Betreibers einholen (Produktionswechsel).
 2. Auf diphda: die Proxy-Instanz auf Port 8888 umziehen — Cron-Watchdog
