@@ -1,0 +1,81 @@
+# Changelog
+
+Alle relevanten Änderungen an AI-Buddy. Format angelehnt an
+[Keep a Changelog](https://keepachangelog.com/de/1.1.0/), die Versionierung
+orientiert sich an [SemVer](https://semver.org/lang/de/).
+
+## [0.1.0] - 2026-12-20
+
+Erster offizieller Release nach der Produktionsmigration auf die neue
+Gateway-Architektur. **Release-Charakter: privater Launch mit bestehenden
+API-Keys, keine öffentliche Selbstregistrierung.**
+
+### Added
+
+- Zwei unabhängige Go-Gateway-Instanzen auf Flint 2 (Produktion
+  `10.77.0.2:8888`, Staging `10.77.0.2:9100`) mit getrennten Configs,
+  Key-Stores, Gateway-Secrets und Ressourcenpools; der Inferenz-Adapter auf
+  gpu25 akzeptiert eine Secret-Liste und vertraut damit beiden Gateways
+  (`adapter/inference_adapter.py`, Commit `0b620c5`).
+- Produktions-Proxy-Instanz auf diphda (`~/ai-buddy-prod`, Port 8888) mit
+  eigenem Config-File, Key-Store, Mic-Verzeichnis und Cron-Watchdog;
+  Cutover von `ai.kombrink.page` am 2026-12-20 (Blue-Green mit
+  Rollback-Pfad über den deaktivierten autossh-Tunnel).
+- `/props`-Synthese und Budget-Cap im Inferenz-Adapter; der Frontend-Context-
+  Horizon wird aus der echten Gewell-Kapazität abgeleitet.
+- Produktionsmonitor: Checks für das Authentifizierungs-Gate ohne Key
+  (401) und den authentifizierten ASR-Health-Endpunkt; jedes Sample-Event
+  trägt passive Log-Statistiken (`log_stats`: Request-Anzahl, 4xx/5xx).
+- Key `pat` (volles Profil) und Key `monitor` (Monitoring-Checks) im
+  Produktions-Key-Store; die acht alten Produktions-Keys bleiben gültig.
+- Deployment-Artefakte für die zweite Gateway-Instanz
+  (`gateway/deploy/production/`), Produktions-Watchdog-Skript
+  (`staging/watchdog-prod.sh`) und dokumentierter, reproduzierbarer
+  HyoAI-Build (`docs/design/website.md`).
+- Hostbezogene Sicherungen der neuen Architektur mit MANIFEST und
+  dokumentierten Restore-Schritten (`docs/deployment/backup-restore.md`).
+- Aktuelle Produktionsbaseline (`docs/deployment/production-baseline.md`)
+  und überarbeitete `README.md` sowie `AGENTS.md`-Abschnitt zu geteilten
+  Backends und getrennten Gateway-Instanzen.
+
+### Changed
+
+- `scripts/config-deploy.py`: Produktionsziel ist jetzt
+  `diphda:~/ai-buddy-prod/hyoai-config.json`; die Basis-Config trägt die
+  gemeinsamen Werte (`mcp: null`, `modalities.audio: off`, `seedVersion: 4`,
+  gekürzte Vorschlagslisten), Staging-Abweichungen liegen in
+  `config/staging.overrides.json`; Regressionstests für Ziele, deaktivierte
+  Features und Deployment/Rollback je Umgebung.
+- Staging-LLM-Pool auf `max_concurrent 1` gesenkt (Produktion 2);
+  Überprovisionierung bewusst beibehalten.
+- ASR-Route in beiden Gateways mit `required_privilege service.asr` und
+  16-MiB-Body-Limit; unauthentifizierter Zugriff bleibt 401.
+- Doku: `README.md` beschreibt die neue Architektur; die Monolith-/
+  autossh-Darstellung ist als historisch gekennzeichnet;
+  `docs/deployment/config-management.md` und
+  `docs/deployment/release-0.1.0-gateway-topology.md` aktualisiert.
+
+### Deprecated
+
+- Python-Monolith `proxy/hyoai-serve.py` und der autossh-Reverse-Tunnel:
+  bis zum Ende der Canary-Phase (2026-12-22) als Rollback-Pfad aktiv,
+  danach kontrollierte Stilllegung nach Betreiberfreigabe.
+
+### Removed
+
+- Nichts entfernt: Bildgenerierung, MCP-Integration und Audio-Anhänge
+  bleiben für diesen Release zurückgestellt (Config ohne `mcp`-Server,
+  `modalities.audio: off`); Reaktivierung nur per expliziter
+  Basis-Config-Änderung.
+
+### Known limitations
+
+- Queue-Wartezeit, Prefill/Decode-Geschwindigkeit, Cache-Hit-Rate und
+  Engine-Uptime sind von diphda aus nicht erreichbar; Langzeitaggregation
+  liegt im Backlog (Abschnitt 8.5).
+- Eine Adapter-Instanz dient beiden Gateways; ein Adapter-Neustart wirkt
+  sich auf beide Umgebungen aus.
+- Die Gateway-Config hat keinen Hot Reload; der Key-Store lädt alle 5 s nach.
+- Der Next.js-Build unterscheidet sich zwischen Builds nur durch die
+  zufällige Build-Id; die Chunk-Hashes sind identisch (Reproduzierbarkeit
+  verifiziert 2026-12-20).
