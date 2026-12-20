@@ -435,6 +435,35 @@ class UnitTests(unittest.TestCase):
         self.assertFalse(d.trusted)
         self.assertEqual(d.reason, "source not the trusted gateway")
 
+    def test_evaluate_trust_secret_list(self):
+        # release 0.1.0-2: two gateway instances share the adapter and each
+        # presents its own secret; the secret file lists one per line
+        secrets = ["s3cret-value", "other-instance"]
+        base = {"X-AI-Buddy-Principal": "u"}
+        for secret in secrets:
+            d = ia.evaluate_trust({**base, "X-AI-Buddy-Gateway-Auth": secret},
+                                  "127.0.0.1", "127.0.0.1", "", secrets)
+            self.assertTrue(d.trusted)
+        d = ia.evaluate_trust({**base, "X-AI-Buddy-Gateway-Auth": "unknown"},
+                              "127.0.0.1", "127.0.0.1", "", secrets)
+        self.assertFalse(d.trusted)
+        self.assertEqual(d.reason, "gateway secret invalid")
+        # an empty list behaves like "no secret configured"
+        d = ia.evaluate_trust(base, "127.0.0.1", "127.0.0.1", "", [])
+        self.assertTrue(d.trusted)
+
+    def test_load_gateway_secret_reads_one_secret_per_line(self):
+        import os
+        import tempfile
+        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as handle:
+            handle.write("first\n\n  second  \n")
+            path = handle.name
+        try:
+            self.assertEqual(ia.load_gateway_secret(path), ["first", "second"])
+        finally:
+            os.unlink(path)
+        self.assertEqual(ia.load_gateway_secret(""), [])
+
     def test_strip_internal_headers(self):
         # exercise the handler's strip logic through a minimal fake
         options = ia.parse_args(["--prefix", "/llm"])

@@ -473,23 +473,27 @@ def _is_loopback_host(host):
 
 
 def load_gateway_secret(path):
-    """Read the shared gateway secret from a protected file (task 15a R45).
+    """Read the gateway secrets from a protected file (task 15a R45).
 
-    Returns "" when no file is configured (source-IP-only mode). A configured
-    file must exist, be readable and contain a non-empty secret; the secret
-    itself is never logged and never leaves the adapter (the header it is
-    carried in is stripped before the upstream request).
+    Returns the configured secrets as a list, one per non-empty line, so
+    that two gateway instances can share the adapter while each presenting
+    its own secret. Returns [] when no file is configured (source-IP-only
+    mode). A configured file must exist, be readable and contain at least
+    one non-empty line; the secrets themselves are never logged and never
+    leave the adapter (the header they are carried in is stripped before
+    the upstream request).
     """
     if not path:
-        return ""
+        return []
     try:
         with open(path, "r", encoding="utf-8") as handle:
-            secret = handle.read().strip()
+            lines = handle.read().splitlines()
     except OSError as exc:
         sys.exit("cannot read --gateway-secret-file: %s" % exc)
-    if not secret:
+    secrets = [line.strip() for line in lines if line.strip()]
+    if not secrets:
         sys.exit("--gateway-secret-file %r is empty" % path)
-    return secret
+    return secrets
 
 
 def load_system_prompt(text):
@@ -553,12 +557,13 @@ def evaluate_trust(headers, client_ip, trusted_gateway, required_privilege, gate
     """Decide whether a request carries valid internal authorization.
 
     The internal X-AI-Buddy-* headers are trusted only when the request source
-    is the configured gateway address. When a shared secret is configured
-    (task 15a R45) the request must additionally present it in
+    is the configured gateway address. When gateway secrets are configured
+    (task 15a R45) the request must additionally present one of them in
     X-AI-Buddy-Gateway-Auth; the source-IP check alone is deliberately not a
-    sufficient guarantee. A missing, ambiguous (duplicated) or empty principal
-    is invalid; when a privilege is required it must be present in
-    X-AI-Buddy-Privileges.
+    sufficient guarantee. gateway_secret accepts a single secret (str) or a
+    list of secrets (one per configured gateway instance). A missing,
+    ambiguous (duplicated) or empty principal is invalid; when a privilege is
+    required it must be present in X-AI-Buddy-Privileges.
     """
     if not trusted_gateway:
         return TrustDecision(False, None, "no trusted gateway configured")
@@ -566,12 +571,19 @@ def evaluate_trust(headers, client_ip, trusted_gateway, required_privilege, gate
         return TrustDecision(False, None, "source not the trusted gateway")
 
     if gateway_secret:
-        secrets = [v for k, v in headers.items() if k.lower() == "x-ai-buddy-gateway-auth"]
-        if len(secrets) == 0:
+        accepted = (gateway_secret if isinstance(gateway_secret, (list, tuple))
+                    else [gateway_secret])
+        presented = [v for k, v in headers.items() if k.lower() == "x-ai-buddy-gateway-auth"]
+        if len(presented) == 0:
             return TrustDecision(False, None, "gateway secret missing")
-        if len(secrets) > 1:
+        if len(presented) > 1:
             return TrustDecision(False, None, "ambiguous gateway secret")
-        if not hmac.compare_digest(secrets[0].strip(), gateway_secret):
+        candidate = presented[0].strip()
+        matched = False
+        for secret in accepted:
+            if hmac.compare_digest(candidate, secret.strip()):
+                matched = True
+        if not matched:
             return TrustDecision(False, None, "gateway secret invalid")
 
     principals = [v for k, v in headers.items() if k.lower() == "x-ai-buddy-principal"]
