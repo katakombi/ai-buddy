@@ -311,9 +311,13 @@ sowie den Frontend-Verbrauch (`lib/api/`, `lib/tools/support.ts`):
   nicht vorher (er ist bis dahin der Produktions-Eintritt und der
   Rollback-Pfad). Der bestehende Tunnel 18888→Flint 2:8888 ist im Plan
   zweckmäßig zu klären.
-- **Asr-Route:** soll gated sein. Entscheidung offen zwischen der
-  Gateway-Route mit `required_privilege: service.asr` (Staging-Muster,
-  Empfehlung) und einem Proxy-Gate mit eigener Weiterleitung.
+- **Asr-Route:** entschieden (2026-12-20): Option A — Gateway-Route mit
+  `required_privilege: service.asr` und `max_body_bytes` 16 MiB (konsistent
+  zu Staging); die Alt-Proxy-Headroom von 64 MiB wird nicht mitgenommen,
+  weil 0.1.0 Audio-Attachments ausschließt und `/asr` damit nur Mic-
+  Aufnahmen trägt (60 s ⇒ wenige MiB). Unauthentifiziertes `/asr` bleibt
+  am Gateway 401; `mic.js` holt den Browser-Key aus `lc:config` und
+  verlangt sonst die Eingabe unter Settings → Models.
 
 ### 8.4 Asr-Route: Gateway-Route vs. Proxy-Gate
 
