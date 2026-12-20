@@ -1,130 +1,102 @@
-# TODO — Release 0.1.0, Teil 0.1.0-2 und 0.1.0-3
+# Plan: Release 0.1.0-6 — Produktions-Cutover auf die neue Chain
 
-Stand 2026-12-20. Ersetzt den abgeschlossenen Flux-Plan (Historie in
-`git log` und im Backlog `docs/backlog/staging-followups.md` Abschnitt 8).
+Ziel: `https://ai.kombrink.page` von der Alt-Chain (autossh-Reverse-Tunnel
+gpu25:8888 → diphda:8888 → Alt-Proxy `hyoai-serve.py`) auf die neue Chain
+(diphda-Proxy-Instanz → Wireproxy-Tunnel 18888 → Produktions-Gateway
+Flint 2:8888 → Adapter gpu25:8886 → Gewell/Parakeet) umstellen. Die Alt-
+Chain bleibt bis zum Cutover unverändert aktiv und ist der Rollback-Pfad.
+Alle Fakten dieses Plans sind am 2026-12-20 verifiziert (siehe
+`docs/deployment/release-0.1.0-gateway-topology.md`).
 
-## Ziel
+## Verifizierte Fakten (Stand 2026-12-20)
 
-Die Produktions-Chain von der Alt-Infrastruktur (autossh-Tunnel + Alt-Proxy
-auf gpu25) auf die Gateway-Architektur heben: zweite Gateway-Instanz auf
-Flint 2, eigener Key-Store und eigenes Secret, Pools und Tunnels, plus die
-neue Produktions-Proxy-Instanz auf diphda — ohne Cutover und ohne
-Umbenennung bestehender Ports.
-
-## Festgelegte Entscheidungen (2026-12-20)
-
-- **Zwei Gateway-Instanzen auf Flint 2:** Staging bleibt `10.77.0.2:9100`
-  (Tunnel 18889); die Produktions-Instanz lauscht auf `10.77.0.2:8888` über
-  den bestehenden, derzeit toten wireproxy-Tunnel `18888 → 10.77.0.2:8888`
-  (keine Netzwerkänderung, Regel 5 ohne Freigabe).
-- **Secrets pro Instanz:** die Produktions-Instanz bekommt ein eigenes
-  Secret; der Adapter prüft stattdessen jedes Secret in seiner
-  Secret-Datei (additiver Code-Change, rückwärtskompatibel).
-- **Pools:** Produktions-Pool `max_concurrent` 2, Stt-Pool 1;
-  Staging-LLM-Pool von 2 auf 1 senken (Stt-Pool unverändert 1).
-- **Asr-Route:** gated über `required_privilege: service.asr`,
-  `max_body_bytes` 16 MiB; ohne Key 401 am Gateway.
-- **Keys:** die alten Produktions-Keys (alle acht Digeste aus
-  `~/ai-buddy/auth/keys.json` auf gpu25) bleiben gültig und kommen mit
-  `service.llm` und `service.asr` in den Produktions-Key-Store.
-- **Ports:** ursprüngliche Produktionsports bleiben: diphda:8888 als
-  Produktionseintritt (erst beim Cutover, da bis dahin autossh bindet),
-  gpu25 8889/5092/8890 unverändert, Adapter 8886 unverändert. Vor dem
-  Cutover läuft die neue Proxy-Instanz auf dem temporären Port 8885.
-- **Umfang:** 0.1.0-2 plus 0.1.0-3. Der Cutover samt autossh-Abbau bleibt
-  Teil 0.1.0-6 (eigener Plan, eigene Freigabe); Flux und MCP bleiben
-  zurückgestellt und werden dokumentiert.
+- Uberspace-Web-Layer: `ai.kombrink.page/ http:8888` ist bereits gesetzt —
+  **keine Web-Layer-Änderung** beim Cutover; die Instanz bindet nur
+  den Port, den der Web-Layer ohnehin erwartet.
+- `diphda:8888` wird derzeit vom autossh-Forward belegt
+  (`autossh-tunnel.service`, System-Unit auf gpu25, active/running;
+  `sudo` dort interaktiv → **Operator-Schritt**).
+- Die neue Proxy-Instanz läuft auf diphda:8885 (`~/ai-buddy-prod/`,
+  Watchdog-Cron minute-genau + `@reboot`); ihr Watchdog-Skript matcht den
+  Prozess **am Pfad, nicht am Port** (`ai-buddy-prod/serve-staging.py`).
+- Der Web-Backend-Check von `uberspace web backend list` zeigt für 8888
+  auch bei aktiver Alt-Chain "NOT OK, no service" (der sshd-Forward zählt
+  nicht als eigener Prozess) — Verifikation immer per curl, nicht per
+  diesem Check.
+- Produktions-Gateway (Flint 2:8888), Adapter-Secret-Liste, Staging-Pool 1
+  und die alten Produktions-Keys sind live und verifiziert (200/401/403-
+  Matrix).
+- Alt-Proxy gpu25:8888 = User-Unit `hyoai-proxy.service` (active);
+  Strata (8890), Parakeet (5092), Gewell (8889) bleiben unangetastet.
+- Config der neuen Chain: skin warm, seedVersion 4, Audio aus, kein
+  MCP-Server — ein Seed-Bump ist für den Cutover **nicht** nötig.
 
 ## Tasks
 
-### 1. Adapter akzeptiert Secret-Liste (Repo-Code)
+- [ ] **1. Pre-Checks auf 8885 (leichter Abnahme-Lauf, keine Änderung):**
+  Streaming-Chat (SSE), Nicht-Streaming-Chat, `/asr/health` 200/401,
+  `/llm/v1/models` 200/401, `/_status` 200, zwei parallele Chats,
+  `/` mit Seed und Mic-Tag; Baseline: Produktionsmonitor-Status,
+  aibuddy4.me und Staging unverändert; md5/Bytes der ausgelieferten
+  index.html notieren.
+- [ ] **2. Cutover-Fenster (Sekunden-Downtime, Reihenfolge kritisch):**
+  - 2a. **Operator:** `sudo systemctl stop autossh-tunnel` auf gpu25 —
+    diphda:8888 wird frei, der Produktionseintritt ist ab hier DOWN.
+  - 2b. diphda: Watchdog-Skript `--port 8885` → `--port 8888`, die
+    laufende 8885-Instanz beenden (der Watchdog würde sie sonst am
+    Pfad-Muster wieder für "läuft" halten), Watchdog einmalig ausführen →
+    Instanz lauscht auf 8888.
+  - 2c. Verifikation auf 8888: dieselbe Liste wie Task 1, dazu
+    Produktionsmonitor grün und aibuddy4.me/Staging unverändert.
+  - 2d. **Operator:** `sudo systemctl disable autossh-tunnel` (Autostart
+    aus; Rollback = `enable` + `start`).
+- [ ] **3. Canary-Phase 48 h:** Produktionsmonitor und reale Nutzung
+  beobachten; Alt-Proxy läuft weiter, ist aber vom Web-Layer her
+  unerreichbar; keine Config- oder Codeänderungen in dieser Phase.
+- [ ] **4. Deprecation der Alt-Infrastruktur (separate Freigabe nach der
+  Canary-Phase):** `systemctl --user stop+disable hyoai-proxy.service`
+  auf gpu25; `autossh-tunnel.service` ist ab Task 2d gestoppt und
+  disabled; Strata/Parakeet/Gewell/Adapter/beide Gateways bleiben;
+  Flux und MCP bleiben zurückgestellt (bekannter Backlog-Punkt).
+- [ ] **5. Doku, Backlog und Release:** Runbook-Abschnitt in
+  `docs/deployment/release-0.1.0-gateway-topology.md` mit Datum und
+  Ergebnissen nachziehen, Backlog-Zeile 0.1.0-6 schließen (0.1.0-7/8/9
+  bleiben offen und werden im Abschluss benannt), TODO-Checkboxes,
+  Commit und Push ausschließlich nach develop, deutscher Bericht.
 
-- [x] `adapter/inference_adapter.py`: `evaluate_trust` vergleicht das
-  übergebene Gateway-Secret mit JEDEM Eintrag der Secret-Datei
-  (konstanter Zeitvergleich pro Eintrag); Verhalten bei einem Eintrag
-  bleibt unverändert.
-- [x] `adapter/test_inference_adapter.py`: Test mit zwei Secrets in der
-  Datei (zweites gültig, erstes fremd) plus Regressionstest, dass ein
-  unbekanntes Secret weiterhin abgelehnt wird.
-- [x] Adapter-Tests grün; Commit und Push ausschließlich nach develop.
+## Offene Punkte / Operator-Aktionen
 
-### 2. Adapter-Rollout auf gpu25 (Wirkung nur Staging)
+- `sudo systemctl stop/disable autossh-tunnel` auf gpu25 (zwei Befehle,
+  interaktives sudo) — ohne sie kein Cutover und keine Deprecation.
+- Zeitpunkt des Cutover-Fensters (Sekunden-Downtime) vom Betreiber.
+- Canary-Dauer: Vorschlag 48 h, abweichende Dauer möglich.
+- Tag `0.1.0`: Vorschlag nach Deprecation (Task 4), nicht beim Cutover —
+  Entscheidung bei Task 5.
 
-- [x] Neues Secret-Wert-Paar für die Produktions-Instanz erzeugen und auf
-  Flint 2 als `gateway-auth-prod.txt` ablegen (0600/640, nie ausgeben).
-- [x] Das Produktions-Secret als zweite Zeile an die Adapter-Secret-Datei
-  auf gpu25 anhängen (0600).
-- [x] `adapter/inference_adapter.py` auf gpu25 ausrollen und die Adapter-
-  User-Unit neu starten; Verifikation: Staging-Chat 200, `/asr/health` mit
-  Key 200 und ohne Key 401.
+## Risiken und Gegenmaßnahmen
 
-### 3. Produktions-Gateway-Instanz auf Flint 2
+- **Bind-Reihenfolge:** lauscht die neue Instanz auf 8888, bevor der
+  autossh-Forward gestoppt ist, scheitert der Bind mit EADDRINUSE;
+  deshalb zuerst 2a, dann 2b.
+- **Watchdog-Falle:** das Pfad-Muster matcht die alte 8885-Instanz weiter;
+  die alte Instanz muss manuell beendet werden, sonst startet der
+  Watchdog nie die 8888-Instanz.
+- **Irreführender Web-Backend-Check:** "NOT OK, no service" für 8888 ist
+  auch bei funktionierender Alt-Chain normal; Verifikation per curl.
+- **Monitor-Lücke:** der Produktionsmonitor meldet während des Fensters
+  einmalig Fehlschläge; der State erholt sich, kein Eingriff nötig.
+- **Rollback jederzeit vor Task 4:** 8888-Instanz beenden, Watchdog auf
+  8885 zurücksetzen und starten, `sudo systemctl start autossh-tunnel`
+  (plus `enable`), Verifikation; keine Datenmigration nötig.
+- **Flux/Strata:** Strata (8890) bleibt für den Agenten aktiv; Flux
+  hängt an der Alt-Chain und verschwindet mit Task 4 — bewusst
+  zurückgestellt und im Backlog dokumentiert.
 
-- [x] `/etc/ai-buddy-gateway/config-prod.json` anlegen: Listen
-  `10.77.0.2:8888`; Route `/llm` → `http://10.78.0.10:8886`
-  (`service.llm`, Pool `llm-prod`, `upstream_secret_file`
-  `gateway-auth-prod.txt`); Route `/asr` → `http://10.78.0.10:5092`
-  (`service.asr`, `max_body_bytes` 16777216, Pool `stt-prod`); Pools
-  `llm-prod` mit `max_concurrent` 2 und `stt-prod` mit `max_concurrent` 1
-  (übrige Felder gespiegelt zum Staging-Beispiel).
-- [x] `keys-prod.json` anlegen: Digeste aller acht alten
-  Produktions-Keys, Privilegien `service.llm` und `service.asr`.
-- [x] Init-Skript `/etc/init.d/ai-buddy-gateway-prod` und Autostart-Eintrag
-  gespiegelt zum Staging-Artefakt; Instanz starten.
-- [x] Verifikation über den bestehenden Tunnel (diphda `127.0.0.1:18888`):
-  `/llm/v1/models` mit altem Produktions-Key 200, ohne Key 401;
-  `/asr/health` mit Key 200, ohne Key 401; Key ohne `service.asr` 403.
+## Rollback (vor Task 4, Sekunden-Downtime)
 
-### 4. Staging-Pool senken
-
-- [x] `llm-staging` in der Staging-Gateway-Config auf `max_concurrent` 1
-  setzen; Staging-Gateway neu starten (Config hat kein Hot-Reload);
-  Verifikation: Staging-Chat 200 und parallele Anfragen werden gequeueet.
-
-### 5. Neue Produktions-Proxy-Instanz auf diphda (0.1.0-3)
-
-- [x] Verzeichnis `~/ai-buddy-prod/` (0700) anlegen: Site-Kopie von
-  gpu25 `~/hyoai/out`, Produktions-Config (Audio aus, kein MCP-Server
-  `images`, keine Bild-/Audio-Suggestions, Skin warm, Seed-Stand
-  unverändert), Mic-Verzeichnis, Keys-Datei (0600, alte Produktions-Keys).
-- [x] Supervision nach dem Staging-Muster (Watchdog bzw. No-Hup mit Log-
-  Verzeichnis); Start auf dem temporären Port 8885 mit
-  `--llm-upstream 127.0.0.1:18888`.
-- [x] Verifikation: `/` 200 mit Seed-Skript und Mic-Tag; `/config.json`
-  mit `modalities.audio: "off"`; `/llm/v1/models` mit altem Key 200 und
-  ohne Key 401; `/asr/health` mit Key 200; `/mic/mic.js` 200;
-  `/img/*` 404 (Flux zurückgestellt); `/_status` mit Key 200.
-
-### 6. Doku, Backlog und Cutover-Runbook
-
-- [x] Doku (`docs/deployment/`): Topologie-Tabelle mit allen Ports
-  (8888 Flint-2-Prod-Gateway, 9100 Staging-Gateway, 18888/18889
-  wireproxy-Tunnels, 8885 temporärer Proxy-Port, 8888 diphda-Produktionsein-
-  tritt ab Cutover, 8886 Adapter, 8889/5092/8890 unverändert), Artefakt-
-  Pfade und Rollback-Pfade je Baustein.
-- [x] Cutover-Runbook als Abschnitt: autossh `-R 0.0.0.0:8888` stoppen,
-  Proxy-Instanz von 8885 auf 8888 umziehen, Verifikation, Rollback =
-  Proxy stoppen und autossh mit `-R 0.0.0.0:8888` neu starten; Hinweis,
-  dass ein Adapter-Neustart ab dem Cutover Produktion berührt und daher
-  Freigabe braucht.
-- [x] Backlog `docs/backlog/staging-followups.md`: 0.1.0-2 und 0.1.0-3 als
-  erledigt markieren, 0.1.0-6 als offen stehen lassen, Flux/MCP-Rückstellung
-  dokumentieren.
-- [x] Commit und Push ausschließlich nach develop; deutscher Abschluss-
-  bericht.
-
-## Notes
-
-- Die Alt-Chain (autossh-Tunnel + Alt-Proxy auf gpu25:8888) läuft bis zum
-  Cutover unverändert weiter und ist der Rollback-Pfad; kein
-  Produktionsdienst wird in diesem Plan neu gestartet.
-- Der Adapter ist bis zum Cutover nur Staging-lastig; ein Adapter-Neustart
-  in Task 2 wirkt daher nur auf Staging. Ab dem Cutover nutzen beide
-  Gateways denselben Adapter, dann braucht jeder Neustart Freigabe.
-- Beide Gateway-Instanzen teilen denselben Adapter und damit dieselbe
-  Engine; Budget-Cache und Telemetrie sind geteilt, das ist beabsichtigt.
-- Das Gateway hat kein Hot-Reload: Config-Änderungen brauchen einen Neustart
-  nur der jeweiligen Instanz.
-- Secrets und Keys werden nie in Outputs, Logs oder Berichte geschrieben;
-  Backups mit vertraulichen Inhalten liegen hostlokal mit 0700/0600.
-- Monitoring und aibuddy4.me bleiben bis zum Cutover unverändert.
+1. Neue 8888-Instanz auf diphda beenden.
+2. Watchdog-Skript auf `--port 8885` zurücksetzen und einmalig ausführen.
+3. Operator: `sudo systemctl start autossh-tunnel` (und `enable`, falls
+   deaktiviert).
+4. Verifikation: `https://ai.kombrink.page/` 200 über die Alt-Chain,
+   Monitor grün, Staging und aibuddy4.me unverändert.
