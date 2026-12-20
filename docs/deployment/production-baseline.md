@@ -1,6 +1,37 @@
 <!-- pi-language: de -->
 # Produktionsbaseline AI-Buddy
 
+## Baseline 2026-12-20 (aktuell, Release 0.1.0)
+
+Stand nach dem Cutover (Teil 0.1.0-6) am 2026-12-20; Methode: lesende
+Inventur per SSH plus Abnahme-Matrix aus Task 0.1.0-FINAL (Abschnitt 7).
+Die nachfolgenden Abschnitte beschreiben die **frühere** Architektur
+(Python-Monolith plus autossh) und sind als historische Baseline
+gekennzeichnet. Secrets bleiben hostlokal und erscheinen hier nie im Klartext.
+
+| Komponente | Installierter Stand | Identifier |
+|---|---|---|
+| Frontend (Produktion) | `diphda:~/ai-buddy-prod/hyoai`, index md5 `d49f669ac3e8fb9d1a20b86653a17331` | Build aus develop (HyoAI v1.10.1 + vier Overlays) |
+| Frontend (Staging) | `diphda:~/ai-buddy-staging/hyoai`, index md5 `370a1e68cbea609ae966dd90c37589cf` | gleicher Content-Stand; nur die Next.js-Build-Id unterscheidet sich (Chunk-Hashes identisch) |
+| Config Produktion | `diphda:~/ai-buddy-prod/hyoai-config.json`, md5 `47f7586ba1d65c453b3ac72be279d523` | generiert aus `config/config.json` ohne Overrides |
+| Config Staging | `diphda:~/ai-buddy-staging/hyoai-config.json`, md5 `18f4bc88499579d48bf4ee20fe7f238f` | Basis plus `staging.overrides.json` |
+| Gateway (beide Instanzen) | `/usr/bin/ai-buddy-gateway` (2026-12-12 18:41, 7143584 Bytes) | Code-Stand `140d548` (2026-12-12); Produktion `config-prod.json` auf 10.77.0.2:8888, Staging `config.json` auf 10.77.0.2:9100 |
+| Inferenz-Adapter | `gpu25:~/ai-buddy-staging/app/inference_adapter.py`, Unit `ai-buddy-adapter.service` | Repo-Stand `0b620c5` (2026-12-20); lauscht 10.78.0.10:8886 |
+| gewell | `gpu25:~/gewell-main`, Unit `gewell.service` | Commit `305b28c`, Port 8889 |
+| Parakeet | Unit `parakeet.service`, Port 5092 | ONNX int8, Modell `parakeet-primeline-de` |
+| Strata | llama-server auf Port 8890 | Unit `strata.service` inactive (Runtime detached by design) |
+| Proxies (diphda) | Produktion `:8888` (`~/ai-buddy-prod`), Staging `:8887` (`~/ai-buddy-staging`) | `staging/serve-staging.py`, Cron-Watchdogs |
+| Alt-Kette | `hyoai-proxy.service` active (Rollback-Pfad), `autossh-tunnel` disabled/failed | gpu25 |
+| Key-Stores | Produktion 10 Keys (acht alte plus `pat`, `monitor`), Staging 11 Keys (acht alte plus `staging-llm`, `staging-bare`, `pat`) | Digeste in `keys-prod.json`/`keys-staging.json` |
+| Abnahme | 2026-12-20: Keys/Privilegien/props/Chat/Stream/long/cancel/STT/Bild-Input/Zeit-Tool/Config/Overlays/Rendering (Desktop+Mobile)/Theme/Locale grün; Concurrency-Verifikation grün | Task 0.1.0-FINAL Abschnitte 6 und 7 |
+
+Der finale Release-Commit wird beim Tagging (`v0.1.0`) festgeschrieben; die
+Baseline verweist dann auf diesen Commit.
+
+---
+
+## Historische Baseline 2026-12-12 (Tag `prod-baseline-20261212`)
+
 Stand: 2026-12-12 · Repo-Stand bei Aufnahme: `main` = `e95690e` (Referenzcommit
 Task 14.0) · Methode: reine Lese-Inventur per SSH plus öffentlicher Smoke-Test —
 keine Änderungen, keine Neustarts, keine Konfigurator-Eingriffe.

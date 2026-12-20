@@ -27,10 +27,12 @@ Proxy-Instanz 8888 direkt (siehe Runbook unten).
   `~/ai-buddy/auth/keys.json` auf gpu25, keine Rotation) im Profil
   `llm-user` mit `service.llm`, `tool.time` und `service.asr` — die alten
   API-Keys bleiben damit auf der neuen Chain gültig.
-- Zusätzlich ein `llm-only`-Test-Key (Profil `llm-only` ohne
-  `service.asr`) mit einem zufälligen Secret in
-  `~/ai-buddy-staging/config/llm-only.txt` (0600); er dient der
-  Verifikation des 403-Pfads auf `/asr`.
+- Ein `llm-only`-Test-Key (Profil `llm-only` ohne `service.asr`) diente
+  der Verifikation des 403-Pfads auf `/asr` und wurde nach der
+  Abnahme-Matrix am 2026-12-20 wieder entfernt (Digest aus
+  `keys-prod.json`, Plaintext-Datei auf gpu25 gelöscht); der
+  dauerhafte Betrieb benötigt ihn nicht. Der Monitor-Key `monitor`
+  bleibt für die authentifizierten Monitoring-Checks bestehen.
 - Secrets pro Gateway-Instanz: die Produktions-Instanz liest
   `gateway-auth-prod.txt`; die Adapter-Secret-Datei auf gpu25 führt beide
   Secrets als eigene Zeilen, `evaluate_trust` akzeptiert jedes davon.
@@ -51,6 +53,10 @@ Produktions-Key aus gpu25:
 | `/asr/health` ohne Key | 401 |
 | `/asr/health` mit `llm-only`-Key | 403 |
 | `/llm/v1/models` mit `llm-only`-Key | 200 |
+
+Der `llm-only`-Test-Key wurde nach der Abnahme-Matrix entfernt (siehe
+oben); die 403-Prüfung ist damit historisch, der Prüfpfad lässt sich
+mit jedem Key ohne `service.asr` wiederholen.
 
 Staging nach dem Adapter-Rollout und der Pool-Senkung:
 `/llm/v1/models` 200, `/asr/health` 200 mit Key und 401 ohne,

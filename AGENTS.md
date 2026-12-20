@@ -63,6 +63,22 @@ Verweise; bestehende Inhalte wurden (falls später vorhanden) nie entfernt.
     Betreibers. Steht eine Aufgabe im Konflikt mit der Produktionsicherheit,
     ist die Arbeit zu unterbrechen und der Konflikt zu dokumentieren.
 
+## Geteilte Backends und getrennte Gateway-Instanzen (Release 0.1.0)
+
+- **Gemeinsam genutzt (Produktion und Staging):** der Inferenz-Adapter auf
+  gpu25 (`ai-buddy-adapter.service`), gewell, Parakeet und Strata. Änderungen
+  an deren Code, Configs oder ein Neustart wirken sich auch auf die
+  Produktion aus und brauchen dieselbe Abstimmung wie Produktionsänderungen
+  (Regeln 1 und 2). Der Adapter-Neustart berührt beide Gateways.
+- **Instanzbezogen getrennt:** die beiden Go-Gateway-Instanzen auf Flint 2
+  (Produktion `config-prod.json`/`keys-prod.json`, Staging
+  `config.json`/`keys-staging.json`) haben eigene Konfigurationen, Key-Stores,
+  Secrets und Pools; eine Änderung an einer Instanz betrifft nur diese.
+- **Proxies auf diphda** sind zwei Instanzen desselben Skripts
+  (`staging/serve-staging.py`) mit getrennten Verzeichnissen, Ports und
+  Configs; ein Code-Update des Skripts betrifft aber beide und ist deshalb
+  als gemeinsame Änderung zu behandeln.
+
 ## Vertrauliche Konfigurationen — verbindliche Schutzregeln (R80a)
 
 Projektweit und dauerhaft gültig. Ergänzt die Produktionsschutz-Regel 3 und
