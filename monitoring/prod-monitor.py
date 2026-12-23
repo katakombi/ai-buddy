@@ -78,9 +78,14 @@ DEFAULT_CONFIG = {
 
 CHECK_NAMES = ("https", "ui", "api", "asr_health", "llm_gate")
 
-# One request line of the proxy's default log_message format:
-# 'client - - [date] "METHOD path HTTP/1.1" status size'.
-_LOG_LINE_RE = re.compile(r'"[A-Z]+ \S+ HTTP/[\d.]+" (\d{3})')
+# Request lines of the proxy log (R110): the new completion format carries
+# an ISO-8601 UTC millisecond stamp, the method, the path, the final status
+# and the total duration; the two older formats stay recognised so historical
+# and transition logs keep counting.
+_LOG_NEW_LINE_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z \S+ \S+ (\d{3}) ")
+_LOG_OLD_LINE_RE = re.compile(r'"[A-Z]+ \S+ HTTP/[\d.]+" (\d{3})')
+_LOG_PLAIN_LINE_RE = re.compile(r"^\d{2}:\d{2}:\d{2} \S+ \S+$")
 REASONS = (
     "timeout",
     "conn_error",
@@ -442,15 +447,17 @@ class Monitor:
         except OSError:
             return stats
         for line in chunk.decode("utf-8", "replace").splitlines():
-            match = _LOG_LINE_RE.search(line)
-            if not match:
-                continue
-            stats["requests"] += 1
-            code = int(match.group(1))
-            if 400 <= code < 500:
-                stats["errors_4xx"] += 1
-            elif code >= 500:
-                stats["errors_5xx"] += 1
+            match = _LOG_NEW_LINE_RE.search(line) or _LOG_OLD_LINE_RE.search(line)
+            if match:
+                stats["requests"] += 1
+                code = int(match.group(1))
+                if 400 <= code < 500:
+                    stats["errors_4xx"] += 1
+                elif code >= 500:
+                    stats["errors_5xx"] += 1
+            elif _LOG_PLAIN_LINE_RE.match(line):
+                # the old path-only format carries no status
+                stats["requests"] += 1
         return stats
 
     def check_inference(self, key):

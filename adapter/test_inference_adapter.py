@@ -246,7 +246,7 @@ class MockUpstream:
 
 class AdapterProcess:
     def __init__(self, upstream_port, listen_port, trusted_gateway="127.0.0.1",
-                 required_privilege="", extra_args=None):
+                 required_privilege="", extra_args=None, stderr_file=None):
         self.port = listen_port
         cmd = [sys.executable, ADAPTER,
                "--listen-host", "127.0.0.1", "--listen-port", str(listen_port),
@@ -256,7 +256,13 @@ class AdapterProcess:
                "--upstream-timeout", "5", "--request-timeout", "30"]
         if extra_args:
             cmd.extend(extra_args)
-        self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        # R110: log lines can be asserted from a file instead of the pipe
+        if stderr_file is not None:
+            self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
+                                         stderr=stderr_file)
+        else:
+            self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
+                                         stderr=subprocess.PIPE)
         self._wait_ready()
 
     def _wait_ready(self, timeout=10.0):
@@ -288,7 +294,8 @@ class AdapterProcess:
 
 def chat_request(port, path="/llm/v1/chat/completions", principal="test-user",
                  privileges=None, key=None, body=None, method="POST", stream=False,
-                 duplicate_principal=False, gateway_secret=None, timeout=10):
+                 duplicate_principal=False, gateway_secret=None, timeout=10,
+                 extra_headers=None):
     """Send a request to the adapter; returns (status, headers, body_bytes)."""
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     headers = {}
@@ -300,6 +307,8 @@ def chat_request(port, path="/llm/v1/chat/completions", principal="test-user",
         headers["authorization"] = "Bearer " + key
     if gateway_secret:
         headers["x-ai-buddy-gateway-auth"] = gateway_secret
+    if extra_headers:
+        headers.update(extra_headers)
     if method == "POST":
         if body is None:
             body = {"model": "gemma-4-31b-g32", "messages": [{"role": "user", "content": "hi"}],
@@ -612,6 +621,29 @@ class IntegrationTests(unittest.TestCase):
         status, _, _ = chat_request(self.adapter_port, principal="test-user", body=body)
         self.assertEqual(status, 200)
         self.assertIn(128, self.mock.state.received_max_tokens)
+
+    def test_log_lines_carry_ids_and_ms_timestamps(self):
+        # R110: the trusted-hop ids reach the budget and completion lines and
+        # every log line carries an ISO-8601 UTC millisecond timestamp
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = os.path.join(tmp, "adapter.log")
+            with open(log_path, "w+") as log_fh:
+                adapter = AdapterProcess(self.mock.port, free_port(),
+                                         stderr_file=log_fh)
+                try:
+                    status, _, _ = chat_request(
+                        adapter.port, principal="test-user",
+                        extra_headers={"x-ai-buddy-request-id":
+                                       "0123456789abcdef0123456789abcdef",
+                                       "x-beavernet-request-id": "bev-42"})
+                    self.assertEqual(status, 200)
+                finally:
+                    adapter.stop()
+            with open(log_path, encoding="utf-8") as fh:
+                text = fh.read()
+        self.assertIn("id=0123456789abcdef0123456789abcdef bev=bev-42", text)
+        self.assertRegex(text,
+                         r"(?m)^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z ")
 
     def test_system_prompt_injection(self):
         # restart not needed: the running adapter has no system prompt; verify

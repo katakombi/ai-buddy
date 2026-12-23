@@ -99,8 +99,15 @@ STRIP_UPSTREAM_HEADERS = {"authorization", "x-api-key", "cookie"}
 ERROR_JSON = "application/json; charset=utf-8"
 
 
+def utc_ms_stamp():
+    """ISO-8601 UTC timestamp with millisecond precision (R110)."""
+    now = time.time()
+    return "%s.%03dZ" % (time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(now)),
+                         int((now % 1.0) * 1000))
+
+
 def log(message):
-    sys.stderr.write("%s %s\n" % (time.strftime("%H:%M:%S"), message))
+    sys.stderr.write("%s %s\n" % (utc_ms_stamp(), message))
     sys.stderr.flush()
 
 
@@ -661,8 +668,9 @@ def make_handler(options, upstream, props, system_prompt_text, gateway_secret=""
         protocol_version = "HTTP/1.1"
 
         def log_message(self, fmt, *args):
-            # request lines only; never headers, bodies or credentials
-            sys.stderr.write("%s %s\n" % (time.strftime("%H:%M:%S"), fmt % args))
+            # request lines only; never headers, bodies or credentials.
+            # R110: ISO-8601 UTC millisecond timestamp.
+            sys.stderr.write("%s %s\n" % (utc_ms_stamp(), fmt % args))
 
         def setup(self):
             # R51 (task 15b): arm the connection timeout before the request
@@ -957,6 +965,13 @@ def make_handler(options, upstream, props, system_prompt_text, gateway_secret=""
                 conn_sem.release()
 
         def _dispatch(self, rest):
+            # R110: the internal request id and the external BeaverNet id
+            # travel over the trusted hop from the gateway; both appear in
+            # the budget and completion log lines and carry no content.
+            self._request_id = (self.headers.get("x-ai-buddy-request-id")
+                                or "-")[:64]
+            self._beavernet_id = (self.headers.get("x-beavernet-request-id")
+                                  or "-")[:64]
             if rest.rstrip("/") not in ("/props", "/v1/models", "/v1/chat/completions", "/v1/completions"):
                 self._reject(404, error_body("not found", "invalid_request_error"))
                 return
@@ -1037,7 +1052,9 @@ def make_handler(options, upstream, props, system_prompt_text, gateway_secret=""
                         preferred_min=options.budget_preferred_min,
                         snapshot=budget_cache.snapshot(),
                         known_horizon=_known_context_limit())
-                    log("budget %s" % budget_decision.log_fields())
+                    log("budget %s id=%s bev=%s"
+                        % (budget_decision.log_fields(), self._request_id,
+                           self._beavernet_id))
                     if budget_decision.action == "error":
                         # R73: client fault (400) vs transient resource state
                         # (503); the request is never forwarded to gewell
@@ -1116,9 +1133,10 @@ def make_handler(options, upstream, props, system_prompt_text, gateway_secret=""
             finally:
                 if conn is not None:
                     conn.close()
-            log("%s %s principal=%s status=%d %dms"
+            log("%s %s principal=%s status=%d %dms id=%s bev=%s"
                 % (self.command, rest, decision.principal, resp.status,
-                   int((time.monotonic() - started) * 1000)))
+                   int((time.monotonic() - started) * 1000),
+                   self._request_id, self._beavernet_id))
 
         def _upstream_try(self, rest, body, injected_cap):
             """Ask upstream; when only the injected cap caused a KV-budget refusal,

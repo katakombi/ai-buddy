@@ -1,0 +1,10 @@
+[Unit]
+Description=AI-Buddy gateway syslog receiver (gpu25, R110)
+
+[Service]
+ExecStart=/usr/bin/python3 /home/holu/ai-buddy-syslog/receiver.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

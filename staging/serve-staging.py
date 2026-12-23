@@ -33,11 +33,13 @@ import hmac
 import http.client
 import json
 import os
+import re
 import signal
 import socket
 import sys
 import threading
 import time
+import uuid
 import urllib.parse
 import mimetypes
 import re
@@ -522,6 +524,10 @@ class StagingServer(ThreadingHTTPServer):
 
     def _shed(self, request):
         body = b'{"error":{"message":"server overloaded","type":"server_error"}}'
+        # R110: shed connections never reach the handler, so the completion
+        # line is emitted here to keep the request count complete.
+        emit_log_line(format_request_line(utc_ms_stamp(), "-", "-", 503,
+                                          0.0, "-", "", False))
         try:
             request.settimeout(1.0)
             request.sendall(
@@ -536,6 +542,108 @@ class StagingServer(ThreadingHTTPServer):
                 request.close()
             except OSError:
                 pass
+
+
+# task 0.1.0-LOG (R110): request logging carries an internally generated
+# request id, the external BeaverNet id as a separate validated field, an
+# ISO-8601 UTC millisecond timestamp, the final status and the total
+# duration (including streaming aborts). The log file rotates by size and
+# never truncates destructively.
+LOG_MAX_BYTES_DEFAULT = 5 * 1024 * 1024
+LOG_BACKUPS_DEFAULT = 5
+BEAVERNET_HEADER = "x-beavernet-request-id"
+BEAVERNET_MAX_LEN = 64
+BEAVERNET_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+LOG_SINK = None
+
+
+def utc_ms_stamp():
+    """ISO-8601 UTC timestamp with millisecond precision (R110)."""
+    now = time.time()
+    return "%s.%03dZ" % (time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(now)),
+                         int((now % 1.0) * 1000))
+
+
+def new_request_id():
+    """Internal request identity: generated here, never taken from a client."""
+    return uuid.uuid4().hex
+
+
+def clean_bevernet_id(raw):
+    """Validate the external BeaverNet id: bounded length and safe charset.
+
+    An invalid or missing value yields "" so the log line stays well-formed;
+    the external id is never adopted as the internal identity (R110).
+    """
+    if not raw:
+        return ""
+    value = raw.strip()
+    if not value or len(value) > BEAVERNET_MAX_LEN or \
+            not BEAVERNET_ID_RE.match(value):
+        return ""
+    return value
+
+
+def format_request_line(stamp, method, path, code, duration, request_id,
+                        beavernet_id, aborted):
+    """One completion log line: status and total duration after the request
+    ended, including streaming aborts (R110). Never carries query strings,
+    headers, credentials or conversation content.
+    """
+    parts = [stamp, method, path, str(code), "dur=%.3fs" % duration,
+             "id=%s" % request_id, "bev=%s" % (beavernet_id or "-")]
+    if aborted:
+        parts.append("ab=1")
+    return " ".join(parts)
+
+
+def emit_log_line(text):
+    if LOG_SINK is not None:
+        LOG_SINK.write(text)
+    else:
+        sys.stderr.write(text + "\n")
+        sys.stderr.flush()
+
+
+class LogSink:
+    """Append-only log file with size-based rotation (R110).
+
+    The writer rotates itself, so the file descriptor is always reopened
+    reliably and no external truncation can freeze a running writer into an
+    unlinked inode. Older archives shift to higher indices and are dropped
+    beyond the configured backup count.
+    """
+
+    def __init__(self, path, max_bytes, backups):
+        self.path = path
+        self.max_bytes = max(1, max_bytes)
+        self.backups = max(1, backups)
+        self._fh = open(path, "a", encoding="utf-8")
+
+    def write(self, line):
+        self._fh.write(line + "\n")
+        self._fh.flush()
+        try:
+            if os.fstat(self._fh.fileno()).st_size > self.max_bytes:
+                self._rotate()
+        except OSError:
+            pass
+
+    def _rotate(self):
+        self._fh.close()
+        for index in range(self.backups - 1, 0, -1):
+            older = "%s.%d" % (self.path, index)
+            if os.path.exists(older):
+                os.replace(older, "%s.%d" % (self.path, index + 1))
+        os.replace(self.path, "%s.1" % self.path)
+        self._fh = open(self.path, "a", encoding="utf-8")
+
+    def close(self):
+        try:
+            self._fh.close()
+        except OSError:
+            pass
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -556,10 +664,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, fmt, *args):
         # task 15b R38: log the path only — never the query string, headers or
-        # credentials.
+        # credentials. R110: ISO-8601 UTC millisecond timestamp.
         path = (self.path or "").split("?", 1)[0]
-        sys.stderr.write("%s %s %s\n" % (time.strftime("%H:%M:%S"), self.command, path))
-        sys.stderr.flush()
+        emit_log_line("%s %s %s" % (utc_ms_stamp(), self.command, path))
+
+    def log_request(self, code="-", size="-"):
+        # R110: the completion line (status plus total duration, including
+        # streaming aborts) is emitted once at request end in _route(), so
+        # the base class' early per-status log stays silent.
+        pass
 
     def _client_key(self):
         auth = self.headers.get("Authorization", "")
@@ -569,6 +682,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _send(self, code, body=b"", content_type="application/json; charset=utf-8", extra=None,
               cache_control="no-store"):
+        self._req_code = code  # R110: captured for the completion log line
         self.send_response(code)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
@@ -604,6 +718,33 @@ class Handler(BaseHTTPRequestHandler):
         self._route()
 
     def _route(self):
+        # R110: per-request identity and completion bookkeeping. The internal
+        # id is generated here and forwarded over the trusted hop; the
+        # external BeaverNet id stays a separate validated field.
+        self._req_t0 = time.monotonic()
+        self._req_code = None
+        self._req_aborted = False
+        self._request_id = new_request_id()
+        self._beavernet_id = clean_bevernet_id(
+            self.headers.get(BEAVERNET_HEADER, ""))
+        try:
+            self._dispatch()
+        finally:
+            self._log_request_line()
+
+    def _log_request_line(self):
+        path = (self.path or "").split("?", 1)[0]
+        started = getattr(self, "_req_t0", None)
+        duration = time.monotonic() - started if started is not None else 0.0
+        code = getattr(self, "_req_code", None)
+        emit_log_line(format_request_line(
+            utc_ms_stamp(), self.command, path,
+            code if code is not None else "-", duration,
+            getattr(self, "_request_id", "-"),
+            getattr(self, "_beavernet_id", ""),
+            getattr(self, "_req_aborted", False)))
+
+    def _dispatch(self):
         path = self.path.split("?", 1)[0]
         if path == "/healthz":
             self._json(200, {"status": "ok", "env": "staging", "service": SERVICE})
@@ -890,6 +1031,10 @@ class Handler(BaseHTTPRequestHandler):
             headers[name] = value
         if length:
             headers["Content-Length"] = str(length)
+        # R110: the internal request id travels over the trusted hop; the
+        # client's own x-ai-buddy-* headers were dropped above, so a client
+        # can never inject or overwrite the internal identity.
+        headers["X-AI-Buddy-Request-ID"] = getattr(self, "_request_id", "-")
 
         gw = None
         try:
@@ -1062,6 +1207,7 @@ class Handler(BaseHTTPRequestHandler):
             except OSError:
                 self._error(502, "gateway unavailable", "server_error")
                 return
+            self._req_code = resp.status  # R110
             self.send_response(resp.status)
             for name, value in resp.getheaders():
                 if (name.lower() in HOP_BY_HOP
@@ -1101,8 +1247,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.close_connection = True
             except (BrokenPipeError, ConnectionResetError):
                 # client cancelled: stop reading the gateway so the
-                # cancellation propagates to the adapter/upstream
-                pass
+                # cancellation propagates to the adapter/upstream. R110: the
+                # completion line still carries status and total duration.
+                self._req_aborted = True
         except OSError:
             # failed before or while starting the relay; the connection is
             # closed by the caller's finally block
@@ -1132,7 +1279,17 @@ def main():
                     help="directory holding mic.js + locale catalogs (task 15e.2)")
     ap.add_argument("--mic-max-seconds", type=int, default=MIC_MAX_SECONDS_DEFAULT,
                     help="max recording seconds advertised to mic.js (task 15e.2)")
+    ap.add_argument("--log-file", default=None,
+                    help="rotating request log file (R110); stderr when unset")
+    ap.add_argument("--log-max-bytes", type=int, default=LOG_MAX_BYTES_DEFAULT,
+                    help="rotate the request log above this size in bytes (R110)")
+    ap.add_argument("--log-backups", type=int, default=LOG_BACKUPS_DEFAULT,
+                    help="number of rotated request log archives to keep (R110)")
     args = ap.parse_args()
+    global LOG_SINK
+    if args.log_file:
+        LOG_SINK = LogSink(args.log_file, args.log_max_bytes,
+                           args.log_backups)
     if args.host not in ALLOWED_HOSTS:
         sys.exit("refusing to bind host %r (allowed: %s)" % (args.host, ", ".join(ALLOWED_HOSTS)))
     llm_upstream = None

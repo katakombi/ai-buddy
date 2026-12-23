@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -1021,5 +1023,186 @@ func TestLoggingConfigValidation(t *testing.T) {
 				t.Fatalf("loadConfig accepted invalid logging config:\n%s", tc.content)
 			}
 		})
+	}
+}
+
+// TestInboundIDCleaning covers the validation of the internal request id
+// and the external BeaverNet id (R110).
+func TestInboundIDCleaning(t *testing.T) {
+	valid := "0123456789abcdef0123456789abcdef"
+	if got := cleanInboundRequestID(valid); got != valid {
+		t.Errorf("cleanInboundRequestID(valid) = %q, want %q", got, valid)
+	}
+	if got := cleanInboundRequestID("abcdef"); got != "abcdef" {
+		t.Errorf("short id rejected: %q", got)
+	}
+	for _, bad := range []string{"", "  ", strings.Repeat("a", 65),
+		"ab-c", "ABC", "ab c", "ab/c"} {
+		if got := cleanInboundRequestID(bad); got != "" {
+			t.Errorf("cleanInboundRequestID(%q) = %q, want empty", bad, got)
+		}
+	}
+	if got := cleanInboundBeaverNetID("bev-42_X.Y"); got != "bev-42_X.Y" {
+		t.Errorf("beavernet id rejected: %q", got)
+	}
+	sixty4 := strings.Repeat("b", 64)
+	if got := cleanInboundBeaverNetID(sixty4); got != sixty4 {
+		t.Errorf("64-char beavernet id rejected: %q", got)
+	}
+	for _, bad := range []string{"", "  ", strings.Repeat("b", 65),
+		"ab c", "ab/c", "ab:c"} {
+		if got := cleanInboundBeaverNetID(bad); got != "" {
+			t.Errorf("cleanInboundBeaverNetID(%q) = %q, want empty", bad, got)
+		}
+	}
+}
+
+// TestMSLogLevelTimestamp verifies the ISO-8601 UTC millisecond timestamp
+// of every log line (R110).
+func TestMSLogLevelTimestamp(t *testing.T) {
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{
+		Level:       slog.LevelInfo,
+		ReplaceAttr: msTimeAttr,
+	}))
+	logger.Info("ts")
+	var rec map[string]any
+	if err := json.Unmarshal(buf.Bytes(), &rec); err != nil {
+		t.Fatalf("parse log record: %v", err)
+	}
+	stamp, ok := rec["time"].(string)
+	if !ok {
+		t.Fatalf("time field missing: %v", rec)
+	}
+	pattern := regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$`)
+	if !pattern.MatchString(stamp) {
+		t.Errorf("time = %q, want ISO-8601 UTC with milliseconds", stamp)
+	}
+}
+
+// TestBeavernetIDLoggedAndForwarded verifies that the external BeaverNet
+// id reaches the upstream and the access log as beavernet_request_id, and
+// that an invalid id is dropped everywhere (R110).
+func TestBeavernetIDLoggedAndForwarded(t *testing.T) {
+	var got http.Header
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Clone()
+		fmt.Fprint(w, "ok")
+	}))
+	t.Cleanup(backend.Close)
+	_, base, logs := startCapturingGateway(t, simpleRouteConfig(backend.URL, ""), "info")
+
+	req, err := http.NewRequest(http.MethodGet, base+"/llm/v1/chat", nil)
+	if err != nil {
+		t.Fatalf("build request: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+authzLLMKey)
+	req.Header.Set("X-BeaverNet-Request-Id", "bev-42")
+	resp, err := testHTTPClient.Do(req)
+	if err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if got.Get("X-BeaverNet-Request-Id") != "bev-42" {
+		t.Errorf("upstream beavernet header = %q, want bev-42",
+			got.Get("X-BeaverNet-Request-Id"))
+	}
+	entries := waitForRequestEntries(t, logs, 1)
+	if entries[0]["beavernet_request_id"] != "bev-42" {
+		t.Errorf("log beavernet_request_id = %v, want bev-42",
+			entries[0]["beavernet_request_id"])
+	}
+
+	got = nil
+	req2, err := http.NewRequest(http.MethodGet, base+"/llm/v1/chat", nil)
+	if err != nil {
+		t.Fatalf("build request: %v", err)
+	}
+	req2.Header.Set("Authorization", "Bearer "+authzLLMKey)
+	req2.Header.Set("X-BeaverNet-Request-Id", "bad id!")
+	resp2, err := testHTTPClient.Do(req2)
+	if err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp2.StatusCode)
+	}
+	if got.Get("X-BeaverNet-Request-Id") != "" {
+		t.Errorf("invalid beavernet id reached upstream: %q",
+			got.Get("X-BeaverNet-Request-Id"))
+	}
+	entries = waitForRequestEntries(t, logs, 2)
+	if _, ok := entries[1]["beavernet_request_id"]; ok {
+		t.Errorf("invalid beavernet id logged: %v",
+			entries[1]["beavernet_request_id"])
+	}
+}
+
+// TestTrustedHopRequestIDAdoption verifies that a trusted hop's internal
+// request id is adopted and forwarded, while an untrusted sender's id is
+// replaced by a fresh one (R110).
+func TestTrustedHopRequestIDAdoption(t *testing.T) {
+	var got http.Header
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Clone()
+		fmt.Fprint(w, "ok")
+	}))
+	t.Cleanup(backend.Close)
+	sent := "0123456789abcdef0123456789abcdef"
+
+	trusted := simpleRouteConfig(backend.URL, `"trusted_proxies":["127.0.0.0/8"],`)
+	_, base, logs := startCapturingGateway(t, trusted, "info")
+	req, err := http.NewRequest(http.MethodGet, base+"/llm/v1/chat", nil)
+	if err != nil {
+		t.Fatalf("build request: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+authzLLMKey)
+	req.Header.Set(headerRequestID, sent)
+	// a trusted sender must present a single X-Real-IP, otherwise the
+	// client IP cannot be resolved and the gateway answers 400
+	req.Header.Set("X-Real-IP", "203.0.113.9")
+	resp, err := testHTTPClient.Do(req)
+	if err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if got.Get(headerRequestID) != sent {
+		t.Errorf("upstream request id = %q, want the trusted-hop id %q",
+			got.Get(headerRequestID), sent)
+	}
+	entries := waitForRequestEntries(t, logs, 1)
+	if entries[0]["request_id"] != sent {
+		t.Errorf("logged request_id = %v, want %q", entries[0]["request_id"], sent)
+	}
+
+	// an untrusted peer cannot impose its id
+	got = nil
+	_, base2, logs2 := startCapturingGateway(
+		t, simpleRouteConfig(backend.URL, ""), "info")
+	req2, err := http.NewRequest(http.MethodGet, base2+"/llm/v1/chat", nil)
+	if err != nil {
+		t.Fatalf("build request: %v", err)
+	}
+	req2.Header.Set("Authorization", "Bearer "+authzLLMKey)
+	req2.Header.Set(headerRequestID, sent)
+	resp2, err := testHTTPClient.Do(req2)
+	if err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	resp2.Body.Close()
+	fresh := got.Get(headerRequestID)
+	if fresh == sent || len(fresh) != 32 {
+		t.Errorf("untrusted id = %q, want a fresh 32-char id", fresh)
+	}
+	entries2 := waitForRequestEntries(t, logs2, 1)
+	if entries2[0]["request_id"] != fresh {
+		t.Errorf("logged request_id = %v, want %q", entries2[0]["request_id"], fresh)
 	}
 }

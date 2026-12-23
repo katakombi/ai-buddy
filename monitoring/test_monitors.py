@@ -484,6 +484,28 @@ class ProdChainCheckTests(_MonitorTestCase):
         self.assertEqual(second, {"requests": 3, "errors_4xx": 1,
                                   "errors_5xx": 1})
 
+    def test_collect_log_stats_recognises_all_formats(self):
+        log_path = os.path.join(self.tmp, "server.log")
+        with open(log_path, "w", encoding="utf-8"):
+            pass  # the file must exist so the offset starts at its end
+        monitor = self.make_monitor("https://example.invalid",
+                                    server_log=log_path)
+        monitor.collect_log_stats()  # start at the end of the empty file
+        with open(log_path, "a", encoding="utf-8") as fh:
+            fh.write("2026-12-23T10:00:00.000Z GET /llm/v1/models 200 "
+                     "dur=0.010s id=ab12 bev=-\n")
+            fh.write("2026-12-23T10:00:01.000Z POST /llm/v1/chat/completions "
+                     "401 dur=0.002s id=cd34 bev=bev-9\n")
+            fh.write("2026-12-23T10:00:02.000Z POST /llm/v1/chat/completions "
+                     "503 dur=0.003s id=ef56 bev=- ab=1\n")
+            fh.write("10:00:03 GET /\n")
+            fh.write('127.0.0.1 - - [23/Dec/2026:10:00:04 +0100] '
+                     '"GET /config.json HTTP/1.1" 200 -\n')
+            fh.write("not a request line\n")
+        stats = monitor.collect_log_stats()
+        self.assertEqual(stats, {"requests": 5, "errors_4xx": 1,
+                                 "errors_5xx": 1})
+
     def test_new_checks_registered_with_default_intervals(self):
         for name in ("asr_health", "llm_gate"):
             self.assertIn(name, prod.CHECK_NAMES)

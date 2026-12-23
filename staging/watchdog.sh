@@ -11,7 +11,9 @@
 #  - R41: an flock prevents parallel watchdog runs from double-starting. The
 #    backend is started with fd 9 closed (9>&-) so it does NOT inherit the
 #    lock fd, which would otherwise keep the lock held forever.
-#  - R42: server.log is kept bounded like watchdog.log.
+#  - R42/R110: the request log rotates inside the backend (LogSink with
+#    configurable limits), so it is never truncated here; watchdog.log and
+#    the stderr overflow file stay bounded.
 #
 # Note: `ss` does not reliably report this host's user listeners, so the
 # listener PID is discovered via the process table (pgrep), not `ss`.
@@ -21,6 +23,9 @@ LOGDIR="$HOME/logs/ai-buddy-staging"
 PIDFILE="$HOME/tmp/ai-buddy-staging.pid"
 LOCKFILE="$HOME/tmp/ai-buddy-staging.watchdog.lock"
 PY=/usr/bin/python3.12
+# R110: request log rotation limits, configurable per host via environment.
+LOG_MAX_BYTES="${AIBUDDY_LOG_MAX_BYTES:-5242880}"
+LOG_BACKUPS="${AIBUDDY_LOG_BACKUPS:-5}"
 # Matches the backend's full path; specific enough not to match unrelated
 # processes, and immune to PID reuse (a recycled PID lacks this cmdline).
 PROC_PATTERN="ai-buddy-staging/serve-staging.py"
@@ -64,8 +69,12 @@ LLM_FLAG="$HOME/etc/ai-buddy-staging/llm-forward.enabled"
 LLM_UPSTREAM="127.0.0.1:18889"
 [ -f "$LLM_FLAG" ] || LLM_UPSTREAM=""
 
-# 9>&- so the backend does not inherit the lock fd (R41).
-setsid nohup "$PY" "$APP/serve-staging.py" --llm-upstream "$LLM_UPSTREAM" 9>&- >> "$LOGDIR/server.log" 2>&1 &
+# 9>&- so the backend does not inherit the lock fd (R41). R110: the request
+# log goes to a rotating file owned by the backend; stray stderr (tracebacks,
+# startup lines) lands in proxy-stderr.log instead.
+setsid nohup "$PY" "$APP/serve-staging.py" --llm-upstream "$LLM_UPSTREAM" \
+	--log-file "$LOGDIR/server.log" --log-max-bytes "$LOG_MAX_BYTES" \
+	--log-backups "$LOG_BACKUPS" 9>&- >> "$LOGDIR/proxy-stderr.log" 2>&1 &
 
 # Discover the real backend PID via the process table (poll briefly).
 NEWPID=""
@@ -79,14 +88,23 @@ done
 [ -n "$NEWPID" ] && echo "$NEWPID" > "$PIDFILE"
 echo "$NOW watchdog: started serve-staging.py (pid ${NEWPID:-unknown})" >> "$LOGDIR/watchdog.log"
 
-# R42: keep both logs bounded (last 500 lines once past 1000).
-for LOG in "$LOGDIR/watchdog.log" "$LOGDIR/server.log"; do
-	if [ -f "$LOG" ]; then
-		LINES=$(wc -l < "$LOG" 2>/dev/null || echo 0)
-		if [ "$LINES" -gt 1000 ]; then
-			tail -n 500 "$LOG" > "$LOG.tmp" && mv "$LOG.tmp" "$LOG"
-		fi
+# R42/R110: keep watchdog.log bounded; the request log rotates inside the
+# backend. The stderr overflow file is trimmed in place (cat > keeps the
+# inode the running writer uses), so no truncation can freeze a writer.
+if [ -f "$LOGDIR/watchdog.log" ]; then
+	LINES=$(wc -l < "$LOGDIR/watchdog.log" 2>/dev/null || echo 0)
+	if [ "$LINES" -gt 1000 ]; then
+		tail -n 500 "$LOGDIR/watchdog.log" > "$LOGDIR/watchdog.log.tmp" \
+			&& mv "$LOGDIR/watchdog.log.tmp" "$LOGDIR/watchdog.log"
 	fi
-done
+fi
+if [ -f "$LOGDIR/proxy-stderr.log" ]; then
+	LINES=$(wc -l < "$LOGDIR/proxy-stderr.log" 2>/dev/null || echo 0)
+	if [ "$LINES" -gt 1000 ]; then
+		tail -n 500 "$LOGDIR/proxy-stderr.log" > "$LOGDIR/proxy-stderr.tmp" \
+			&& cat "$LOGDIR/proxy-stderr.tmp" > "$LOGDIR/proxy-stderr.log" \
+			&& rm -f "$LOGDIR/proxy-stderr.tmp"
+	fi
+fi
 
 exit 0

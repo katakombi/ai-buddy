@@ -38,6 +38,15 @@ API-Keys, keine öffentliche Selbstregistrierung.**
   und überarbeitete `README.md` sowie `AGENTS.md`-Abschnitt zu geteilten
   Backends und getrennten Gateway-Instanzen.
 
+- Lückenloses Request-Logging (R110): interne Request-ID am Edge erzeugt
+  und über vertrauenswürdige Hops weitergereicht, externe BeaverNet-ID
+  separat validiert und als `beavernet_request_id` geloggt, ISO-8601-UTC-
+  Millisekunden-Zeitstempel in Proxy-, Gateway- und Adapter-Logs, Status und
+  Gesamtlaufzeit nach Request-Abschluss inklusive Streaming-Abbrüchen,
+  rotierendes Request-Log mit konfigurierbaren Limits statt destruktiver
+  Truncation, UDP-Syslog-Receiver auf gpu25 für das Gateway-Log und
+  korrigierter Monitor-Parser.
+
 ### Changed
 
 - Der WireGuard-Backbone-Interface-Name ist auf gpu25 von

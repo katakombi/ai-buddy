@@ -497,6 +497,19 @@ Reihenfolge (Betreiber, 2026-12-23): zuerst ein weiterer Analysetask
 P2–P4 als Entscheidungen und P6 als Doku. Bis dahin keine Code- oder
 Konfigurationsänderungen an diesem Paket.
 
+Umsetzung P1+P5 (R110, 2026-12-23, offline abgeschlossen): die interne
+Request-ID wird am Proxy erzeugt und über vertrauenswürdige Hops
+weitergereicht; die externe BeaverNet-ID wird separat validiert
+(Längen- und Zeichensatzlimit) und als `beavernet_request_id` geloggt;
+ISO-8601-UTC-Millisekunden-Zeitstempel in Proxy-, Gateway- und
+Adapter-Logs; Status und Gesamtlaufzeit nach Request-Abschluss inklusive
+Streaming-Abbrüchen; rotierendes Request-Log mit konfigurierbaren Limits
+(statt destruktiver Truncation); UDP-Syslog-Receiver auf gpu25 (nur
+Backend-Adresse) plus OpenWrt-Remote-Syslog; Monitor-Parser erkennt altes,
+übergehendes und neues Format. Alle Suiten grün; der Rollout (gemeinsame
+Neustarts, uci-Log-Weiterleitung, Receiver-Start) steht hinter der
+Befund-Freigabe des Betreibers. P3, P4 und P6 bleiben offen.
+
 Umsetzung P2-Verfeinerung (R100, 2026-12-23): die Budgetbasis in
 `adapter/kv_budget.py` ist jetzt `free + reclaimable`, begrenzt auf die
 physikalische Kapazität in Tokens; fehlende oder ungültige Metriken

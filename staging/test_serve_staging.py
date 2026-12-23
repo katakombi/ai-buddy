@@ -16,6 +16,7 @@ import http.client
 import importlib.util
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -1085,6 +1086,142 @@ class TestMicWiring(ProxyTestBase):
                 if proc.poll() is None:
                     proc.kill()
                     proc.wait(timeout=5)
+
+
+class R110LoggingTests(ProxyTestBase):
+    """Request-logging rework (R110): ids, UTC-ms timestamps, completion
+    lines including streaming aborts, and the rotating log sink."""
+
+    STAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$")
+
+    class CapturingSink:
+        def __init__(self):
+            self.lines = []
+
+        def write(self, line):
+            self.lines.append(line)
+
+    def setUp(self):
+        super().setUp()
+        self._prev_sink = ss.LOG_SINK
+        self.sink = self.CapturingSink()
+        ss.LOG_SINK = self.sink
+
+    def tearDown(self):
+        ss.LOG_SINK = self._prev_sink
+        super().tearDown()
+
+    def test_utc_ms_stamp_format(self):
+        self.assertRegex(ss.utc_ms_stamp(), self.STAMP_RE)
+
+    def test_bevernet_id_validation(self):
+        self.assertEqual(ss.clean_bevernet_id("abc-123_X.Y"), "abc-123_X.Y")
+        self.assertEqual(ss.clean_bevernet_id("a" * 64), "a" * 64)
+        self.assertEqual(ss.clean_bevernet_id("a" * 65), "")
+        self.assertEqual(ss.clean_bevernet_id("ab c"), "")
+        self.assertEqual(ss.clean_bevernet_id(""), "")
+        self.assertEqual(ss.clean_bevernet_id(None), "")
+
+    def test_format_request_line_fields(self):
+        line = ss.format_request_line("2026-12-23T00:00:00.000Z", "POST",
+                                      "/llm/v1/chat/completions", 200, 1.5,
+                                      "ab12", "bev1", False)
+        self.assertEqual(
+            line,
+            "2026-12-23T00:00:00.000Z POST /llm/v1/chat/completions "
+            "200 dur=1.500s id=ab12 bev=bev1")
+        aborted = ss.format_request_line("2026-12-23T00:00:00.000Z", "GET",
+                                         "/", 200, 0.5, "ab12", "", True)
+        self.assertTrue(aborted.endswith(" ab=1"))
+
+    def test_log_sink_rotates_without_truncation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "server.log")
+            sink = ss.LogSink(path, max_bytes=120, backups=2)
+            for index in range(30):
+                sink.write("line-%03d" % index)
+            self.assertTrue(os.path.exists(path + ".1"))
+            self.assertTrue(os.path.exists(path + ".2"))
+            self.assertLessEqual(os.path.getsize(path), 120)
+            sink.write("after-rotation")
+            with open(path, encoding="utf-8") as handle:
+                self.assertIn("after-rotation", handle.read())
+            sink.close()
+
+    def test_ids_forwarded_and_completion_logged(self):
+        port = self.start(MockUpstream(mode="echo"))
+        payload = json.dumps({"model": "m", "messages": []}).encode()
+        conn = self.http_conn(port)
+        conn.request("POST", "/llm/v1/chat/completions?x=1", body=payload,
+                     headers={"Content-Type": "application/json",
+                              "Authorization": "Bearer k1",
+                              "X-BeaverNet-Request-Id": "bev-42"})
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        self.assertEqual(resp.status, 200)
+        # the completion line is written when the handler finishes, which can
+        # lag the client's read by a scheduling slice
+        deadline = time.monotonic() + 3.0
+        while not any(" /llm/v1/chat/completions " in l
+                       for l in self.sink.lines) \
+                and time.monotonic() < deadline:
+            time.sleep(0.02)
+        headers = self.mock.received[0]["headers"]
+        rid = headers.get("x-ai-buddy-request-id")
+        self.assertRegex(rid or "", r"^[0-9a-f]{32}$")
+        self.assertEqual(headers.get("x-beavernet-request-id"), "bev-42")
+        line = [l for l in self.sink.lines
+                if " /llm/v1/chat/completions " in l][-1]
+        self.assertRegex(line, r" id=" + rid)
+        self.assertIn("bev=bev-42", line)
+        self.assertIn(" 200 dur=", line)
+        self.assertNotIn("x=1", line)  # the query string stays out of the log
+
+    def test_streaming_abort_still_logged(self):
+        port = self.start(MockUpstream(mode="sse", sse_delay=0.05,
+                                       sse_events=["data: e%d" % i
+                                                   for i in range(40)]))
+        sock = self.raw_conn(port)
+        payload = json.dumps({"model": "m", "stream": True,
+                              "messages": []}).encode()
+        sock.sendall(b"POST /llm/v1/chat/completions HTTP/1.1\r\n"
+                     b"Host: h\r\nContent-Type: application/json\r\n"
+                     b"Content-Length: %d\r\n\r\n" % len(payload) + payload)
+        sock.settimeout(2)
+        got = b""
+        deadline = time.monotonic() + 0.4
+        while time.monotonic() < deadline:
+            try:
+                chunk = sock.recv(4096)
+            except socket.timeout:
+                break
+            if not chunk:
+                break
+            got += chunk
+        sock.close()
+        deadline = time.monotonic() + 3.0
+        while not any("ab=1" in l for l in self.sink.lines) \
+                and time.monotonic() < deadline:
+            time.sleep(0.05)
+        lines = [l for l in self.sink.lines if "ab=1" in l]
+        self.assertTrue(lines)
+        self.assertIn(" 200 dur=", lines[0])
+
+    def test_shed_connection_logged(self):
+        port = self.start(MockUpstream(mode="echo"))
+        previous = ss.StagingServer.max_connections
+        ss.StagingServer.max_connections = 0
+        try:
+            conn = self.http_conn(port)
+            conn.request("GET", "/healthz")
+            resp = conn.getresponse()
+            resp.read()
+            conn.close()
+            self.assertEqual(resp.status, 503)
+        finally:
+            ss.StagingServer.max_connections = previous
+        self.assertTrue(any(" 503 dur=" in l for l in self.sink.lines))
 
 
 if __name__ == "__main__":

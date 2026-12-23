@@ -115,6 +115,16 @@ const (
 // newLogger builds the gateway's logger: JSON records on stderr. There
 // are no log files and no rotation; the standard library owns the
 // output stream.
+// msTimeAttr rewrites the slog time attribute to a full ISO-8601 UTC
+// timestamp with millisecond precision (R110).
+func msTimeAttr(groups []string, a slog.Attr) slog.Attr {
+	if a.Key == slog.TimeKey {
+		a.Value = slog.StringValue(
+			a.Value.Time().UTC().Format("2006-01-02T15:04:05.000Z"))
+	}
+	return a
+}
+
 func newLogger(level string) *slog.Logger {
 	var lvl slog.Level
 	switch level {
@@ -127,7 +137,10 @@ func newLogger(level string) *slog.Logger {
 	default:
 		lvl = slog.LevelInfo
 	}
-	return slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: lvl}))
+	return slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{
+		Level:       lvl,
+		ReplaceAttr: msTimeAttr,
+	}))
 }
 
 // requestStateKey is the private context key under which the handler
@@ -154,6 +167,7 @@ type requestState struct {
 // and are omitted from the log; no measurement is invented.
 type accessEntry struct {
 	requestID   string
+	beavernetID string
 	method      string
 	route       string
 	pool        string
@@ -225,6 +239,9 @@ func accessAttrs(e *accessEntry, rec *accessRecorder, logClientIP bool) []any {
 		"method", e.method,
 		"outcome", e.outcome,
 		"duration_ms", e.duration.Milliseconds(),
+	}
+	if e.beavernetID != "" {
+		attrs = append(attrs, "beavernet_request_id", e.beavernetID)
 	}
 	if e.route != "" {
 		attrs = append(attrs, "route", e.route)
@@ -456,6 +473,7 @@ const (
 	headerPrincipal  = "X-AI-Buddy-Principal"
 	headerPrivileges = "X-AI-Buddy-Privileges"
 	headerRequestID  = "X-AI-Buddy-Request-ID"
+	headerBeaverNetID = "X-BeaverNet-Request-Id"
 	headerClientIP   = "X-AI-Buddy-Client-IP"
 	// headerGatewayAuth carries the per-route shared secret to an
 	// upstream that verifies internal gateway authorization (task
@@ -475,10 +493,48 @@ type authContextKey struct{}
 // context to the Rewrite function; nothing global is mutated and no
 // request data is shared between requests.
 type authContext struct {
-	principal  string
-	privileges []string
-	clientIP   netip.Addr
-	requestID  string
+	principal   string
+	privileges  []string
+	clientIP    netip.Addr
+	requestID   string
+	beavernetID string
+}
+
+// cleanInboundRequestID validates an internal request id arriving from a
+// trusted hop: 1..64 lowercase hexadecimal characters, nothing else. An
+// invalid or missing value yields "" so the caller generates a fresh id
+// (R110).
+func cleanInboundRequestID(raw string) string {
+	value := strings.TrimSpace(raw)
+	if len(value) == 0 || len(value) > 64 {
+		return ""
+	}
+	for _, c := range value {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return ""
+		}
+	}
+	return value
+}
+
+// cleanInboundBeaverNetID validates the external BeaverNet request id:
+// 1..64 characters from a safe charset. An invalid or missing value yields
+// ""; the external id is logged as beavernet_request_id and never becomes
+// the internal identity (R110).
+func cleanInboundBeaverNetID(raw string) string {
+	value := strings.TrimSpace(raw)
+	if len(value) == 0 || len(value) > 64 {
+		return ""
+	}
+	for _, c := range value {
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z',
+			c >= '0' && c <= '9', c == '.', c == '-', c == '_':
+		default:
+			return ""
+		}
+	}
+	return value
 }
 
 // newRequestID returns 16 cryptographically random bytes from
@@ -580,6 +636,13 @@ func newReverseProxy(target *url.URL, transport http.RoundTripper, upstreamSecre
 				pr.Out.Header.Set(headerPrivileges, strings.Join(ac.privileges, ","))
 				pr.Out.Header.Set(headerClientIP, ac.clientIP.String())
 				pr.Out.Header.Set(headerRequestID, ac.requestID)
+				if ac.beavernetID != "" {
+					pr.Out.Header.Set(headerBeaverNetID, ac.beavernetID)
+				} else {
+					// an invalid or missing external id never reaches the
+					// upstream in its raw client form (R110)
+					pr.Out.Header.Del(headerBeaverNetID)
+				}
 			}
 			if upstreamSecret != "" {
 				pr.Out.Header.Set(headerGatewayAuth, upstreamSecret)
@@ -861,25 +924,40 @@ func (gw *gateway) handler() http.Handler {
 		// only when the client disconnects, never by the upload-phase
 		// context derived from it.
 		reqCtx := r.Context()
-		// The request ID is generated before routing, authentication and
-		// admission. It is server-generated only (client-supplied
-		// X-AI-Buddy-Request-ID headers are stripped and never read),
-		// returned to the client, carried to the upstream and included
-		// in every log event of this request.
-		requestID, err := newRequestID()
-		if err != nil {
-			// crypto/rand failed; this is a fatal platform problem.
-			if gw.log != nil {
-				gw.log.Error("request id generation failed", "error", err)
+		// The request ID is settled before routing, authentication and
+		// admission. R110: it is generated at the edge (proxy) and adopted
+		// from trusted hops; an id from an untrusted sender is ignored and
+		// replaced by a fresh one. It is returned to the client, carried to
+		// the upstream and included in every log event of this request. The
+		// external BeaverNet id is captured separately, validated, and never
+		// becomes the internal identity.
+		requestID := ""
+		if host, _, splitErr := net.SplitHostPort(r.RemoteAddr); splitErr == nil {
+			if sender, ok := parseClientAddr(host); ok &&
+				isTrustedProxy(trustedProxies, sender) {
+				requestID = cleanInboundRequestID(
+					r.Header.Get(headerRequestID))
 			}
-			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-			return
 		}
+		if requestID == "" {
+			generated, err := newRequestID()
+			if err != nil {
+				// crypto/rand failed; this is a fatal platform problem.
+				if gw.log != nil {
+					gw.log.Error("request id generation failed", "error", err)
+				}
+				http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+				return
+			}
+			requestID = generated
+		}
+		beavernetID := cleanInboundBeaverNetID(r.Header.Get(headerBeaverNetID))
 		w.Header().Set(headerRequestID, requestID)
 		rec := &accessRecorder{ResponseWriter: w}
 		state := &requestState{}
 		r = r.WithContext(context.WithValue(r.Context(), requestStateKey{}, state))
-		access := accessEntry{requestID: requestID, method: r.Method}
+		access := accessEntry{requestID: requestID, beavernetID: beavernetID,
+			method: r.Method}
 		defer func() {
 			if !gw.logRequests || gw.log == nil {
 				return
@@ -1032,10 +1110,11 @@ func (gw *gateway) handler() http.Handler {
 		// identity the request authenticated against; the key store is
 		// not loaded again here.
 		r = r.WithContext(context.WithValue(r.Context(), authContextKey{}, &authContext{
-			principal:  ident.label,
-			privileges: ident.privileges,
-			clientIP:   clientIP,
-			requestID:  requestID,
+			principal:   ident.label,
+			privileges:  ident.privileges,
+			clientIP:    clientIP,
+			requestID:   requestID,
+			beavernetID: beavernetID,
 		}))
 		// Upload deadline: bounded to the request body read phase only.
 		// The read deadline is armed on the connection after scheduler
