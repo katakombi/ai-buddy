@@ -2,11 +2,11 @@ import { readFileSync } from "node:fs";
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { resolveModalityGate } from "@/lib/chat/modalities";
 import { loadAppConfig, normalizeConfig, noticeText, placeholdersFor } from "@/lib/config/config";
 import { mergeConfig } from "@/lib/config/merge";
-import { resolveModalityGate } from "@/lib/chat/modalities";
-import type { ServerProps } from "@/types/server";
 import { readModelScope } from "@/lib/mcp/config";
+import type { ServerProps } from "@/types/server";
 import type { AppConfig, SuggestionCategory } from "@/types/server";
 
 // The plugin registry needs Next's bundler; the config only needs the server types.
@@ -410,8 +410,7 @@ describe("deployed AI-Buddy configs against the HyoAI schema", () => {
     // shape, so fail loudly instead of testing a stale equivalence.
     const readRepoConfig = (name: string) =>
         JSON.parse(
-            readFileSync(new URL(`../../../../config/${name}`, import.meta.url),
-                "utf-8"),
+            readFileSync(new URL(`../../../../config/${name}`, import.meta.url), "utf-8"),
         ) as Record<string, unknown>;
     const base = readRepoConfig("config.json");
     const stagingOverrides = readRepoConfig("staging.overrides.json");
@@ -431,7 +430,8 @@ describe("deployed AI-Buddy configs against the HyoAI schema", () => {
 
     it("rejects a capability string in modalities", () => {
         const raw = mergeConfig(base, { models: [{ id: "gemma4" }] });
-        (raw.models[0] as Record<string, unknown>).modalities = { audio: "off" };
+        const models = raw.models as Record<string, unknown>[];
+        models[0].modalities = { audio: "off" };
         const result = normalizeConfig(raw);
         expect(result.status).toBe("error");
     });

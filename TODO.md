@@ -1,102 +1,112 @@
-# Plan: Release 0.1.0-6 — Produktions-Cutover auf die neue Chain
+# Plan: IMG-02 — Teveration als Toolcall (Ablösung von FLUX)
 
-Ziel: `https://ai.kombrink.page` von der Alt-Chain (autossh-Reverse-Tunnel
-gpu25:8888 → diphda:8888 → Alt-Proxy `hyoai-serve.py`) auf die neue Chain
-(diphda-Proxy-Instanz → Wireproxy-Tunnel 18888 → Produktions-Gateway
-Flint 2:8888 → Adapter gpu25:8886 → Gewell/Parakeet) umstellen. Die Alt-
-Chain bleibt bis zum Cutover unverändert aktiv und ist der Rollback-Pfad.
-Alle Fakten dieses Plans sind am 2026-12-20 verifiziert (siehe
-`docs/deployment/release-0.1.0-gateway-topology.md`).
+Ziel: Die Bildgenerierung hängt sich an die neue Chain und läuft über
+Teveration 2 (CPU, gpu25) als Toolcall: Modell ruft `generate_image` auf,
+das Tool erzeugt das Bild über Teverations OpenAI-Images-API, persistiert es
+auf diphda unter `/img/<id>.png` und gibt den Markdown-Link ans Modell und in
+den Trace zurück. FLUX/fluxctl und das alte MCP-Binding in der Alt-Chain
+bleiben liegen (Alt-Chain ist Rollback-Pfad); Asset Furnace (3D-Tool) und
+Gewell, Gateway-Logik und Adapter bleiben unverändert.
 
-## Verifizierte Fakten (Stand 2026-12-20)
+Entschieden (2026-12-23): Teveration 2, gpu25 mit 6 Threads als Default,
+Ablösung von FLUX, persistente /img-Links, kein neues Privilege,
+Isolation-Tabelle schützt 8188, Tool-Schema prompt + optionales image.
 
-- Uberspace-Web-Layer: `ai.kombrink.page/ http:8888` ist bereits gesetzt —
-  **keine Web-Layer-Änderung** beim Cutover; die Instanz bindet nur
-  den Port, den der Web-Layer ohnehin erwartet.
-- `diphda:8888` wird derzeit vom autossh-Forward belegt
-  (`autossh-tunnel.service`, System-Unit auf gpu25, active/running;
-  `sudo` dort interaktiv → **Operator-Schritt**).
-- Die neue Proxy-Instanz läuft auf diphda:8885 (`~/ai-buddy-prod/`,
-  Watchdog-Cron minute-genau + `@reboot`); ihr Watchdog-Skript matcht den
-  Prozess **am Pfad, nicht am Port** (`ai-buddy-prod/serve-staging.py`).
-- Der Web-Backend-Check von `uberspace web backend list` zeigt für 8888
-  auch bei aktiver Alt-Chain "NOT OK, no service" (der sshd-Forward zählt
-  nicht als eigener Prozess) — Verifikation immer per curl, nicht per
-  diesem Check.
-- Produktions-Gateway (Flint 2:8888), Adapter-Secret-Liste, Staging-Pool 1
-  und die alten Produktions-Keys sind live und verifiziert (200/401/403-
-  Matrix).
-- Alt-Proxy gpu25:8888 = User-Unit `hyoai-proxy.service` (active);
-  Strata (8890), Parakeet (5092), Gewell (8889) bleiben unangetastet.
-- Config der neuen Chain: skin warm, seedVersion 4, Audio aus, kein
-  MCP-Server — ein Seed-Bump ist für den Cutover **nicht** nötig.
+Verifizierte Fakten (2026-12-23, siehe
+`docs/benchmarks/teveration-cpu-20261223.md`):
+
+- Teveration 2 CPU: 11.3 s/Bild bei 8 Threads, 13.8 s bei 6, peak RSS
+  2.26 GB; `serve` bindet standardmäßig 127.0.0.1:8188 und spricht
+  `POST /v1/images/generations` und `/v1/images/edits` (b64_json).
+- Gateway-Routen sind rein config-getrieben (`prefix`, `upstream`,
+  `strip_prefix`, `required_privilege`, `max_body_bytes`); Config-Änderung
+  erfordert immer einen Restart der Instance.
+- Isolation-Tabelle hat kein default-deny, schützt nur 8886/5092;
+  `aibuddy-isolation-apply` verifiziert installierte Regeln gegen
+  Signatur-Liste, also muss eine neue Regel auch in die Signatur.
+- Tool-Result-Text läuft durch `capResult` (Default 20000 Zeichen) und wird
+  im Trace per MarkdownRenderer gerendert; ein rohes Data-URL passt nicht
+  durch — daher persistente /img-Links.
+- Die Frontend-Tool-Systeme kennt statische Provider (`clockProvider`) und
+  Runtime-Provider (MCP); ein neues statisches Provider-Modul folgt dem
+  clock-Muster.
 
 ## Tasks
 
-- [ ] **1. Pre-Checks auf 8885 (leichter Abnahme-Lauf, keine Änderung):**
-  Streaming-Chat (SSE), Nicht-Streaming-Chat, `/asr/health` 200/401,
-  `/llm/v1/models` 200/401, `/_status` 200, zwei parallele Chats,
-  `/` mit Seed und Mic-Tag; Baseline: Produktionsmonitor-Status,
-  aibuddy4.me und Staging unverändert; md5/Bytes der ausgelieferten
-  index.html notieren.
-- [ ] **2. Cutover-Fenster (Sekunden-Downtime, Reihenfolge kritisch):**
-  - 2a. **Operator:** `sudo systemctl stop autossh-tunnel` auf gpu25 —
-    diphda:8888 wird frei, der Produktionseintritt ist ab hier DOWN.
-  - 2b. diphda: Watchdog-Skript `--port 8885` → `--port 8888`, die
-    laufende 8885-Instanz beenden (der Watchdog würde sie sonst am
-    Pfad-Muster wieder für "läuft" halten), Watchdog einmalig ausführen →
-    Instanz lauscht auf 8888.
-  - 2c. Verifikation auf 8888: dieselbe Liste wie Task 1, dazu
-    Produktionsmonitor grün und aibuddy4.me/Staging unverändert.
-  - 2d. **Operator:** `sudo systemctl disable autossh-tunnel` (Autostart
-    aus; Rollback = `enable` + `start`).
-- [ ] **3. Canary-Phase 48 h:** Produktionsmonitor und reale Nutzung
-  beobachten; Alt-Proxy läuft weiter, ist aber vom Web-Layer her
-  unerreichbar; keine Config- oder Codeänderungen in dieser Phase.
-- [ ] **4. Deprecation der Alt-Infrastruktur (separate Freigabe nach der
-  Canary-Phase):** `systemctl --user stop+disable hyoai-proxy.service`
-  auf gpu25; `autossh-tunnel.service` ist ab Task 2d gestoppt und
-  disabled; Strata/Parakeet/Gewell/Adapter/beide Gateways bleiben;
-  Flux und MCP bleiben zurückgestellt (bekannter Backlog-Punkt).
-- [ ] **5. Doku, Backlog und Release:** Runbook-Abschnitt in
-  `docs/deployment/release-0.1.0-gateway-topology.md` mit Datum und
-  Ergebnissen nachziehen, Backlog-Zeile 0.1.0-6 schließen (0.1.0-7/8/9
-  bleiben offen und werden im Abschluss benannt), TODO-Checkboxes,
-  Commit und Push ausschließlich nach develop, deutscher Bericht.
+### 1. Bild-Endpunkt auf gpu25
 
-## Offene Punkte / Operator-Aktionen
+- [x] 1a. Bind-Flag von `teveration serve` verifizieren (`--host`/`--address`
+  vs. nur `--port`); manueller Lauf auf 10.78.0.10:8188 mit T2 und 6
+  Threads; falls es kein Host-Flag gibt, Fallback dokumentieren (Loopback
+  plus Entscheidung), bevor die Unit entsteht.
+- [ ] 1b. `adapter/deploy/isolation/aibuddy-isolation.nft` um die 8188-Regeln
+  (iifname != aibuddy_backend drop; saddr != 10.78.0.1 drop) und die
+  Signatur-Liste in `aibuddy-isolation-apply` ergänzen; beide Dateien auf
+  gpu25 ausrollen, `aibuddy-isolation-apply` erneut ausführen; Marker,
+  installierte Regeln und laufender Adapter verifizieren.
+- [x] 1c. User-Unit `teveration-serve.service` (T2-GGUF, `--cpu --threads 6`,
+  10.78.0.10:8188, Restart=always), enable; active und Bind verifizieren;
+  ein lokaler Generierungs-Request gegen die Unit.
 
-- `sudo systemctl stop/disable autossh-tunnel` auf gpu25 (zwei Befehle,
-  interaktives sudo) — ohne sie kein Cutover und keine Deprecation.
-- Zeitpunkt des Cutover-Fensters (Sekunden-Downtime) vom Betreiber.
-- Canary-Dauer: Vorschlag 48 h, abweichende Dauer möglich.
-- Tag `0.1.0`: Vorschlag nach Deprecation (Task 4), nicht beim Cutover —
-  Entscheidung bei Task 5.
+### 2. Bild-Persistenz auf diphda (geteilte Komponenten, Freigabe-Gate)
 
-## Risiken und Gegenmaßnahmen
+- [x] 2a. `staging/serve-staging.py`: `POST /img/store` (Key-gated, JSON mit
+  b64-PNG schreibt `~/images/<id>.png`, Retention-Cap gegen das Verzeichnis)
+  und `GET /img/<id>.png` (öffentlich lesbar, nicht ratbare Id); beide
+  Endpunkte im gleichen Stil wie die bestehenden Routen.
+- [x] 2b. Tests für Store, Serve, Retention und 401-Pfad in
+  `staging/test_serve_staging.py`; Suite offline grün.
 
-- **Bind-Reihenfolge:** lauscht die neue Instanz auf 8888, bevor der
-  autossh-Forward gestoppt ist, scheitert der Bind mit EADDRINUSE;
-  deshalb zuerst 2a, dann 2b.
-- **Watchdog-Falle:** das Pfad-Muster matcht die alte 8885-Instanz weiter;
-  die alte Instanz muss manuell beendet werden, sonst startet der
-  Watchdog nie die 8888-Instanz.
-- **Irreführender Web-Backend-Check:** "NOT OK, no service" für 8888 ist
-  auch bei funktionierender Alt-Chain normal; Verifikation per curl.
-- **Monitor-Lücke:** der Produktionsmonitor meldet während des Fensters
-  einmalig Fehlschläge; der State erholt sich, kein Eingriff nötig.
-- **Rollback jederzeit vor Task 4:** 8888-Instanz beenden, Watchdog auf
-  8885 zurücksetzen und starten, `sudo systemctl start autossh-tunnel`
-  (plus `enable`), Verifikation; keine Datenmigration nötig.
-- **Flux/Strata:** Strata (8890) bleibt für den Agenten aktiv; Flux
-  hängt an der Alt-Chain und verschwindet mit Task 4 — bewusst
-  zurückgestellt und im Backlog dokumentiert.
+### 3. Frontend-Tool `generate_image`
 
-## Rollback (vor Task 4, Sekunden-Downtime)
+- [x] 3a. Neues statisches Tool-Provider-Modul (Muster `clock.ts`): Id
+  `image`, Tool `generate_image` mit `prompt`, optionalem `image`
+  ({data|url} für Edits) und `size`; `callTool` ruft die Gateway-Route
+  `/images/v1/images/generations` bzw. `/edits`, lädt das b64, speichert es
+  über `/img/store` und gibt den Markdown-Link `/img/<id>.png` plus
+  Promptzeile zurück; Fehlerpfade als isError-Text.
+- [x] 3b. Registrierung im statischen Provider-Verzeichnis und i18n-Labels
+  für de/en/fr; Policy/Annotations wie bei clock behandeln.
+- [x] 3c. Vitest-Tests für das Provider-Modul (generations vs. edits,
+  Store-Aufruf, Fehlerpfade); Suite offline grün.
 
-1. Neue 8888-Instanz auf diphda beenden.
-2. Watchdog-Skript auf `--port 8885` zurücksetzen und einmalig ausführen.
-3. Operator: `sudo systemctl start autossh-tunnel` (und `enable`, falls
-   deaktiviert).
-4. Verifikation: `https://ai.kombrink.page/` 200 über die Alt-Chain,
-   Monitor grün, Staging und aibuddy4.me unverändert.
+### 4. Gateway-Route und Staging-Verifikation
+
+- [x] 4a. Route `prefix "/images/"`, `upstream http://10.78.0.10:8188`,
+  `strip_prefix true`, ohne `required_privilege`, `max_body_bytes` für
+  Edit-Uploads in der Staging-Config; Staging-Instance neu starten;
+  Passthrough-Verifikation (200 mit Key, 401 ohne) über die Staging-Chain.
+- [x] 4b. Frontend-Build auf Staging ausrollen; Ende-zu-Ende auf Staging:
+  Chat-Toolcall erzeugt Bild, Trace zeigt das Markdown-Bild,
+  `/img/<id>.png` liefert 200, Edits-Pfad mit Eingabebild funktioniert.
+
+### 5. Produktion (erst nach Befund und Freigabe)
+
+- [ ] 5a. Befund mit Staging-Ergebnissen; Freigabe für die geteilten
+  Schritte: beide Proxys neu starten (2. war geteilt), Frontend nach
+  Produktion, Produktions-Gateway-Config plus Restart.
+- [ ] 5b. Produktions-Verifikation: Toolcall über
+  `https://ai.kombrink.page`, Bild-Link 200, Monitor 5/5, keine 5xx-Welle.
+
+### 6. Doku und Abschluss
+
+- [ ] 6a. Kapitel in `docs/deployment/release-0.1.0-gateway-topology.md`
+  (Route, /img-Persistenz, Unit, Isolation), Backlog-Zeile und CHANGELOG;
+  TODO-Checkboxen; Commit und Push ausschließlich nach develop; deutscher
+  Abschlussbericht.
+
+## Notes
+
+- Adapter, Gewell, Gateway-Code und Key-Stores ändern sich nicht; die
+  Bilder-Route trägt kein Privilege, damit keine Key-Store-Änderung nötig
+  ist.
+- `serve-staging.py` und der Adapter sind geteilte Komponenten: jeder
+  Restart ist eine Produktions-Auslieferung und braucht vorher Befund und
+  Freigabe; die Gateway-Config-Änderung braucht immer einen Restart der
+  jeweiligen Instance.
+- `aibuddy-isolation-apply` entfernt den Marker vor der Verifikation: nach
+  1b kurz kein Marker; der Adapter läuft weiter (er wartet nur beim Start).
+- Alt-Chain (hyoai-serve.py mit MCP-Binding und fluxctl) bleibt unangetastet
+  und ist der Rollback-Pfad; FLUX-Gewichte und Asset Furnace bleiben.
+- Retention: `/img`-Verzeichnis auf diphda bekommt einen Cap (Dateien und
+  Gesamtgröße); älteste Dateien werden beim Store verworfen.

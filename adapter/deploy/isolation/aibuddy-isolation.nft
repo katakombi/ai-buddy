@@ -1,9 +1,10 @@
 # AI-Buddy interface isolation (task 15d.5c, R81), extended for the STT port
 # (task 15e.2).
 #
-# TCP 8886 (inference adapter) and TCP 5092 (Parakeet ASR) on the WireGuard
-# backend address 10.78.0.10 must only be reachable from the gateway hub
-# 10.78.0.1 via the aibuddy_backend interface. Every other network path
+# TCP 8886 (inference adapter), TCP 5092 (Parakeet ASR) and TCP 8188
+# (Teveration image service) on the WireGuard backend address 10.78.0.10
+# must only be reachable from the gateway hub 10.78.0.1 via the
+# aibuddy_backend interface. Every other network path
 # (physical LAN interface, any other source) is dropped. Loopback is
 # explicitly accepted: local health checks, the production proxy's Parakeet
 # access (127.0.0.1:5092) and administration on gpu25 itself are inherently
@@ -11,9 +12,10 @@
 # checks (gateway secret, trusted-gateway source IP) remain in force; this table
 # is the network-layer defence in depth. Nothing else in the ruleset is touched:
 # there is no default-deny, all other ports and services are unaffected.
+# The 8188 rules were added for the Teveration image service (IMG-02).
 #
 # IPv6 note: the table is in the inet family, so the interface rules apply to
-# both address families. Traffic to 8886/5092 over IPv6 can only match the
+# both address families. Traffic to 8886/5092/8188 over IPv6 can only match the
 # loopback accept or be dropped by the interface rule, because the backend
 # WireGuard interface is IPv4-only; no IPv6 path to the protected ports exists.
 #
@@ -27,5 +29,7 @@ table inet aibuddy_isolation {
 		tcp dport 8886 ip saddr != 10.78.0.1 drop
 		tcp dport 5092 meta iifname != "aibuddy_backend" drop
 		tcp dport 5092 ip saddr != 10.78.0.1 drop
+		tcp dport 8188 meta iifname != "aibuddy_backend" drop
+		tcp dport 8188 ip saddr != 10.78.0.1 drop
 	}
 }

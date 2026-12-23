@@ -12,6 +12,7 @@ mic-wiring regressions (R97).
 
 Run with:  python3 staging/test_serve_staging.py
 """
+import base64
 import http.client
 import importlib.util
 import json
@@ -1246,6 +1247,21 @@ class R110LoggingTests(ProxyTestBase):
         self.assertEqual(self.mock.received[0]["headers"].get("x-real-ip"),
                          "127.0.0.1")
 
+    def test_images_path_forwarded_to_gateway(self):
+        port = self.start(MockUpstream(mode="echo"))
+        conn = self.http_conn(port)
+        conn.request("POST", "/images/v1/images/generations",
+                     body=b'{"prompt":"x"}',
+                     headers={"Content-Type": "application/json",
+                              "Authorization": "Bearer k1"})
+        resp = conn.getresponse()
+        body = resp.read()
+        conn.close()
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(json.loads(body)["echo"], b'{"prompt":"x"}'.decode())
+        self.assertTrue(any(" /images/v1/images/generations " in l
+                            for l in self.sink.lines))
+
     def test_shed_connection_logged(self):
         port = self.start(MockUpstream(mode="echo"))
         previous = ss.StagingServer.max_connections
@@ -1260,6 +1276,140 @@ class R110LoggingTests(ProxyTestBase):
         finally:
             ss.StagingServer.max_connections = previous
         self.assertTrue(any(" 503 dur=" in l for l in self.sink.lines))
+
+
+class R112ImageTests(ProxyTestBase):
+    """IMG-02: the /img/store gate and the public /img/<id>.png serving."""
+
+    PNG = b"\x89PNG\r\n\x1a\n" + b"payload" * 8
+
+    def setUp(self):
+        super().setUp()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.images_dir = os.path.join(self.tmp.name, "images")
+        os.makedirs(self.images_dir)
+        self.key_file = os.path.join(self.tmp.name, "keys.json")
+        with open(self.key_file, "w", encoding="utf-8") as fh:
+            json.dump({"keys": [{"value": "testkey"}]}, fh)
+        self._prev_store = ss.Handler.store
+        ss.Handler.store = ss.KeyStore(self.key_file)
+        self._prev_sink = ss.LOG_SINK
+        self.sink = R110LoggingTests.CapturingSink()
+        ss.LOG_SINK = self.sink
+
+    def tearDown(self):
+        ss.Handler.store = self._prev_store
+        ss.LOG_SINK = self._prev_sink
+        self.tmp.cleanup()
+        super().tearDown()
+
+    def start_with_images(self):
+        port = self.start(MockUpstream(mode="echo"))
+        self.server.images_dir = self.images_dir
+        return port
+
+    def store(self, port, data, key="testkey", body=None):
+        conn = self.http_conn(port)
+        payload = body if body is not None else json.dumps({"data": data}).encode()
+        headers = {"Content-Type": "application/json"}
+        if key:
+            headers["Authorization"] = "Bearer %s" % key
+        conn.request("POST", "/img/store", body=payload, headers=headers)
+        resp = conn.getresponse()
+        out = (resp.status, resp.getheader("Content-Type"), resp.read())
+        conn.close()
+        return out
+
+    def test_store_requires_a_key(self):
+        port = self.start_with_images()
+        status, _, body = self.store(port, base64.b64encode(self.PNG).decode(), key=None)
+        self.assertEqual(status, 401)
+        self.assertEqual(json.loads(body)["error"]["code"], "invalid_api_key")
+
+    def test_store_and_public_serve_roundtrip(self):
+        port = self.start_with_images()
+        status, _, body = self.store(port, base64.b64encode(self.PNG).decode())
+        self.assertEqual(status, 200)
+        url = json.loads(body)["url"]
+        self.assertRegex(url, r"^/img/[0-9a-f]{32}\.png$")
+        conn = self.http_conn(port)
+        conn.request("GET", url)
+        resp = conn.getresponse()
+        served = resp.read()
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(resp.getheader("Content-Type"), "image/png")
+        self.assertEqual(served, self.PNG)
+        conn.close()
+        self.assertTrue(any(" /img/store 200 " in l for l in self.sink.lines))
+
+    def test_store_accepts_a_data_url(self):
+        port = self.start_with_images()
+        data_url = "data:image/png;base64," + base64.b64encode(self.PNG).decode()
+        status, _, body = self.store(port, data_url)
+        self.assertEqual(status, 200)
+
+    def test_store_rejects_non_png_and_bad_base64(self):
+        port = self.start_with_images()
+        status, _, _ = self.store(port, base64.b64encode(b"not a png").decode())
+        self.assertEqual(status, 400)
+        status, _, _ = self.store(port, "!!!not-base64!!!")
+        self.assertEqual(status, 400)
+
+    def test_store_rejects_oversized_body(self):
+        port = self.start_with_images()
+        previous = ss.IMG_MAX_BODY
+        ss.IMG_MAX_BODY = 16
+        try:
+            status, _, _ = self.store(port, base64.b64encode(self.PNG).decode())
+        finally:
+            ss.IMG_MAX_BODY = previous
+        self.assertEqual(status, 413)
+
+    def test_store_without_a_configured_directory_fails_closed(self):
+        port = self.start(MockUpstream(mode="echo"))
+        self.server.images_dir = None
+        status, _, _ = self.store(port, base64.b64encode(self.PNG).decode())
+        self.assertEqual(status, 503)
+
+    def test_retention_drops_the_oldest_images(self):
+        port = self.start_with_images()
+        previous = ss.IMG_MAX_FILES
+        ss.IMG_MAX_FILES = 2
+        try:
+            urls = []
+            for index in range(3):
+                status, _, body = self.store(
+                    port, base64.b64encode(self.PNG + bytes([index])).decode())
+                self.assertEqual(status, 200)
+                urls.append(json.loads(body)["url"])
+                os.utime(os.path.join(self.images_dir,
+                                      urls[-1].rsplit("/", 1)[1]),
+                         (1000 + index, 1000 + index))
+            stored = sorted(os.listdir(self.images_dir))
+            self.assertEqual(len(stored), 2)
+            self.assertNotIn(urls[0].rsplit("/", 1)[1], stored)
+        finally:
+            ss.IMG_MAX_FILES = previous
+
+    def test_serve_rejects_foreign_and_unknown_ids(self):
+        port = self.start_with_images()
+        status, _, body = self.store(port, base64.b64encode(self.PNG).decode())
+        self.assertEqual(status, 200)
+        url = json.loads(body)["url"]
+        for bad in ("/img/not-an-id.png", "/img/../../etc/passwd",
+                    "/img/%s.png" % ("a" * 32)):
+            conn = self.http_conn(port)
+            conn.request("GET", bad)
+            resp = conn.getresponse()
+            resp.read()
+            self.assertEqual(resp.status, 404, bad)
+            conn.close()
+        conn = self.http_conn(port)
+        conn.request("HEAD", url)
+        resp = conn.getresponse()
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(resp.read(), b"")
+        conn.close()
 
 
 if __name__ == "__main__":

@@ -40,6 +40,11 @@ const COMPONENTS = {
 function BlockedImage({ src }: { src?: string | Blob }) {
     const t = useTranslations("chat");
     const url = typeof src === "string" ? src : "";
+    // The image store on this origin is ours: generated images from /img/
+    // render inline even in untrusted tool results, remote images stay links.
+    if (url.startsWith("/img/")) {
+        return <img src={url} alt="generated image" loading="lazy" />;
+    }
     return (
         <a href={url} target="_blank" rel="noopener noreferrer">
             {t("imageBlocked", { url })}

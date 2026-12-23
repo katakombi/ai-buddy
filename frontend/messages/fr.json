@@ -1070,6 +1070,8 @@
     },
     "tools": {
         "clock": "Horloge",
-        "clockCurrentTime": "Heure actuelle"
+        "clockCurrentTime": "Heure actuelle",
+        "image": "Image",
+        "generateImage": "Générer une image"
     }
 }

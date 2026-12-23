@@ -2,6 +2,7 @@ import { getTranslator } from "@/lib/i18n";
 import { localeStore } from "@/lib/stores/locale";
 import type { ResolvedTool } from "@/lib/tools/catalog";
 import type { Citation, ToolCallStatus } from "@/types/chat";
+import type { ModelConfig } from "@/types/server";
 
 // A call that has not answered after this long is given up on.
 export const TOOL_TIMEOUT_MS = 60_000;
@@ -91,6 +92,8 @@ function linkSignals(signals: AbortSignal[]): { signal: AbortSignal; dispose: ()
  * @param args - Parsed arguments
  * @param signal - Aborts when the flow stops
  * @param maxResultChars - Characters of the result sent to the model
+ * @param endpoint - Model entry pinned for the turn, handed to providers that
+ *        talk to the chain; null when none is configured
  * @returns The result, ready to store and send
  */
 export async function runToolCall(
@@ -98,6 +101,7 @@ export async function runToolCall(
     args: Record<string, unknown>,
     signal: AbortSignal,
     maxResultChars: number,
+    endpoint: ModelConfig | null = null,
 ): Promise<ToolRunResult> {
     const t = getTranslator("prompts");
     const started = performance.now();
@@ -116,6 +120,7 @@ export async function runToolCall(
             resolved.provider.callTool(resolved.tool.name, args, {
                 signal: linked.signal,
                 locale: localeStore.getState().locale,
+                endpoint,
             }),
             new Promise<never>((_, reject) => {
                 linked.signal.addEventListener("abort", () => reject(new Error("aborted")), {

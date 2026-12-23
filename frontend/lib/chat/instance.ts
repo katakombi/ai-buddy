@@ -1898,6 +1898,7 @@ export class ChatInstance {
                 parsed.value,
                 signal,
                 toolSettings.maxResultChars,
+                flow.entry,
             );
 
             // A call that started is recorded even after a stop: it may have had effects.

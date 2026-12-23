@@ -1,4 +1,5 @@
 import type { Citation, LocalizedText } from "@/types/chat";
+import type { ModelConfig } from "@/types/server";
 import type { Locale } from "@/types/settings";
 
 // JSON Schema of a tool's arguments object.
@@ -35,10 +36,14 @@ export interface ToolDefinition {
  *
  * @param signal - Aborts on stop, on dispose and at the per-call timeout
  * @param locale - UI language, for results meant to be read by the user
+ * @param endpoint - The model entry pinned for this turn, or null when none is
+ *        configured; providers that talk to the chain need its base URL and
+ *        API key
  */
 export interface ToolCallContext {
     signal: AbortSignal;
     locale: Locale;
+    endpoint?: ModelConfig | null;
 }
 
 /**

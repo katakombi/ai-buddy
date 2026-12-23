@@ -28,6 +28,8 @@ Design rules (task 14.0, hardened in task 15b):
 """
 
 import argparse
+import base64
+import binascii
 import hashlib
 import hmac
 import http.client
@@ -70,6 +72,17 @@ DEFAULT_LLM_UPSTREAM = "127.0.0.1:18889"
 # to the Parakeet ASR service over the WireGuard backend network.
 DEFAULT_MIC_DIR = os.path.expanduser("~/ai-buddy-staging/mic")
 MIC_MAX_SECONDS_DEFAULT = 60
+# IMG-02: generated image store. POST /img/store accepts a base64 PNG under
+# the API key gate and writes it into the image directory; GET /img/<id>.png
+# serves one image publicly under an unguessable id. Retention caps keep the
+# directory bounded; the ids are uuid4 hex, so they cannot be guessed.
+DEFAULT_IMAGES_DIR = os.path.expanduser("~/images")
+IMG_MAX_BODY = 12 * 1024 * 1024       # base64 request body cap for /img/store
+IMG_MAX_FILE_BYTES = 8 * 1024 * 1024  # one stored PNG
+IMG_MAX_FILES = 500                   # retention: file count cap
+IMG_MAX_TOTAL_BYTES = 200 * 1024 * 1024  # retention: total size cap
+IMG_ID_RE = re.compile(r"[0-9a-f]{32}\.png")
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 MAX_LLM_BODY = 32 * 1024 * 1024
 # task 15f.3 (R98): bounded streaming proxy for the gateway-routed paths.
 # MAX_ASR_BODY mirrors the gateway /asr max_body_bytes so an oversized
@@ -502,6 +515,8 @@ class StagingServer(ThreadingHTTPServer):
     # asset directory and the injection script tag, or None when mic.js is
     # absent so the mic feature stays disabled.
     mic = None
+    # IMG-02: directory of the generated image store (wired in main()).
+    images_dir = None
 
     def process_request(self, request, client_address):
         with StagingServer._conn_lock:
@@ -765,6 +780,20 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/asr" or path.startswith("/asr/"):
             self._proxy_gateway()
             return
+        # IMG-02: /images/* is forwarded to the gateway, which routes it to
+        # the Teveration image service over the backend network. The gateway
+        # remains the only authentication and admission instance for /images/*.
+        if path == "/images" or path.startswith("/images/"):
+            self._proxy_gateway()
+            return
+        # IMG-02: generated images. /img/store accepts a base64 PNG under the
+        # API key gate; /img/<id>.png serves one image publicly.
+        if path == "/img/store":
+            self._img_store()
+            return
+        if path.startswith("/img/"):
+            self._img_serve(path)
+            return
         mic = self.server.mic
         if mic and path.startswith("/mic/"):
             self._mic_static()
@@ -845,6 +874,122 @@ class Handler(BaseHTTPRequestHandler):
         if ctype in TEXT_TYPES and "charset" not in ctype:
             ctype += "; charset=utf-8"
         self._send(200, data, ctype, cache_control="no-store")
+
+    def _img_store(self):
+        """Store one generated PNG and answer with its public /img link.
+
+        IMG-02. The body is a JSON object with a "data" field holding a base64
+        PNG (a data URL is accepted too). The write is atomic and the store
+        keeps itself within the retention caps.
+        """
+        images_dir = self.server.images_dir
+        if images_dir is None:
+            self._error(503, "image store not configured", "server_error")
+            return
+        if not self.store.check(self._client_key()):
+            self._error(
+                401,
+                "missing or unknown staging api key",
+                "invalid_api_key",
+                {"WWW-Authenticate": 'Bearer realm="ai-buddy-staging"'},
+            )
+            return
+        length = int(self.headers.get("Content-Length", 0) or 0)
+        if length <= 0:
+            self._error(400, "a request body is required", "invalid_request_error")
+            return
+        if length > IMG_MAX_BODY:
+            self._error(413, "image payload too large", "request_too_large")
+            return
+        body = self.rfile.read(length)
+        try:
+            payload = json.loads(body.decode("utf-8", "replace"))
+        except (ValueError, UnicodeDecodeError):
+            self._error(400, "the body must be a JSON object", "invalid_request_error")
+            return
+        if not isinstance(payload, dict):
+            self._error(400, "the body must be a JSON object", "invalid_request_error")
+            return
+        data = payload.get("data")
+        if not isinstance(data, str) or not data.strip():
+            self._error(400, "data is required", "invalid_request_error")
+            return
+        data = data.strip()
+        if data.startswith("data:"):
+            _, _, data = data.partition("base64,")
+        try:
+            raw = base64.b64decode(data, validate=True)
+        except (binascii.Error, ValueError):
+            self._error(400, "data must be base64", "invalid_request_error")
+            return
+        if not raw.startswith(PNG_MAGIC):
+            self._error(400, "expected a PNG payload", "invalid_request_error")
+            return
+        if len(raw) > IMG_MAX_FILE_BYTES:
+            self._error(413, "image payload too large", "request_too_large")
+            return
+        img_id = uuid.uuid4().hex
+        name = "%s.png" % img_id
+        tmp = os.path.join(images_dir, ".%s.tmp" % img_id)
+        final = os.path.join(images_dir, name)
+        with open(tmp, "wb") as fh:
+            fh.write(raw)
+        os.replace(tmp, final)
+        self._enforce_image_retention(images_dir)
+        self._json(200, {"url": "/img/%s" % name})
+
+    def _enforce_image_retention(self, images_dir):
+        """Drop the oldest stored images until both caps hold again.
+
+        IMG-02. Only uuid-named PNGs are touched; foreign files in the
+        directory are left alone and not counted.
+        """
+        entries = []
+        total = 0
+        for name in os.listdir(images_dir):
+            if not IMG_ID_RE.fullmatch(name):
+                continue
+            path = os.path.join(images_dir, name)
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            entries.append((st.st_mtime, name, st.st_size))
+            total += st.st_size
+        if len(entries) <= IMG_MAX_FILES and total <= IMG_MAX_TOTAL_BYTES:
+            return
+        entries.sort()
+        remaining = len(entries)
+        for mtime, name, size in entries:
+            if remaining <= IMG_MAX_FILES and total <= IMG_MAX_TOTAL_BYTES:
+                break
+            try:
+                os.unlink(os.path.join(images_dir, name))
+            except OSError:
+                continue
+            remaining -= 1
+            total -= size
+
+    def _img_serve(self, path):
+        """Serve one stored PNG publicly under its unguessable id."""
+        images_dir = self.server.images_dir
+        name = path[len("/img/"):].split("?", 1)[0]
+        if images_dir is None or self.command not in ("GET", "HEAD") \
+                or not IMG_ID_RE.fullmatch(name):
+            self._error(404, "not found", "not_found")
+            return
+        target = os.path.join(images_dir, name)
+        if not os.path.isfile(target):
+            self._error(404, "not found", "not_found")
+            return
+        try:
+            with open(target, "rb") as fh:
+                data = fh.read()
+        except OSError:
+            self._error(404, "not found", "not_found")
+            return
+        self._send(200, data, "image/png",
+                   cache_control="public, max-age=31536000, immutable")
 
     def _send_static(self, path):
         """Serve a file from the HyoAI static build under the site root."""
@@ -1293,6 +1438,8 @@ def main():
                          "browser defaults (task 15c)")
     ap.add_argument("--mic-dir", default=DEFAULT_MIC_DIR,
                     help="directory holding mic.js + locale catalogs (task 15e.2)")
+    ap.add_argument("--images-dir", default=DEFAULT_IMAGES_DIR,
+                    help="directory of the generated image store (IMG-02)")
     ap.add_argument("--mic-max-seconds", type=int, default=MIC_MAX_SECONDS_DEFAULT,
                     help="max recording seconds advertised to mic.js (task 15e.2)")
     ap.add_argument("--log-file", default=None,
@@ -1329,6 +1476,8 @@ def main():
                       'data-asr="/asr/v1/audio/transcriptions" '
                       'data-max-seconds="%d"></script>\n' % max(5, args.mic_max_seconds)}
     httpd.mic = mic
+    httpd.images_dir = os.path.abspath(args.images_dir)
+    os.makedirs(httpd.images_dir, exist_ok=True)
 
     def terminate(signum, frame):
         # shutdown() must not run inside the signal handler's thread

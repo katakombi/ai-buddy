@@ -1,5 +1,6 @@
 import { streamOpenAiCompatChat } from "@/lib/api/transports/openai";
 import { clockProvider } from "@/lib/tools/clock";
+import { imageProvider } from "@/lib/tools/image";
 import type { ServerTypeDefinition } from "@/types/plugin";
 import type { ToolProvider } from "@/types/tools";
 
@@ -43,4 +44,4 @@ export const BUILTIN_SERVER_TYPES: ServerTypeDefinition[] = [
  * Tool providers shipped with the app. The clock gives the tool loop something
  * safe to call without any network or plugin.
  */
-export const BUILTIN_TOOL_PROVIDERS: ToolProvider[] = [clockProvider];
+export const BUILTIN_TOOL_PROVIDERS: ToolProvider[] = [clockProvider, imageProvider];
