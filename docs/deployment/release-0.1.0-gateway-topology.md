@@ -207,6 +207,11 @@ Statusseite erreichbar, `/llm/*` bleibt deaktiviert.
   der Endpoint kann nie wieder altern und die Session bleibt warm. Die
   Config und ihr Apply brauchen root auf gpu25 (Datei 0600 root, Verzeichnis
   0700 root).
+- Am selben Tag wurde auch Flint 2 echt gebootet: Rückkehr innerhalb des
+  Reboot-Fensters (~2 min), beide Gateways über `rc.d/S99` hoch, Handshakes
+  auf beiden Interfaces frisch, Gates 401/401/200/200, Chat 200 und Monitor
+  5/5 (ein `api:fail` stammt aus dem Down-Fenster und war im nächsten
+  Zyklus ok). Die Keepalives halten beide Tunnel in beide Richtungen warm.
 
 ## Offene Punkte
 
