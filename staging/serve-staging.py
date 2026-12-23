@@ -879,8 +879,10 @@ class Handler(BaseHTTPRequestHandler):
         """Store one generated PNG and answer with its public /img link.
 
         IMG-02. The body is a JSON object with a "data" field holding a base64
-        PNG (a data URL is accepted too). The write is atomic and the store
-        keeps itself within the retention caps.
+        PNG (a data URL is accepted too) and an optional "id" field holding the
+        32-hex identifier the caller already announced in its link, so the
+        background job and the link agree on one file name. The write is atomic
+        and the store keeps itself within the retention caps.
         """
         images_dir = self.server.images_dir
         if images_dir is None:
@@ -928,7 +930,9 @@ class Handler(BaseHTTPRequestHandler):
         if len(raw) > IMG_MAX_FILE_BYTES:
             self._error(413, "image payload too large", "request_too_large")
             return
-        img_id = uuid.uuid4().hex
+        img_id = payload.get("id")
+        if not (isinstance(img_id, str) and re.fullmatch(r"[0-9a-f]{32}", img_id)):
+            img_id = uuid.uuid4().hex
         name = "%s.png" % img_id
         tmp = os.path.join(images_dir, ".%s.tmp" % img_id)
         final = os.path.join(images_dir, name)

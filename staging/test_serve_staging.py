@@ -1411,6 +1411,25 @@ class R112ImageTests(ProxyTestBase):
         self.assertEqual(resp.read(), b"")
         conn.close()
 
+    def test_store_accepts_a_client_supplied_id(self):
+        port = self.start_with_images()
+        img_id = "0123456789abcdef0123456789abcdef"
+        status, _, body = self.store(
+            port,
+            base64.b64encode(self.PNG).decode(),
+            body=json.dumps(
+                {"data": base64.b64encode(self.PNG).decode(), "id": img_id}
+            ).encode(),
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["url"], "/img/%s.png" % img_id)
+        conn = self.http_conn(port)
+        conn.request("GET", "/img/%s.png" % img_id)
+        resp = conn.getresponse()
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(resp.read(), self.PNG)
+        conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -39,7 +39,7 @@ describe("imageProvider", () => {
         expect(tools[0].inputSchema.required).toEqual(["prompt"]);
     });
 
-    it("generates, stores and returns the public link", async () => {
+    it("answers immediately with the link and stores the job in the background", async () => {
         fetchMock
             .mockResolvedValueOnce(jsonResponse({ data: [{ b64_json: "QUJD" }] }))
             .mockResolvedValueOnce(jsonResponse({ url: "/img/abc.png" }));
@@ -52,7 +52,10 @@ describe("imageProvider", () => {
         );
 
         expect(result.isError).toBeFalsy();
-        expect(result.text).toContain("![generated image](/img/abc.png)");
+        const match = /\/img\/([0-9a-f]{32})\.png/.exec(result.text);
+        expect(match).not.toBeNull();
+        const jobId = match?.[1];
+        expect(result.text).toContain(`![generated image](/img/${jobId}.png)`);
         const first = fetchMock.mock.calls[0];
         expect(first[0]).toBe("https://chain.example/images/v1/images/generations");
         expect(JSON.parse((first[1] as RequestInit).body as string)).toEqual({
@@ -60,6 +63,7 @@ describe("imageProvider", () => {
             n: 1,
             size: "512x512",
         });
+        await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
         const second = fetchMock.mock.calls[1];
         expect(second[0]).toBe("https://chain.example/img/store");
         expect((second[1] as RequestInit).headers).toMatchObject({
@@ -67,6 +71,7 @@ describe("imageProvider", () => {
         });
         expect(JSON.parse((second[1] as RequestInit).body as string)).toEqual({
             data: "QUJD",
+            id: jobId,
         });
     });
 
@@ -91,6 +96,13 @@ describe("imageProvider", () => {
             task: "colorize",
             prompt: "More rain",
         });
+        await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+        const stored = JSON.parse((fetchMock.mock.calls[1][1] as RequestInit).body as string) as {
+            data: string;
+            id: string;
+        };
+        expect(stored.data).toBe("QUJD");
+        expect(stored.id).toMatch(/^[0-9a-f]{32}$/);
     });
 
     it("fails without a configured endpoint", async () => {
@@ -116,7 +128,8 @@ describe("imageProvider", () => {
         expect(result.text).toContain("Invalid arguments");
     });
 
-    it("reports a failing image service", async () => {
+    it("keeps the link when the image service fails in the background", async () => {
+        const warn = vi.spyOn(console, "warn").mockReturnValue(undefined);
         fetchMock.mockResolvedValueOnce(jsonResponse({ error: {} }, 503));
         vi.stubGlobal("fetch", fetchMock);
         const result = await imageProvider.callTool(
@@ -124,11 +137,15 @@ describe("imageProvider", () => {
             { prompt: "A lighthouse" },
             context(ENDPOINT),
         );
-        expect(result.isError).toBe(true);
-        expect(result.text).toContain("503");
+        expect(result.isError).toBeFalsy();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        expect(warn).toHaveBeenCalled();
+        warn.mockRestore();
     });
 
-    it("reports a failing store", async () => {
+    it("keeps the link when the background store fails", async () => {
+        const warn = vi.spyOn(console, "warn").mockReturnValue(undefined);
         fetchMock
             .mockResolvedValueOnce(jsonResponse({ data: [{ b64_json: "QUJD" }] }))
             .mockResolvedValueOnce(jsonResponse({ error: {} }, 401));
@@ -138,8 +155,10 @@ describe("imageProvider", () => {
             { prompt: "A lighthouse" },
             context(ENDPOINT),
         );
-        expect(result.isError).toBe(true);
-        expect(result.text).toContain("401");
+        expect(result.isError).toBeFalsy();
+        await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+        expect(warn).toHaveBeenCalled();
+        warn.mockRestore();
     });
 
     it("rejects unknown tool names", async () => {

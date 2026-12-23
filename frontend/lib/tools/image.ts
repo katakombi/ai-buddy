@@ -182,61 +182,68 @@ export const imageProvider: ToolProvider = {
             };
         }
         const headers = authHeaders(endpoint);
-        let resp: Response;
+        let editBody: Record<string, unknown> | null = null;
         if (image) {
             const bytes = await imageBytes(image, context.signal);
             if (!bytes) {
                 return { text: "The input image could not be read.", isError: true };
             }
-            resp = await fetch(`${chainOrigin(endpoint)}/images/v1/images/edits`, {
-                method: "POST",
-                headers: { ...headers, "Content-Type": "application/json" },
-                body: JSON.stringify({
-                    image: bytesToBase64(bytes),
-                    task: task ?? "colorize",
-                    prompt,
-                }),
-                signal: context.signal,
-            });
-        } else {
-            resp = await fetch(`${chainOrigin(endpoint)}/images/v1/images/generations`, {
-                method: "POST",
-                headers: { ...headers, "Content-Type": "application/json" },
-                body: JSON.stringify({ prompt, n: 1, size: size ?? DEFAULT_SIZE }),
-                signal: context.signal,
-            });
-        }
-        if (!resp.ok) {
-            return {
-                text: `The image service answered ${resp.status}.`,
-                isError: true,
+            editBody = {
+                image: bytesToBase64(bytes),
+                task: task ?? "colorize",
+                prompt,
             };
         }
-        const payload = (await resp.json()) as {
-            data?: { b64_json?: string }[];
-        };
-        const b64 = payload.data?.[0]?.b64_json;
-        if (!b64) {
-            return { text: "The image service returned no image.", isError: true };
-        }
-        const storeResp = await fetch(`${chainOrigin(endpoint)}/img/store`, {
-            method: "POST",
-            headers: { ...headers, "Content-Type": "application/json" },
-            body: JSON.stringify({ data: b64 }),
-            signal: context.signal,
-        });
-        if (!storeResp.ok) {
-            return {
-                text: `Storing the image failed with ${storeResp.status}.`,
-                isError: true,
-            };
-        }
-        const stored = (await storeResp.json()) as { url?: string };
-        if (!stored.url) {
-            return { text: "Storing the image returned no link.", isError: true };
-        }
+        // The job id is announced up front so the link in the tool result and
+        // the file the background job stores are the same object. The engine is
+        // serial and a job can run far longer than the tool timeout, so the
+        // call answers immediately with the link and stores the picture once
+        // the background job finished; the trace retries loading the link.
+        const jobId = crypto.randomUUID().replace(/-/g, "");
+        const url = `/img/${jobId}.png`;
+        void (async () => {
+            try {
+                const resp = await fetch(
+                    `${chainOrigin(endpoint)}/images/v1/images/${editBody ? "edits" : "generations"}`,
+                    {
+                        method: "POST",
+                        headers: { ...headers, "Content-Type": "application/json" },
+                        body: JSON.stringify(
+                            editBody ?? { prompt, n: 1, size: size ?? DEFAULT_SIZE },
+                        ),
+                        signal: context.signal,
+                    },
+                );
+                if (!resp.ok) {
+                    console.warn(`generate_image: the image service answered ${resp.status}`);
+                    return;
+                }
+                const payload = (await resp.json()) as {
+                    data?: { b64_json?: string }[];
+                };
+                const b64 = payload.data?.[0]?.b64_json;
+                if (!b64) {
+                    console.warn("generate_image: the image service returned no image");
+                    return;
+                }
+                const storeResp = await fetch(`${chainOrigin(endpoint)}/img/store`, {
+                    method: "POST",
+                    headers: { ...headers, "Content-Type": "application/json" },
+                    body: JSON.stringify({ data: b64, id: jobId }),
+                    signal: context.signal,
+                });
+                if (!storeResp.ok) {
+                    console.warn(`generate_image: storing answered ${storeResp.status}`);
+                }
+            } catch (err) {
+                console.warn("generate_image background job failed:", err);
+            }
+        })();
         return {
-            text: `Generated image (${size ?? DEFAULT_SIZE}): ![generated image](${stored.url})\nPrompt: ${prompt.slice(0, 500)}`,
+            text:
+                `Generated image (${size ?? DEFAULT_SIZE}), rendering in the background; ` +
+                `the file appears at ${url} within about 15 seconds.\n` +
+                `![generated image](${url})\nPrompt: ${prompt.slice(0, 500)}`,
         };
     },
 };

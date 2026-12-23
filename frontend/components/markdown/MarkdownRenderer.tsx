@@ -1,7 +1,7 @@
 "use client";
 
 import { useTranslations } from "next-intl";
-import { type ComponentProps, memo, useMemo } from "react";
+import { type ComponentProps, memo, useEffect, useMemo, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import rehypeHighlight from "rehype-highlight";
 import rehypeKatex, { type Options as KatexOptions } from "rehype-katex";
@@ -37,13 +37,41 @@ const COMPONENTS = {
  *
  * @param src - Image address
  */
+// The background image job may still be writing the file, so a first miss
+// retries a few times with growing delays before falling back to a link.
+const IMG_RETRY_DELAYS_MS = [5000, 15000, 30000];
+
 function BlockedImage({ src }: { src?: string | Blob }) {
     const t = useTranslations("chat");
     const url = typeof src === "string" ? src : "";
+    const [attempt, setAttempt] = useState(0);
+    const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+    useEffect(
+        () => () => {
+            if (timer.current !== null) clearTimeout(timer.current);
+        },
+        [],
+    );
     // The image store on this origin is ours: generated images from /img/
     // render inline even in untrusted tool results, remote images stay links.
-    if (url.startsWith("/img/")) {
-        return <img src={url} alt="generated image" loading="lazy" />;
+    const inline = url.startsWith("/img/");
+    const exhausted = attempt >= IMG_RETRY_DELAYS_MS.length;
+    if (inline && !exhausted) {
+        return (
+            <img
+                key={attempt}
+                src={url}
+                alt="generated image"
+                loading="lazy"
+                onError={() => {
+                    if (timer.current !== null) return;
+                    timer.current = setTimeout(() => {
+                        timer.current = null;
+                        setAttempt((current) => current + 1);
+                    }, IMG_RETRY_DELAYS_MS[attempt]);
+                }}
+            />
+        );
     }
     return (
         <a href={url} target="_blank" rel="noopener noreferrer">
