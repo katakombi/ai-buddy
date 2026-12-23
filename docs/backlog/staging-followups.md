@@ -255,6 +255,7 @@ mit erneuter Prüfung jedes Features auf Bugs und Sinnhaftigkeit (2026-12-19).
 | 0.1.0-9 | Release-Versionierung 0.1.0 (Tag, Changelog, Doku-Abschlüsse) | offen bis nach Canary-Ende und Betreiberfreigabe |
 | 0.1.0-RC1 | Irreführende Modell-Fehlermeldungen bei ungültiger oder fehlender Konfiguration (RC1-Untersuchung) | **erledigt 2026-12-20**: `modalities.audio` als Boolean, Validator lehnt nicht-Boolean-Werte vor dem Fernschreiben ab, Regressionstests gegen das HyoAI-Schema; Ausrollung Staging und Produktion (semantische Gleichheit nachgewiesen); Upstream-Issue-Entwurf zurückgestellt (8.7) |
 | 0.1.0-BOOT | Boot-Garantie für gpu25 und Flint 2 ohne echten Reboot | **erledigt 2026-12-20**: Boot-Pfade inventarisiert und simuliert (gpu25-Units und Flint-2-Gateways gestoppt und boot-gemäß gestartet, Chain grün); `strata.service` für den Boot deaktiviert (`qwen4-35b.service` trägt 8890); Wireproxy-Cron-Guard auf diphda; Details in `docs/deployment/release-0.1.0-gateway-topology.md` |
+| 0.1.0-LOG | Lückenloses Logging: BeaverNet-Request-Id-Throughput, Statuscodes im Proxy-Log, Log-Dauerhaftigkeit (In-Place-Kürzen, Gateway-Log-Datei) | **offen** — nach dem nächsten Analysetask; Befund und Vorschläge in 8.8 |
 
 ### 8.6 Zurückgestellte Funktionen für Release 0.1.0 (bewusst nicht umgesetzt)
 
@@ -429,3 +430,69 @@ logd von Flint 2. Eine Langzeitaggregation (z. B. ein kleiner Metrics-
 Endpunkt am Adapter oder ein Export nach diphda) ist bewusst nicht
 umgesetzt und bleibt offen; keine öffentliche Statistikseite, keine
 Statistik-Datenbank.
+
+### 8.8 Befund 502/503 und lückenloses Logging (2026-12-23, Fix offen)
+
+Befund der Ursachenforschung zu den HTTP-502/503-Fehlern im produktiven
+Pfad seit 22.12.2026 (BeaverNet routet `ai.kombrink.page/llm/v1` mit
+eigenen Rate-Limits, >100 User):
+
+- **503:** Adapter-KV-Budget-Gate (`adapter/inference_adapter.py:163`,
+  `BUDGET_ERROR_STATUS` → 503): freies KV reicht zur Entscheidungszeit
+  nicht für Prompt plus benötigtes Output-Budget. 160 Fehler seit 22.12.
+  mit Burst-Fenstern 22.12. 20–23 h, 23.12. 0–1 h und 4–7 h; Beispiel
+  23.12. 07:45:35: `prompt~=36657 free~=30247 horizon=105216 running=0
+  eff=0 reason=kv-budget-insufficient` → 503. `free` stammt aus
+  Gewell-`/metrics` (`adapter/kv_budget.py:66-68`); `running=` trat nur
+  als 0/1 auf, Paralleltität ist also nicht die Ursache; Gewell selbst
+  lehnte null Requests ab. Unmittelbare Ursache: `free` < Prompt +
+  Output-Budget; zugrunde liegend: KV-Kapazität 105 216 Tokens (3,2 GB)
+  für Long-Context-Last zu klein, Cache-Belegung schrumpft `free` auch
+  im Idle-Zustand, Gate schlägt sofort fehl statt zu warten.
+- **502:** Gateway-`bad_gateway` (`gateway/main.go:89`, :382) bei
+  Upstream-Fehlern ohne Timeout — beobachtete Fenster sind die
+  Adapter-Neustarts 23.12. 07:55:35 und 08:45:43; zusätzlich Proxy-502/504
+  (`staging/serve-staging.py:913-915, :1050-1063`) bei Tunnel- oder
+  Gateway-Ausfall (Flint-Reboot-Fenster 23.12. 09:34–09:36). 504/429 im
+  verfügbaren Log-Fenster nicht beobachtet.
+- **Scheduler-Umgehung:** die Legacy-Kette `hyoai-proxy` leitet
+  `/chat/completions` direkt an den Adapter (`proxy/hyoai-serve.py:1169`)
+  und umgeht Gateway-Pool und Fair-Share; direkte Adapter-Probes auf
+  10.78.0.10:8886 ebenso; statische Routen haben kein Pool. Das
+  KV-Budget-Gate umgeht die Scheduler-Admission orthogonal: admitted
+  Requests können bei `running=0` sofort 503 bekommen.
+
+Logging-Lücken, die die Beweislage selbst betreffen:
+
+1. Der Proxy loggt nur Zeit, Methode und Pfad (`serve-staging.py:557-562`,
+   R38) — keine Statuscodes, keine Header.
+2. Gateway-Logs liegen nur im logd-Ringpuffer von Flint 2 (~20 min).
+3. Der Watchdog kürzt `server.log` per `tail > tmp && mv`
+   (`watchdog.sh:68-73`): der `mv` tauscht das Inode, der laufende Proxy
+   schreibt in das alte Inode weiter — die sichtbare `server.log` friert
+   beim letzten Kürzen ein (22.12. 20:04); das Live-Log liegt unter
+   `/proc/<pid>/fd/1`.
+4. `X-BeaverNet-Request-Id` wird in keiner Komponente gelesen oder
+   geloggt — ID-Korrelation ist heute unmöglich, nur Zeitstempel.
+
+Vorschläge in Priorität:
+
+1. **P1** `X-BeaverNet-Request-Id` am Proxy durchreichen und im
+   Gateway-Logfeld sowie in der Adapter-Budget-Zeile mitschreiben;
+   Statuscodes im Proxy-Log opt-in ergänzen (R38-Privacy respektieren).
+2. **P2** KV-Kopf für Long-Context: Kapazität/`n_ctx` erhöhen oder
+   Eingriffsobergrenze pro Request; Cache-Trimming für idle Blöcke;
+   Entscheidung, ob das 503-Gate begrenztes Warten bekommt statt
+   sofortigem Fehlschlag (Semantik nach R73).
+3. **P3** Rate-Limit pro Key/IP gegen BeaverNet-Bursts am Gateway.
+4. **P4** Adapter-Neustarts health-/drain-gated ausrollen; keine
+   Blind-Retries für POST im Gateway.
+5. **P5** In-Place-Kürzen ohne Inode-Tausch; Gateway-Log zusätzlich als
+   Datei persistieren.
+6. **P6** Bedeutung von 429/503/504 und das fehlende `Retry-After` für
+   BeaverNet-Betreiber dokumentieren.
+
+Reihenfolge (Betreiber, 2026-12-23): zuerst ein weiterer Analysetask
+(wird noch benannt), dann das lückenlose Logging (P1 + P5), danach
+P2–P4 als Entscheidungen und P6 als Doku. Bis dahin keine Code- oder
+Konfigurationsänderungen an diesem Paket.
