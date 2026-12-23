@@ -31,6 +31,7 @@ import argparse
 import hashlib
 import hmac
 import http.client
+import ipaddress
 import json
 import os
 import re
@@ -1035,6 +1036,21 @@ class Handler(BaseHTTPRequestHandler):
         # client's own x-ai-buddy-* headers were dropped above, so a client
         # can never inject or overwrite the internal identity.
         headers["X-AI-Buddy-Request-ID"] = getattr(self, "_request_id", "-")
+        # R110: the proxy is the trusted edge: it resolves the client IP
+        # (first valid X-Forwarded-For value from the front proxy, else the
+        # direct peer) and passes it as X-Real-IP, the single source the
+        # gateway trusts for client IPs once this hop is trusted.
+        client_ip = ""
+        forwarded = self.headers.get("X-Forwarded-For", "")
+        if forwarded:
+            try:
+                client_ip = str(ipaddress.ip_address(
+                    forwarded.split(",")[0].strip()))
+            except ValueError:
+                client_ip = ""
+        if not client_ip:
+            client_ip = self.client_address[0]
+        headers["X-Real-IP"] = client_ip
 
         gw = None
         try:

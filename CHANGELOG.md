@@ -45,7 +45,9 @@ API-Keys, keine öffentliche Selbstregistrierung.**
   Gesamtlaufzeit nach Request-Abschluss inklusive Streaming-Abbrüchen,
   rotierendes Request-Log mit konfigurierbaren Limits statt destruktiver
   Truncation, UDP-Syslog-Receiver auf gpu25 für das Gateway-Log und
-  korrigierter Monitor-Parser.
+  korrigierter Monitor-Parser; die Client-IP reist als `X-Real-IP` vom
+  Edge, beide Gateway-Configs tragen `trusted_proxies` für die
+  ID-Adoption.
 
 ### Changed
 

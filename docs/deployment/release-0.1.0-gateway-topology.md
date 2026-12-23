@@ -213,6 +213,41 @@ Statusseite erreichbar, `/llm/*` bleibt deaktiviert.
   5/5 (ein `api:fail` stammt aus dem Down-Fenster und war im nächsten
   Zyklus ok). Die Keepalives halten beide Tunnel in beide Richtungen warm.
 
+## Logging und Request-Identitäten (R110, deployed 2026-12-23)
+
+- Die interne Request-ID entsteht am Edge (diphda-Proxy, `uuid4`-hex) und
+  reist als `X-AI-Buddy-Request-ID` zum Gateway; das Gateway adoptiert sie
+  nur vom vertrauenswürdigen Hop (`trusted_proxies` `10.77.0.1/32` in
+  beiden Gateway-Configs), sonst erzeugt es eine frische ID. Client-eigene
+  `x-ai-buddy-*`-Header bleiben verworfen.
+- Der Proxy löst die Client-IP auf (erster gültiger
+  `X-Forwarded-For`-Wert, sonst der direkte Peer) und sendet sie als
+  `X-Real-IP`; das Gateway nutzt sie als einzige Client-IP-Quelle für
+  vertrauerte Absender.
+- Die externe `X-BeaverNet-Request-Id` wird separat validiert (max. 64
+  Zeichen, `[A-Za-z0-9._-]`) und als `beavernet_request_id` in Gateway und
+  Adapter geloggt — nie als interne Identität.
+- Proxy, Gateway und Adapter loggen mit ISO-8601-UTC-Millisekunden; der
+  Proxy schreibt je Request eine Abschlusszeile (Status, Gesamtlaufzeit,
+  `ab=1` bei Streaming-Abbruch), und das Request-Log rotiert
+  writer-verwaltet (`--log-file`, `--log-max-bytes`, `--log-backups`),
+  sodass die Watchdogs nicht mehr truncen.
+- Das Gateway-Log erreicht gpu25 über OpenWrt-Remote-Syslog (UDP 5514 nach
+  10.78.0.10); der Receiver (`~/ai-buddy-syslog/receiver.py`, User-Unit
+  `ai-buddy-syslog-receiver`) persistiert nur Zeilen mit Tag
+  `ai-buddy-gateway` von den erlaubten Absendern 10.78.0.1 und 127.0.0.1
+  in ein rotierendes Archiv.
+- Backups vor dem Rollout: `~/backups/server.log.{prod,staging}.pre-r110-*`
+  auf diphda (inklusive der bisherigen unlinked Live-Streams über
+  `/proc/<pid>/fd/1`), `/root/backups/ai-buddy-gateway.pre-r110-*`,
+  `config*.json.pre-r110-*` und `logread-gateway.pre-r110-*.log` auf
+  Flint 2, `inference_adapter.py.pre-r110-*` auf gpu25 und
+  `prod-monitor.py.pre-r110-*` auf diphda.
+- End-to-End-Nachweis (2026-12-23): dieselbe Request-ID erscheint in der
+  Proxy-Abschlusszeile, im auf gpu25 persistierten Gateway-Log und in der
+  Adapter-Zeile; der Monitor-Parser zählt das neue Format (Sample: 75
+  Requests, 39 4xx).
+
 ## Offene Punkte
 
 - Der Cutover (0.1.0-6) ist am 2026-12-20 ausgeführt (siehe oben);

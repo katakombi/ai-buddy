@@ -1208,6 +1208,44 @@ class R110LoggingTests(ProxyTestBase):
         self.assertTrue(lines)
         self.assertIn(" 200 dur=", lines[0])
 
+    def test_real_ip_forwarded_from_edge(self):
+        port = self.start(MockUpstream(mode="echo"))
+        conn = self.http_conn(port)
+        conn.request("GET", "/llm/v1/models",
+                     headers={"Authorization": "Bearer k1"})
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(self.mock.received[0]["headers"].get("x-real-ip"),
+                         "127.0.0.1")
+
+    def test_real_ip_prefers_valid_forwarded_for(self):
+        port = self.start(MockUpstream(mode="echo"))
+        conn = self.http_conn(port)
+        conn.request("GET", "/llm/v1/models",
+                     headers={"Authorization": "Bearer k1",
+                              "X-Forwarded-For": "203.0.113.7, 198.51.100.1"})
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(self.mock.received[0]["headers"].get("x-real-ip"),
+                         "203.0.113.7")
+
+    def test_real_ip_falls_back_on_invalid_forwarded_for(self):
+        port = self.start(MockUpstream(mode="echo"))
+        conn = self.http_conn(port)
+        conn.request("GET", "/llm/v1/models",
+                     headers={"Authorization": "Bearer k1",
+                              "X-Forwarded-For": "not-an-ip"})
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(self.mock.received[0]["headers"].get("x-real-ip"),
+                         "127.0.0.1")
+
     def test_shed_connection_logged(self):
         port = self.start(MockUpstream(mode="echo"))
         previous = ss.StagingServer.max_connections
