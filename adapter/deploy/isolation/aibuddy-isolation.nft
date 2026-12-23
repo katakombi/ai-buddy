@@ -3,7 +3,7 @@
 #
 # TCP 8886 (inference adapter) and TCP 5092 (Parakeet ASR) on the WireGuard
 # backend address 10.78.0.10 must only be reachable from the gateway hub
-# 10.78.0.1 via the aibuddy-backend interface. Every other network path
+# 10.78.0.1 via the aibuddy_backend interface. Every other network path
 # (physical LAN interface, any other source) is dropped. Loopback is
 # explicitly accepted: local health checks, the production proxy's Parakeet
 # access (127.0.0.1:5092) and administration on gpu25 itself are inherently
@@ -23,9 +23,9 @@ table inet aibuddy_isolation {
 	chain input {
 		type filter hook input priority filter - 10;
 		meta iifname "lo" accept
-		tcp dport 8886 meta iifname != "aibuddy-backend" drop
+		tcp dport 8886 meta iifname != "aibuddy_backend" drop
 		tcp dport 8886 ip saddr != 10.78.0.1 drop
-		tcp dport 5092 meta iifname != "aibuddy-backend" drop
+		tcp dport 5092 meta iifname != "aibuddy_backend" drop
 		tcp dport 5092 ip saddr != 10.78.0.1 drop
 	}
 }

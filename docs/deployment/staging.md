@@ -55,7 +55,7 @@ Produktion `ai.kombrink.page` weiterhin 200.
   die Backend-WireGuard-Adresse `10.78.0.10:8886` (siehe § 9); die frühere
   LAN-Bindung `192.168.0.37:8886` ist aufgelöst, Port im LAN nicht mehr
   erreichbar. Zusätzlich firewall-seitig isoliert (Task 15d.5c, R81): TCP 8886
-  ist nur über `aibuddy-backend` von `10.78.0.1` erreichbar (nft-Tabelle
+  ist nur über `aibuddy_backend` von `10.78.0.1` erreichbar (nft-Tabelle
   `aibuddy_isolation`, System-Unit `aibuddy-isolation.service`, siehe § 9.11)
 
 ### Flint 2 (Router)
@@ -363,7 +363,7 @@ Hinweise: fw3-Zonennamen dürfen höchstens 11 Zeichen haben (`aibuddy`, nicht
 `aibuddy_backend`); die UCI-Sektion darf länger heißen. Es gibt **keine**
 Portfreigabe (Redirect) für 51821 und **kein** Masquerading im Backend-Netz.
 
-**Backend-VM (gpu25, `/etc/wireguard/aibuddy-backend.conf`, 0600 root):**
+**Backend-VM (gpu25, `/etc/wireguard/aibuddy_backend.conf`, 0600 root):**
 
 ```ini
 # AI-Buddy backend WireGuard peer. Hub: Flint 2 (10.78.0.1).
@@ -378,8 +378,8 @@ Endpoint = 192.168.0.76:51821
 AllowedIPs = 10.78.0.1/32
 ```
 
-Aktivierung: `wg-quick up aibuddy-backend` + `systemctl enable
-wg-quick@aibuddy-backend` (Boot-Autostart). Die physische LAN-Adresse und die
+Aktivierung: `wg-quick up aibuddy_backend` + `systemctl enable
+wg-quick@aibuddy_backend` (Boot-Autostart). Die physische LAN-Adresse und die
 Default-Route der VM bleiben unverändert (ens18).
 
 ### 9.4 Firewall- und Vertrauensmodell
@@ -411,7 +411,7 @@ Default-Route der VM bleiben unverändert (ens18).
 
 - **Flint 2:** Interface + Zone + Rules sind UCI-persistent (netifd/fw3
   aktivieren sie beim Boot automatisch, wie alle anderen Interfaces).
-- **gpu25:** `wg-quick@aibuddy-backend` ist als System-Dienst enabled
+- **gpu25:** `wg-quick@aibuddy_backend` ist als System-Dienst enabled
   (multi-user.target).
 - **Adapter (User-Unit):** kann nicht nach der System-Unit `wg-quick@…`
   ordnen; stattdessen wartet eine befristete `ExecStartPre`-Bedingung (max.
@@ -471,7 +471,7 @@ Default-Route der VM bleiben unverändert (ens18).
 ### 9.9 Diagnose und Rollback
 
 **Diagnose:**
-- `wg show aibuddy_backend` (Flint 2) / `sudo wg show aibuddy-backend` (gpu25):
+- `wg show aibuddy_backend` (Flint 2) / `sudo wg show aibuddy_backend` (gpu25):
   `latest handshake` muss frisch sein, `transfer` muss steigen.
 - Ping: Hub→Peer und Peer→Hub (ICMP ist für die Zone freigegeben).
 - Adapter: `journalctl --user -u ai-buddy-adapter.service` (Start-Weigerung bei
@@ -534,7 +534,7 @@ Gateway-Secret und die Quell-IP-Prüfung bleiben weiterhin wirksam).
   Hook `input` mit Priorität `filter - 10`, drei Regeln:
   1. `iifname "lo" accept` — lokale Health-Checks und Administration auf
      gpu25 bleiben möglich (Loopback ist inhärent vertrauenswürdig);
-  2. `tcp dport 8886 iifname != "aibuddy-backend" drop` — Pakete auf 8886,
+  2. `tcp dport 8886 iifname != "aibuddy_backend" drop` — Pakete auf 8886,
      die über ein anderes Interface (z. B. ens18) eintreffen, werden verworfen;
   3. `tcp dport 8886 ip saddr != 10.78.0.1 drop` — über das Backend-Interface
      ist nur das Gateway-Hub erlaubt.
@@ -558,7 +558,7 @@ Gateway-Secret und die Quell-IP-Prüfung bleiben weiterhin wirksam).
 
 **Zugriffsschutz-Tests (2026-12-14):**
 
-- Gateway-Pfad (Flint 2 → 10.78.0.10:8886 über `aibuddy-backend`): gültiges
+- Gateway-Pfad (Flint 2 → 10.78.0.10:8886 über `aibuddy_backend`): gültiges
   Secret → 200; ohne Header → 401 `gateway secret missing`; falsches Secret →
   401 — die Prüfungen auf Applikationsebene sind unverändert.
 - Öffentliche Kette (diphda → ai-dev.kombrink.page): ohne Key → 401, mit Key
@@ -710,7 +710,7 @@ versioniert:
 - `aibuddy-isolation.nft` — Ruleset (Regeln inhaltsgleich zum Live-Stand):
   Tabelle `inet aibuddy_isolation`, Chain `input` (Priorität `filter - 10`,
   Policy `accept`), Loopback-Akzept als erste Regel, danach je zwei Drop-
-  Regeln für TCP 8886 und 5092 (alles außer `aibuddy-backend` von `10.78.0.1`
+  Regeln für TCP 8886 und 5092 (alles außer `aibuddy_backend` von `10.78.0.1`
   wird verworfen). Die Regeln sind inet-Familie, damit IPv6-Pfade zu den
   geschützten Ports ebenfalls verworfen werden.
 - `aibuddy-isolation-apply` — gehärtetes Apply-Skript (siehe 12.2).
@@ -755,7 +755,7 @@ ein Lifecycle-Signal, kein nachträglicher Beweis für einen aktiven Ruleset.
 
 Das `ExecStartPre`-Gate der Adapter-Unit verwendete einen Substring-Grep
 (`grep -q "10.78.0.10/24"`); seit diesem Task nutzt es den exakten awk-
-Feldvergleich (`ip -4 -o addr show dev aibuddy-backend | awk '$4 ==
+Feldvergleich (`ip -4 -o addr show dev aibuddy_backend | awk '$4 ==
 "10.78.0.10/24" { found=1 } END { exit !found }'`). Pre-Fix-Beweis: das
 alte Gate ließ `110.78.0.10/24` als Substring-Fehlalarm durch, das neue
 Gate verweigert es. Die begrenzte 30-s-Wartezeit, die Marker-Prüfung und

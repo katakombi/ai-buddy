@@ -133,9 +133,12 @@ Statusseite erreichbar, `/llm/*` bleibt deaktiviert.
 
 ### Boot-Pfad gpu25
 
-- `wg-quick@aibuddy-backend.service` ist enabled; die Konfiguration liegt
-  in `/etc/wireguard/aibuddy-backend.conf` (0600 root:root); der Link
-  `aibuddy-backend` trägt 10.78.0.10/24.
+- `wg-quick@aibuddy_backend.service` ist enabled; die Konfiguration liegt
+  in `/etc/wireguard/aibuddy_backend.conf` (0600 root:root); der Link
+  `aibuddy_backend` trägt 10.78.0.10/24. Am 2026-12-23 auf den Unterstrich
+  vereinheitlicht (vorher `aibuddy-backend` auf gpu25, `aibuddy_backend`
+  auf Flint 2): beide Seiten und die nft-Regeln nutzen jetzt denselben
+  Namen.
 - `aibuddy-isolation.service` (System, enabled) installiert die nft-Regeln
   und legt `/run/aibuddy-isolation.active` an, bevor `user@1000.service`
   startet; das `ExecStartPre` des Adapter wartet auf Adresse und Marker
@@ -199,7 +202,7 @@ Statusseite erreichbar, `/llm/*` bleibt deaktiviert.
   aktualisierte Flints Endpoint; die Chain erholte sich danach von selbst,
   der öffentliche Endpunkt antwortete 200.
 - Dauerhafte Lösung (Betreiberfreigabe 2026-12-23): `PersistentKeepalive = 25`
-  im `[Peer]` von `/etc/wireguard/aibuddy-backend.conf` auf gpu25, angewendet
+  im `[Peer]` von `/etc/wireguard/aibuddy_backend.conf` auf gpu25, angewendet
   per `wg syncconf` ohne Downtime. Danach sendet gpu25 alle 25 s Pakete,
   der Endpoint kann nie wieder altern und die Session bleibt warm. Die
   Config und ihr Apply brauchen root auf gpu25 (Datei 0600 root, Verzeichnis

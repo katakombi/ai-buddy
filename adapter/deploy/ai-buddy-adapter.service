@@ -58,13 +58,13 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=%h/ai-buddy-staging/app
 # R52/R81 start gate: the user unit cannot order after the system-level
-# wg-quick@aibuddy-backend unit nor after aibuddy-isolation.service, so wait
+# wg-quick@aibuddy_backend unit nor after aibuddy-isolation.service, so wait
 # (bounded, 30 s) for the exact WireGuard backend address 10.78.0.10/24 AND
 # for the isolation-rules marker. If either never appears the pre-start fails
 # and the adapter does NOT start (no unencrypted fallback, no unprotected
 # start); Restart=always retries until both are present. The address check is
 # an exact awk field comparison (task 15f.1, R85), not a substring grep.
-ExecStartPre=/bin/sh -c 'for i in $(seq 1 30); do ip -4 -o addr show dev aibuddy-backend 2>/dev/null | awk '"'"'$4 == "10.78.0.10/24" { found=1 } END { exit !found }'"'"' && [ -e /run/aibuddy-isolation.active ] && exit 0; sleep 1; done; echo "WireGuard backend 10.78.0.10/24 or isolation marker /run/aibuddy-isolation.active not ready after 30s - refusing to start" >&2; exit 1'
+ExecStartPre=/bin/sh -c 'for i in $(seq 1 30); do ip -4 -o addr show dev aibuddy_backend 2>/dev/null | awk '"'"'$4 == "10.78.0.10/24" { found=1 } END { exit !found }'"'"' && [ -e /run/aibuddy-isolation.active ] && exit 0; sleep 1; done; echo "WireGuard backend 10.78.0.10/24 or isolation marker /run/aibuddy-isolation.active not ready after 30s - refusing to start" >&2; exit 1'
 ExecStart=/usr/bin/python3 %h/ai-buddy-staging/app/inference_adapter.py --listen-host 10.78.0.10 --listen-port 8886 --upstream-host 127.0.0.1 --upstream-port 8889 --trusted-gateway 10.78.0.1 --gateway-secret-file %h/ai-buddy-staging/config/gateway-auth.txt --required-privilege service.llm --max-connections 8 --max-tokens 4096 --budget-mode cap --budget-ceiling -1 --budget-margin 1024 --budget-fallback 4096
 Restart=always
 RestartSec=5

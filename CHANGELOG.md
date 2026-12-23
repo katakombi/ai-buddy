@@ -40,6 +40,9 @@ API-Keys, keine öffentliche Selbstregistrierung.**
 
 ### Changed
 
+- Der WireGuard-Backbone-Interface-Name ist auf gpu25 von
+  `aibuddy-backend` auf `aibuddy_backend` vereinheitlicht (wie auf
+  Flint 2); nft-Regeln, Start-Gate und Doku folgen demselben Namen.
 - `scripts/config-deploy.py`: Produktionsziel ist jetzt
   `diphda:~/ai-buddy-prod/hyoai-config.json`; die Basis-Config trägt die
   gemeinsamen Werte (`mcp: null`, `modalities.audio: off`, `seedVersion: 4`,

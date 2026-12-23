@@ -16,7 +16,7 @@ instances live at `/etc/aibuddy-isolation.nft`,
   global rules touched).
 - `meta iifname "lo" accept` first: loopback stays trusted (local health
   checks, the production proxy's Parakeet access on 127.0.0.1:5092).
-- TCP 8886 and TCP 5092: dropped unless they arrive over `aibuddy-backend`
+- TCP 8886 and TCP 5092: dropped unless they arrive over `aibuddy_backend`
   from the gateway hub `10.78.0.1`. The interface rules are inet-family, so
   IPv6 paths to the protected ports are dropped as well (the backend
   interface is IPv4-only).

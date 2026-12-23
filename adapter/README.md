@@ -701,7 +701,7 @@ TCP 8886 ist auf gpu25 zusätzlich firewall-seitig isoliert (Defense in
 Depth): die nftables-Tabelle `aibuddy_isolation` (System-Unit
 `aibuddy-isolation.service`, persistente Boot-Aktivierung) lässt Requests
 auf den Adapter nur über das Backend-WireGuard-Interface
-`aibuddy-backend` von der Gateway-Adresse `10.78.0.1` zu; Loopback bleibt
+`aibuddy_backend` von der Gateway-Adresse `10.78.0.1` zu; Loopback bleibt
 für lokale Health-Checks erlaubt. Das `ExecStartPre`-Gate der Adapter-Unit
 wartet zuzüglich auf den Isolation-Marker `/run/aibuddy-isolation.active`
 (exakter `10.78.0.10/24`-Vergleich, R82): fehlt der Marker, startet der
