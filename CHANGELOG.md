@@ -80,6 +80,12 @@ API-Keys, keine öffentliche Selbstregistrierung.**
 
 ### Fixed
 
+- KV-Budget-Gate zählt verdrängbare Idle-Cache-Blöcke
+  (`gewell:kv_cache_reclaimable_bytes`, R100) in die Budgetbasis, begrenzt
+  auf die physikalische Kapazität in Tokens; fehlende oder ungültige Metriken
+  behalten die alte Basis (rückwärtskompatibel). Die Logzeile führt alte
+  (`free~=`) und neue (`base~=`) Basis sichtbar. Staging verifiziert
+  2026-12-23; Produktionsrollout offen bis zur Freigabe.
 - Config-Schema-Konflikt: `modalities.audio` wurde als String `"off"`
   ausgeliefert, das HyoAI-Schema erwartet jedoch ein Boolean. Das fehlerhafte
   Feld ließ die gesamte Konfigurationsnormalisierung scheitern, leerte die

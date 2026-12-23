@@ -496,3 +496,13 @@ Reihenfolge (Betreiber, 2026-12-23): zuerst ein weiterer Analysetask
 (wird noch benannt), dann das lückenlose Logging (P1 + P5), danach
 P2–P4 als Entscheidungen und P6 als Doku. Bis dahin keine Code- oder
 Konfigurationsänderungen an diesem Paket.
+
+Umsetzung P2-Verfeinerung (R100, 2026-12-23): die Budgetbasis in
+`adapter/kv_budget.py` ist jetzt `free + reclaimable`, begrenzt auf die
+physikalische Kapazität in Tokens; fehlende oder ungültige Metriken
+bleiben 0 und damit rückwärtskompatibel; Margins, Divisor
+(`running + 1`) und HTTP-Semantik (400/503) unverändert; die Logzeile
+zeigt `free~=`, `reclaim~=` und `base~=`. Neun Regressionstests
+(Idle-Cache, Paralleltität, gleiche Momentaufnahme, fehlende/ungültige
+Metriken, Clamp, Logzeile) grün (88 Tests); Staging deployed und verifiziert 2026-12-23 (Budgetzeile mit neuer
+Basis, keine 503); Produktionsrollout erst nach Betreiberfreigabe.

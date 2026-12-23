@@ -16,10 +16,15 @@ Responsibilities are separated so each piece is independently testable:
 The budget formula per request (derived from the ZKRD fork's heuristics,
 measured 2026-12-04, corrected for review findings R61-R66):
 
-    share = free_tokens // (running + 1)      conservative fair share (R63)
+    base  = free_tokens + reclaimable_tokens  R100: evictable idle cache
+    base  = min(base, capacity_tokens)        clamped when capacity known
+    share = base // (running + 1)             conservative fair share (R63)
     room  = min(horizon, share)               horizon only when known
     cap   = room - prompt_tokens - margin
     cap   = min(cap, ceiling)                 only when ceiling > 0
+
+A missing or unreadable reclaimable metric stays 0, so the base then equals
+the old free base (backward compatible).
 
 ``preferred_min`` (4096 by default) is diagnostic only: it is reported in the
 decision but never enforced (R62). When no positive budget remains,
@@ -66,16 +71,19 @@ GLOBAL_PAGE_TOKENS = 256
 METRIC_CAPACITY = "gewell:kv_cache_capacity_bytes"
 METRIC_FREE = "gewell:kv_cache_free_bytes"
 METRIC_USED = "gewell:kv_cache_used_bytes"
+METRIC_RECLAIMABLE = "gewell:kv_cache_reclaimable_bytes"
 METRIC_BUDGET = "gewell:kv_budget_bytes"
 METRIC_RUNNING = "vllm:num_requests_running"
 
 # Pool metrics carry a tier label; only the gpu tier is the pool a request
 # competes for. budget_bytes and running are unlabelled gauges.
-GPU_TIER_METRICS = frozenset({METRIC_CAPACITY, METRIC_FREE, METRIC_USED})
+GPU_TIER_METRICS = frozenset({METRIC_CAPACITY, METRIC_FREE, METRIC_USED,
+                              METRIC_RECLAIMABLE})
 GPU_TIER_MARKER = 'tier="gpu"'
 _POOL_KEYS = {METRIC_CAPACITY: "capacity_bytes",
               METRIC_FREE: "free_bytes",
-              METRIC_USED: "used_bytes"}
+              METRIC_USED: "used_bytes",
+              METRIC_RECLAIMABLE: "reclaimable_bytes"}
 _PLAIN_KEYS = {METRIC_BUDGET: "budget_bytes",
                METRIC_RUNNING: "running"}
 
@@ -167,6 +175,7 @@ class KvSnapshot:
     capacity_bytes: float = 0.0
     free_bytes: float = 0.0
     used_bytes: float = 0.0
+    reclaimable_bytes: float = 0.0
     budget_bytes: float = 0.0
     running: int = 0
     metrics_present: bool = False
@@ -180,6 +189,18 @@ class KvSnapshot:
     @property
     def free_tokens(self):
         return int(self.free_bytes // GLOBAL_BYTES_PER_TOKEN)
+
+    @property
+    def reclaimable_tokens(self):
+        """Evictable idle cache blocks in tokens (R100); 0 when unreadable."""
+        return int(self.reclaimable_bytes // GLOBAL_BYTES_PER_TOKEN)
+
+    @property
+    def capacity_tokens(self):
+        """Physical pool size in tokens; 0 when the capacity is unknown."""
+        if not self.capacity_bytes or self.capacity_bytes <= 0:
+            return 0
+        return int(self.capacity_bytes // GLOBAL_BYTES_PER_TOKEN)
 
     def age(self, now=None):
         return (time.monotonic() if now is None else now) - self.taken_at
@@ -262,6 +283,7 @@ class CapacityCache:
                         capacity_bytes=got.get("capacity_bytes", 0.0),
                         free_bytes=got.get("free_bytes", 0.0),
                         used_bytes=got.get("used_bytes", 0.0),
+                        reclaimable_bytes=got.get("reclaimable_bytes", 0.0),
                         budget_bytes=got.get("budget_bytes", 0.0),
                         running=int(got.get("running", 0) or 0),
                         metrics_present=True,
@@ -422,6 +444,8 @@ class BudgetDecision:
     requested: str = "missing"
     prompt_tokens: int = 0
     free_tokens: int = -1      # -1 when metrics are unavailable
+    reclaimable_tokens: int = 0
+    base_tokens: int = -1      # old (free) and new (free+reclaimable) base
     horizon: int = 0
     running: int = 0
     snapshot_age: float = -1.0
@@ -432,12 +456,13 @@ class BudgetDecision:
 
     def log_fields(self):
         """Compact, content-free key=value string for the request log."""
-        return ("mode=%s action=%s requested=%s prompt~=%d free~=%d horizon=%d "
-                "running=%d age=%.1fs eff=%d reason=%s below_preferred=%s"
+        return ("mode=%s action=%s requested=%s prompt~=%d free~=%d "
+                "reclaim~=%d base~=%d horizon=%d running=%d age=%.1fs "
+                "eff=%d reason=%s below_preferred=%s"
                 % (self.mode, self.action, self.requested, self.prompt_tokens,
-                   self.free_tokens, self.horizon, self.running,
-                   self.snapshot_age, self.effective, self.reason,
-                   self.below_preferred))
+                   self.free_tokens, self.reclaimable_tokens, self.base_tokens,
+                   self.horizon, self.running, self.snapshot_age,
+                   self.effective, self.reason, self.below_preferred))
 
 
 def _decision(mode, action, reason, effective=0, **fields):
@@ -541,7 +566,8 @@ def decide_budget(body, mode, ceiling=-1, margin=1024, fallback=4096,
     if snapshot is None or not snapshot.metrics_present:
         horizon = known_horizon if known_horizon and known_horizon > 0 else 0
         common = dict(base, requested=_sanitize_requested(raw),
-                      prompt_tokens=prompt, free_tokens=-1, horizon=horizon,
+                      prompt_tokens=prompt, free_tokens=-1,
+                      reclaimable_tokens=0, base_tokens=-1, horizon=horizon,
                       running=0, snapshot_age=-1.0)
         if horizon:
             # R67: with a known context limit the fallback budget may not
@@ -585,14 +611,27 @@ def decide_budget(body, mode, ceiling=-1, margin=1024, fallback=4096,
         # larger context than /props reports
         horizon = known_horizon
     free_tokens = snapshot.free_tokens
+    reclaimable_tokens = snapshot.reclaimable_tokens
+    # R100: idle (reclaimable) cache blocks are evicted on demand by the
+    # engine (allocate_gpu_releasing_idle), so the budget base is the free
+    # pool plus the reclaimable pool. A missing metric stays 0 and keeps the
+    # old base; the base is clamped to the physical capacity in tokens when
+    # the capacity is known, so contradictory readings cannot inflate it.
+    base_tokens = free_tokens + reclaimable_tokens
+    capacity_tokens = snapshot.capacity_tokens
+    if capacity_tokens:
+        base_tokens = min(base_tokens, capacity_tokens)
     common = dict(base, requested=_sanitize_requested(raw),
                   prompt_tokens=prompt, free_tokens=free_tokens,
+                  reclaimable_tokens=reclaimable_tokens,
+                  base_tokens=base_tokens,
                   horizon=horizon, running=snapshot.running,
                   snapshot_age=snapshot.age())
 
-    if free_tokens <= 0:
-        # R61: the pool is genuinely exhausted. Never fall back to the full
-        # horizon and never treat this as missing metrics.
+    if base_tokens <= 0:
+        # R61: the pool is genuinely exhausted (nothing free and nothing
+        # reclaimable). Never fall back to the full horizon and never treat
+        # this as missing metrics.
         # R76: the permanent-shortage test is identical to the fallback's
         # (prompt + margin >= horizon), so the 400-vs-503 classification
         # never depends on whether live metrics happen to be available.
@@ -605,7 +644,8 @@ def decide_budget(body, mode, ceiling=-1, margin=1024, fallback=4096,
     # purpose; it is a bounded estimate, not an atomic reservation. The
     # remaining race (concurrent arrivals sharing one running=0 snapshot) is
     # mitigated by the short cache TTL, single-flight and the retry ladder.
-    share = free_tokens // max(1, snapshot.running + 1)
+    # R100: the share is computed over the reclaimable-aware base.
+    share = base_tokens // max(1, snapshot.running + 1)
     if share <= 0:
         return body, _decision(**common, action="error", reason="kv-pool-exhausted")
     room = min(horizon, share) if horizon else share

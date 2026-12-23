@@ -838,5 +838,156 @@ class R76ClassificationTests(unittest.TestCase):
         self.assertEqual(decision.reason, "kv-budget-insufficient")
 
 
+class R100ReclaimableBaseTests(unittest.TestCase):
+    """Reclaimable-aware budget base (R100, task 0.1.0-KVRECLAIM)."""
+
+    MARGIN = 1024
+    PROMPT = 12   # one message "Hi": 2 chars / 4 + 12 framing tokens
+
+    def snap(self, free_tokens, reclaim_tokens=0,
+             capacity_bytes=CAPACITY_BYTES, running=0):
+        return kb.KvSnapshot(
+            capacity_bytes=capacity_bytes,
+            free_bytes=free_tokens * kb.GLOBAL_BYTES_PER_TOKEN,
+            used_bytes=0.0,
+            reclaimable_bytes=reclaim_tokens * kb.GLOBAL_BYTES_PER_TOKEN,
+            budget_bytes=0.0, running=running, metrics_present=True,
+            taken_at=time.monotonic())
+
+    def test_idle_cache_blocks_make_room_again(self):
+        # free alone is too tight for the prompt, the idle cache covers it
+        snap = self.snap(30247, 75000)
+        body, decision = kb.decide_budget(make_body(), "fill",
+                                          margin=self.MARGIN,
+                                          snapshot=snap,
+                                          known_horizon=HORIZON_TOKENS)
+        self.assertEqual(decision.action, "filled")
+        self.assertEqual(decision.reason, "dynamic-filled")
+        self.assertEqual(decision.effective,
+                         HORIZON_TOKENS - self.PROMPT - self.MARGIN)
+        self.assertEqual(sent_cap(body, decision), decision.effective)
+        self.assertEqual(decision.free_tokens, 30247)
+        self.assertEqual(decision.reclaimable_tokens, 75000)
+        self.assertEqual(decision.base_tokens, 105247)
+
+    def test_parallel_requests_still_share_the_base(self):
+        snap = self.snap(30247, 75000, running=1)
+        body, decision = kb.decide_budget(make_body(), "fill",
+                                          margin=self.MARGIN,
+                                          snapshot=snap,
+                                          known_horizon=HORIZON_TOKENS)
+        self.assertEqual(decision.effective,
+                         (105247 // 2) - self.PROMPT - self.MARGIN)
+        snap2 = self.snap(30247, 75000, running=2)
+        _, decision2 = kb.decide_budget(make_body(), "fill",
+                                        margin=self.MARGIN,
+                                        snapshot=snap2,
+                                        known_horizon=HORIZON_TOKENS)
+        self.assertEqual(decision2.effective,
+                         (105247 // 3) - self.PROMPT - self.MARGIN)
+
+    def test_concurrent_decisions_on_one_snapshot(self):
+        # two decisions reading the same snapshot do not reserve each other
+        snap = self.snap(30247, 75000, running=1)
+        first, _ = kb.decide_budget(make_body(), "fill", margin=self.MARGIN,
+                                    snapshot=snap,
+                                    known_horizon=HORIZON_TOKENS)
+        second, decision = kb.decide_budget(make_body(), "fill",
+                                            margin=self.MARGIN,
+                                            snapshot=snap,
+                                            known_horizon=HORIZON_TOKENS)
+        self.assertEqual(sent_cap(first, _), sent_cap(second, decision))
+        self.assertEqual(decision.effective,
+                         (105247 // 2) - self.PROMPT - self.MARGIN)
+
+    def test_missing_metric_keeps_the_old_base(self):
+        text = "\n".join([
+            'gewell:kv_cache_capacity_bytes{tier="gpu"} %d' % CAPACITY_BYTES,
+            'gewell:kv_cache_free_bytes{tier="gpu"} %d'
+            % (1000 * kb.GLOBAL_BYTES_PER_TOKEN),
+        ])
+        got = kb.parse_metrics(text)
+        self.assertNotIn("reclaimable_bytes", got)
+        snap = self.snap(1000)
+        _, decision = kb.decide_budget(make_body(), "fill",
+                                       margin=self.MARGIN, snapshot=snap,
+                                       known_horizon=HORIZON_TOKENS)
+        self.assertEqual(decision.action, "error")
+        self.assertEqual(decision.reason, "kv-budget-insufficient")
+        self.assertEqual(decision.reclaimable_tokens, 0)
+        self.assertEqual(decision.base_tokens, 1000)
+        # the same request succeeds once the idle cache is counted
+        snap_r = self.snap(1000, 75000)
+        _, decision_r = kb.decide_budget(make_body(), "fill",
+                                         margin=self.MARGIN, snapshot=snap_r,
+                                         known_horizon=HORIZON_TOKENS)
+        self.assertEqual(decision_r.action, "filled")
+
+    def test_invalid_reclaimable_metric_is_ignored(self):
+        text = "\n".join([
+            'gewell:kv_cache_capacity_bytes{tier="gpu"} %d' % CAPACITY_BYTES,
+            'gewell:kv_cache_free_bytes{tier="gpu"} %d'
+            % (1000 * kb.GLOBAL_BYTES_PER_TOKEN),
+            'gewell:kv_cache_reclaimable_bytes{tier="gpu"} -5',
+            'gewell:kv_cache_reclaimable_bytes{tier="gpu"} nan',
+            'gewell:kv_cache_reclaimable_bytes{tier="gpu"} inf',
+        ])
+        got = kb.parse_metrics(text)
+        self.assertNotIn("reclaimable_bytes", got)
+        self.assertEqual(kb.KvSnapshot().reclaimable_tokens, 0)
+
+    def test_base_is_clamped_to_the_physical_capacity(self):
+        capacity = 4096 * kb.GLOBAL_BYTES_PER_TOKEN
+        snap = self.snap(3000, 2000, capacity_bytes=capacity)
+        self.assertEqual(snap.capacity_tokens, 4096)
+        _, decision = kb.decide_budget(make_body(), "fill",
+                                       margin=self.MARGIN, snapshot=snap,
+                                       known_horizon=0)
+        self.assertEqual(decision.base_tokens, 4096)
+        self.assertEqual(decision.effective, 4096 - self.PROMPT - self.MARGIN)
+
+    def test_exhaustion_needs_free_and_reclaimable_to_be_zero(self):
+        _, decision = kb.decide_budget(make_body(), "fill",
+                                       margin=self.MARGIN,
+                                       snapshot=self.snap(0, 0),
+                                       known_horizon=HORIZON_TOKENS)
+        self.assertEqual(decision.action, "error")
+        self.assertEqual(decision.reason, "kv-pool-exhausted")
+        _, decision_r = kb.decide_budget(make_body(), "fill",
+                                         margin=self.MARGIN,
+                                         snapshot=self.snap(0, 75000),
+                                         known_horizon=HORIZON_TOKENS)
+        self.assertEqual(decision_r.action, "filled")
+
+    def test_log_line_carries_old_and_new_base(self):
+        _, decision = kb.decide_budget(make_body(), "fill",
+                                       margin=self.MARGIN,
+                                       snapshot=self.snap(30247, 75000),
+                                       known_horizon=HORIZON_TOKENS)
+        fields = decision.log_fields()
+        self.assertIn("free~=30247", fields)
+        self.assertIn("reclaim~=75000", fields)
+        self.assertIn("base~=105247", fields)
+        _, fallback = kb.decide_budget(make_body(), "fill",
+                                       margin=self.MARGIN, snapshot=None,
+                                       known_horizon=HORIZON_TOKENS)
+        self.assertIn("reclaim~=0", fallback.log_fields())
+        self.assertIn("base~=-1", fallback.log_fields())
+
+    def test_cache_stores_reclaimable_from_the_exposition(self):
+        text = "\n".join([
+            'gewell:kv_cache_capacity_bytes{tier="gpu"} %d' % CAPACITY_BYTES,
+            'gewell:kv_cache_free_bytes{tier="gpu"} %d'
+            % (30247 * kb.GLOBAL_BYTES_PER_TOKEN),
+            'gewell:kv_cache_reclaimable_bytes{tier="gpu"} %d'
+            % (75000 * kb.GLOBAL_BYTES_PER_TOKEN),
+            'gewell:kv_cache_reclaimable_bytes{tier="cpu"} 99999999999',
+        ])
+        cache = kb.CapacityCache(fetcher=lambda: text)
+        snap = cache.snapshot()
+        self.assertEqual(snap.reclaimable_tokens, 75000)
+        self.assertEqual(snap.free_tokens, 30247)
+
+
 if __name__ == "__main__":
     unittest.main()
