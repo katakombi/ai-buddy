@@ -4,6 +4,17 @@ Alle relevanten Änderungen an AI-Buddy. Format angelehnt an
 [Keep a Changelog](https://keepachangelog.com/de/1.1.0/), die Versionierung
 orientiert sich an [SemVer](https://semver.org/lang/de/).
 
+## [Unreleased]
+
+### Added
+
+- Bildgenerierung als Toolcall (IMG-02): Teveration 2 als CPU-Bild-Engine auf
+  gpu25 (User-Unit `teveration-serve`, 6 Threads), Gateway-Route `/images` in
+  beiden Configs, persistente `/img`-Ablage mit Retention auf diphda und
+  Frontend-Tool `generate_image` als asynchrones Hintergrund-Job mit
+  nachladendem Inline-Link; löst die zurückgestellte FLUX-Bildgenerierung ab,
+  die Alt-Chain bleibt Rollback-Pfad.
+
 ## [0.1.0] - 2026-12-20
 
 Erster offizieller Release nach der Produktionsmigration auf die neue

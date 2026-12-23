@@ -248,6 +248,55 @@ Statusseite erreichbar, `/llm/*` bleibt deaktiviert.
   Adapter-Zeile; der Monitor-Parser zählt das neue Format (Sample: 75
   Requests, 39 4xx).
 
+## Bildgenerierung über Teveration (IMG-02, live 2026-12-23)
+
+Kette: Frontend-Tool `generate_image` (statischer Provider
+`frontend/lib/tools/image.ts`) → Diphda-Proxy-Weiterleitung `/images`
+(`staging/serve-staging.py`) → Gateway-Route `/images` in beiden Gateway-
+Configs (`strip_prefix`, Upstream `http://10.78.0.10:8188`,
+`required_privilege service.llm`, `max_body_bytes 16777216`,
+`response_header_timeout_seconds 180`) → Teveration-2-Serve-User-Unit auf
+gpu25 (`~/.config/systemd/user/teveration-serve.service`, `--cpu --threads 6`,
+Bind 10.78.0.10:8188, `Restart=always`, `Nice=10`).
+
+Asynchrones Job-Design: Der Tool-Call antwortet sofort mit einem
+clientseitig erzeugten Job-Id-Link; das Hintergrund-Job erzeugt das Bild
+(oder einen Edit über den JSON-Body `{image, task, prompt}`) und legt das
+PNG unter derselben Id über `POST /img/store` ab. Das Inline-Bild im Trace
+lädt mit Retries nach (5/15/30 s) und fällt sonst auf einen Link zurück.
+Grund: Teveration ist eine serielle CPU-Engine; eine Einzel-Erzeugung dauert
+bei Idle rund 14 s, unter parallelen Modell-Schritten aber bis zu 80 s —
+länger als das Frontend-Tool-Limit (60 s). Ein synchroner Call erzeugte
+Timeout-Fehler und Modell-Retries (zwei Tool-Calls pro Anfrage).
+
+Bild-Persistenz: `POST /img/store` ist Key-gated (derselbe KeyStore wie
+`/_status`), nimmt base64-PNG oder Data-URLs an, schreibt atomar und hält
+Retention (500 Dateien, 200 MiB, älteste zuerst); `GET /img/<id>.png` ist
+öffentlich und nicht ratsbar (32 Hex), Cache-Header immutable. Der Store
+akzeptiert eine optionale Client-Id, damit Link und Datei dieselbe Name
+tragen.
+
+Key-Stores: Die Proxy-Stores sind jetzt Supersets der jeweiligen Gateway-
+Key-Sets (Staging +10 Keys, Produktion +`monitor`), weil `/img/store` über
+den Proxy-KeyStore gated ist — Sitzungen mit Keys, die nur im Gateway-Store
+liegen, würden sonst beim Storen mit 401 scheitern. Backups:
+`keys.json.pre-img02sync-*` auf diphda.
+
+Isolation: Die beiden `tcp dport 8188`-Regeln liegen im Repo
+(`aibuddy-isolation.nft` plus Signatur-Liste in `aibuddy-isolation-apply`);
+ihre Installation auf gpu25 ist ein Operator-Schritt (sudo install plus
+Restart von `aibuddy-isolation.service`). Bis dahin ist 8188 im gesamten
+Netz erreichbar, denn die Tabelle hat kein default-deny.
+
+Rollback-Pfade: Code über den Git-Stand vor `8f362c2`, Frontend über
+`hyoai.pre-img02-*`, Gateway-Configs über `config*.json.pre-img02-*`; die
+Proxy-Scrippte auf diphda wird per Git-Wiederherstellung zurückgeholt.
+
+Verifikation (2026-12-23): Ende-zu-Ende auf Staging und Produktion
+(Tool-Call, Freigabe, Inline-Bild 512×512 im Trace, Link 200), Edits über
+die JSON-API 200, `/images` mit 401 ohne und 200 mit Key auf beiden Ketten,
+Monitor 5/5.
+
 ## Offene Punkte
 
 - Der Cutover (0.1.0-6) ist am 2026-12-20 ausgeführt (siehe oben);

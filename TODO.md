@@ -82,15 +82,15 @@ Verifizierte Fakten (2026-12-23, siehe
 
 ### 5. Produktion (erst nach Befund und Freigabe)
 
-- [ ] 5a. Befund mit Staging-Ergebnissen; Freigabe für die geteilten
+- [x] 5a. Befund mit Staging-Ergebnissen; Freigabe für die geteilten
   Schritte: beide Proxys neu starten (2. war geteilt), Frontend nach
   Produktion, Produktions-Gateway-Config plus Restart.
-- [ ] 5b. Produktions-Verifikation: Toolcall über
+- [x] 5b. Produktions-Verifikation: Toolcall über
   `https://ai.kombrink.page`, Bild-Link 200, Monitor 5/5, keine 5xx-Welle.
 
 ### 6. Doku und Abschluss
 
-- [ ] 6a. Kapitel in `docs/deployment/release-0.1.0-gateway-topology.md`
+- [x] 6a. Kapitel in `docs/deployment/release-0.1.0-gateway-topology.md`
   (Route, /img-Persistenz, Unit, Isolation), Backlog-Zeile und CHANGELOG;
   TODO-Checkboxen; Commit und Push ausschließlich nach develop; deutscher
   Abschlussbericht.

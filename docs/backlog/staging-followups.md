@@ -256,6 +256,7 @@ mit erneuter Prüfung jedes Features auf Bugs und Sinnhaftigkeit (2026-12-19).
 | 0.1.0-RC1 | Irreführende Modell-Fehlermeldungen bei ungültiger oder fehlender Konfiguration (RC1-Untersuchung) | **erledigt 2026-12-20**: `modalities.audio` als Boolean, Validator lehnt nicht-Boolean-Werte vor dem Fernschreiben ab, Regressionstests gegen das HyoAI-Schema; Ausrollung Staging und Produktion (semantische Gleichheit nachgewiesen); Upstream-Issue-Entwurf zurückgestellt (8.7) |
 | 0.1.0-BOOT | Boot-Garantie für gpu25 und Flint 2 ohne echten Reboot | **erledigt 2026-12-20**: Boot-Pfade inventarisiert und simuliert (gpu25-Units und Flint-2-Gateways gestoppt und boot-gemäß gestartet, Chain grün); `strata.service` für den Boot deaktiviert (`qwen4-35b.service` trägt 8890); Wireproxy-Cron-Guard auf diphda; Details in `docs/deployment/release-0.1.0-gateway-topology.md` |
 | 0.1.0-LOG | Lückenloses Logging: BeaverNet-Request-Id-Throughput, Statuscodes im Proxy-Log, Log-Dauerhaftigkeit (In-Place-Kürzen, Gateway-Log-Datei) | **offen** — nach dem nächsten Analysetask; Befund und Vorschläge in 8.8 |
+| IMG-02 | Bildgenerierung als Toolcall: Teveration 2 (CPU, gpu25) statt FLUX, Route /images, /img-Persistenz mit Retention, Frontend-Tool als asynchrones Hintergrund-Job | **geschlossen (2026-12-23)** — Staging und Produktion live; Kapitel in `docs/deployment/release-0.1.0-gateway-topology.md`; Isolation-Regeln für 8188 warten auf den Operator-Schritt |
 
 ### 8.6 Zurückgestellte Funktionen für Release 0.1.0 (bewusst nicht umgesetzt)
 
@@ -335,7 +336,7 @@ sowie den Frontend-Verbrauch (`lib/api/`, `lib/tools/support.ts`):
 | `/asr` + Upload-Limit + Gate | ja | ja (Gateway-Gate) | parity |
 | `/mic` + mic.js | ja | ja | parity |
 | Audio-Transkription im Chat (`input_audio`) | transkribiert vor Weiterleitung | fehlt; Parts gehen ungeprüft an das Textmodell | **Lücke** oder bewusster Scope-Entschluss |
-| `/mcp` + Bildgenerierung (Flux) + imgview | ja, inkl. Rate-Limit 6/h/IP und exempt-IPs | fehlt komplett | **Scope-Entschluss** (Integration vs. Rückstellung) |
+| `/mcp` + Bildgenerierung (Flux) + imgview | ja, inkl. Rate-Limit 6/h/IP und exempt-IPs | ja (Teveration-Toolcall, IMG-02, 2026-12-23); Rate-Limit 6/h/IP fehlt weiterhin | **geschlossen durch IMG-02**; FLUX/fluxctl zurückgestellt, Alt-Chain bleibt Rollback-Pfad |
 | Static, `/config.json`, Seed-Injektion | no-store überall | immutable für gehashte Assets, Seed-Merge-Fix 2026-12-19 | Neu-Chain verbessert Cache-Verhalten |
 
 ### 8.2 Umsetzung der Feature-Parität (2026-12-19)
