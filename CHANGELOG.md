@@ -86,6 +86,11 @@ API-Keys, keine öffentliche Selbstregistrierung.**
   nicht-Boolean-Werte in `modalities` jetzt vor jedem Fernschreiben ab, und
   Regressionstests prüfen die generierten Configs gegen das HyoAI-Schema
   (Task 0.1.0-RC1).
+- Nach einem gpu25-Reboot konnte der WireGuard-Tunnel zwischen Flint 2 und
+  gpu25 einweg tot bleiben, bis ein gpu25-eigenes Paket den veralteten
+  Peer-Endpoint auf Flint 2 aktualisierte. Behoben mit
+  `PersistentKeepalive = 25` auf der gpu25-Seite (Betreiberfreigabe
+  2026-12-23, siehe `docs/deployment/release-0.1.0-gateway-topology.md`).
 
 ### Known limitations
 

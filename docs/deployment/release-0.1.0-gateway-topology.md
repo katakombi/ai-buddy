@@ -184,6 +184,27 @@ Statusseite erreichbar, `/llm/*` bleibt deaktiviert.
 - Endverifikation nach beiden Simulationen: Monitor 5/5 Checks ok,
   `/llm/props` n_ctx 105216, Staging und Produktion 200, Gate 401/401/200.
 
+### Echter gpu25-Reboot (2026-12-23): Einweg-Tunnel und PersistentKeepalive
+
+- gpu25 wurde am 2026-12-23 ~07:55 echt gebootet; alle lokalen Dienste kamen
+  hoch (wg-quick, Isolation, Adapter, gewell, parakeet, qwen4-35b).
+- `ai.kombrink.page` blieb aber ~5–10 min unerreichbar: die WireGuard-Session
+  zwischen Flint 2 und gpu25 war einweg tot. Flint 2 hielt den veralteten
+  Peer-Endpoint von gpu25 (Quellport des wg-Sockets von vor dem Reboot);
+  WireGuard lernt einen neuen Endpoint nur aus eingehenden Paketen, und nach
+  dem Boot sendete auf gpu25 nichts Richtung Flint 2 (der Adapter ist
+  passiv, der Peer auf gpu25 hatte kein `PersistentKeepalive`). Flint 2
+  dattete ins Leere (Proben 000), während gpu25→Flint funktionerte.
+- Besserung: das erste gpu25-eigene Paket (diagnostisches Ping ~08:04)
+  aktualisierte Flints Endpoint; die Chain erholte sich danach von selbst,
+  der öffentliche Endpunkt antwortete 200.
+- Dauerhafte Lösung (Betreiberfreigabe 2026-12-23): `PersistentKeepalive = 25`
+  im `[Peer]` von `/etc/wireguard/aibuddy-backend.conf` auf gpu25, angewendet
+  per `wg syncconf` ohne Downtime. Danach sendet gpu25 alle 25 s Pakete,
+  der Endpoint kann nie wieder altern und die Session bleibt warm. Die
+  Config und ihr Apply brauchen root auf gpu25 (Datei 0600 root, Verzeichnis
+  0700 root).
+
 ## Offene Punkte
 
 - Der Cutover (0.1.0-6) ist am 2026-12-20 ausgeführt (siehe oben);
