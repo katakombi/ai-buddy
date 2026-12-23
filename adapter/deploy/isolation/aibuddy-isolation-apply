@@ -74,9 +74,9 @@ ACTUAL=$(printf '%s\n' "$CHAIN" | awk '
 	}
 ')
 EXPECTED='iifname "lo" accept
-tcp dport 8886 iifname != "aibuddy-backend" drop
+tcp dport 8886 iifname != "aibuddy_backend" drop
 tcp dport 8886 ip saddr != 10.78.0.1 drop
-tcp dport 5092 iifname != "aibuddy-backend" drop
+tcp dport 5092 iifname != "aibuddy_backend" drop
 tcp dport 5092 ip saddr != 10.78.0.1 drop'
 if [ "$ACTUAL" != "$EXPECTED" ]; then
 	echo "isolation verification failed: active rule list does not match the expected ruleset (order, count or extra rules):" >&2
