@@ -23,6 +23,13 @@
       "resource_pool": "dialog"
     },
     {
+      "prefix": "/llm/v1/models",
+      "upstream": "http://127.0.0.1:8888",
+      "strip_prefix": false,
+      "required_privilege": "service.llm",
+      "resource_pool": "models"
+    },
+    {
       "prefix": "/asr",
       "upstream": "http://127.0.0.1:5092",
       "strip_prefix": true,
@@ -42,6 +49,13 @@
       "max_concurrent": 2,
       "max_queue_size": 16,
       "max_wait_seconds": 10
+    },
+    "models": {
+      "requests_per_minute": 60,
+      "burst": 8,
+      "max_concurrent": 2,
+      "max_queue_size": 8,
+      "max_wait_seconds": 5
     },
     "orchestrator": {
       "requests_per_minute": 30,

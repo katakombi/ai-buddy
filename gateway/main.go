@@ -470,11 +470,11 @@ type route struct {
 // hop-by-hop headers — so neither client-supplied copies nor a
 // manipulated Connection header can alter them.
 const (
-	headerPrincipal  = "X-AI-Buddy-Principal"
-	headerPrivileges = "X-AI-Buddy-Privileges"
-	headerRequestID  = "X-AI-Buddy-Request-ID"
+	headerPrincipal   = "X-AI-Buddy-Principal"
+	headerPrivileges  = "X-AI-Buddy-Privileges"
+	headerRequestID   = "X-AI-Buddy-Request-ID"
 	headerBeaverNetID = "X-BeaverNet-Request-Id"
-	headerClientIP   = "X-AI-Buddy-Client-IP"
+	headerClientIP    = "X-AI-Buddy-Client-IP"
 	// headerGatewayAuth carries the per-route shared secret to an
 	// upstream that verifies internal gateway authorization (task
 	// 15a R45). It is only set when the route configures an
