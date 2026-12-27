@@ -110,6 +110,72 @@ func TestModelsRouteStaysServableUnderSaturatedInferencePool(t *testing.T) {
 	}
 }
 
+// TestModelsRouteAccessRulesAndSiblingPaths verifies R120 step 1: the
+// discovery route captures only its own subtree, keeps the privilege gate
+// and does not leak into the inference pool. Under a saturated inference
+// pool (no queue places) a sibling path such as /llm/v1/models2 still
+// queues on the inference pool and answers 429, while /llm/v1/models and
+// its subpaths run on the discovery pool and answer 200; a key without
+// service.llm is denied on the discovery route as well.
+func TestModelsRouteAccessRulesAndSiblingPaths(t *testing.T) {
+	backend, st := blockingBackend(t, "/llm/v1/chat")
+	dir := writeAuthzKeys(t)
+	routes := fmt.Sprintf(`[%s,%s]`,
+		pooledRoute(backend.URL, "/llm", "infer"),
+		modelsRoute(backend.URL, "models"))
+	cfgText := fmt.Sprintf(
+		`{"listen":"127.0.0.1:0","keys_file":"keys.json","routes":%s,"resource_pools":`+
+			`{"infer":{"requests_per_minute":0,"burst":0,"max_concurrent":1,"max_queue_size":0,"max_wait_seconds":5},`+
+			`"models":{"requests_per_minute":60,"burst":4,"max_concurrent":2,"max_queue_size":8,"max_wait_seconds":2}}}`,
+		routes)
+	srv := serveGatewayWithConfig(t, dir, cfgText)
+
+	inFlight := make(chan asyncResult, 1)
+	go func() {
+		resp, err := getWithKeyAsync(t, srv, "/llm/v1/chat/completions", authzLLMKey)
+		inFlight <- asyncResult{resp, err}
+	}()
+	waitBackendHit(t, st, 1)
+
+	// sibling path outside the discovery subtree: still the inference pool,
+	// so with a full pool it is rejected at once
+	resp := doGetKey(t, srv, "/llm/v1/models2", authzLLMKey)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("/llm/v1/models2 status = %d, want 429 (inference pool, queue disabled)", resp.StatusCode)
+	}
+
+	// the discovery subtree stays servable on its own pool
+	for _, path := range []string{"/llm/v1/models", "/llm/v1/models/extra"} {
+		resp := doGetKey(t, srv, path, authzLLMKey)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s status = %d, want 200 on the discovery pool", path, resp.StatusCode)
+		}
+	}
+
+	// the privilege gate applies to the discovery route as well
+	resp = doGetKey(t, srv, "/llm/v1/models", authzAdminKey)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("models status for a key without service.llm = %d, want 403", resp.StatusCode)
+	}
+
+	st.releaseAll()
+	select {
+	case res := <-inFlight:
+		if res.err != nil {
+			t.Fatalf("chat request failed: %v", res.err)
+		}
+		res.resp.Body.Close()
+		if res.resp.StatusCode != http.StatusOK {
+			t.Fatalf("chat status = %d, want 200 after release", res.resp.StatusCode)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the chat request after release")
+	}
+}
+
 // TestModelsRoutePropagatesUpstreamFailure verifies R120 acceptance rule 5:
 // the discovery route forwards to the upstream and signals its failures
 // instead of answering a static 200 that would mask an outage.
