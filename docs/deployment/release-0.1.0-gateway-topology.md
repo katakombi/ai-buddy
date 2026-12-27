@@ -312,8 +312,13 @@ Präfix (`matchRoute`), daher genügt eine zusätzliche Route vor der bestehende
 
 ```json
 {"prefix": "/llm/v1/models", "upstream": "<wie /llm>", "strip_prefix": false,
- "required_privilege": "service.llm", "resource_pool": "models"}
+ "required_privilege": "service.llm", "resource_pool": "models",
+ "upstream_secret_file": "<wie /llm>"}
 ```
+
+Die `upstream_secret_file` ist in den lebenden Configs Pflicht: ohne sie
+verweigert der Adapter die Route mit 401 „gateway secret missing" (bei der
+Ausrollung am 27.12.2026 zuerst beobachtet und anschließend ergänzt).
 
 mit dem leichtgewichtigen Pool
 
@@ -350,6 +355,19 @@ angefasst.
 
 **Rollback:** Config-Backups zurückspielen und die jeweilige Instance neu
 starten; Adapter über `inference_adapter.py.pre-r121-<ts>` zurück.
+
+**Ausrollung 2026-12-27 (freigegeben):** Staging-Config um Route und Pool
+`models-staging` erweitert, Staging-Instance neu gestartet (`20:42:18Z`); Adapter auf gpu25 auf R121 gebracht und neu gestartet
+(`20:44:04.292Z`, geteilte Instanz); Produktions-Config um Route und Pool
+`models-prod` erweitert, Produktions-Instance neu gestartet —
+**Produktionsaktivierung `2026-12-27T20:44:52.852Z`** (`gateway listening`,
+`routes:4`, `keys:10`, pid 31048; SIGTERM der alten Instanz
+`2026-12-27T20:44:22.842Z`, Drain bis zum Neustart). Funktionsprüfung je
+Stufe: 401 ohne Schlüssel, 200 mit `data`-Liste, Streaming-Chat 200,
+Request-Id-Korrelation Proxy↔Gateway, keine neuen Exceptions; der Monitor
+zeigte während des Produktions-Neustarts einen einzigen `timeout`-Fail
+(21:45:02+0100) und war ab 21:45:48+0100 wieder 5/5 ok. Canary-Beobachtung
+48 h unter realer BeaverNet-Last ab 2026-12-27T20:44:52Z.
 
 **Canary-Vorschlag:** Nach jedem Gate 24–48 h beobachten: Anteil
 „Could not be reached" bei BeaverNet, 429-Rate auf `/llm/v1/models`,
