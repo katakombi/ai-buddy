@@ -14,6 +14,20 @@ orientiert sich an [SemVer](https://semver.org/lang/de/).
   Frontend-Tool `generate_image` als asynchrones Hintergrund-Job mit
   nachladendem Inline-Link; löst die zurückgestellte FLUX-Bildgenerierung ab,
   die Alt-Chain bleibt Rollback-Pfad.
+- Model-Discovery-Isolation (R120): eigene Gateway-Route `/llm/v1/models` mit
+  leichtgewichtigem `models`-Pool, damit Modelllistenabfragen nicht mehr um
+  Inferenz-Slots und -Queue-Plätze konkurrieren (429 queue_timeout/queue_limit
+  bei gesättigtem `llm`-Pool); Authentifizierung, Privileg und Rate-Limit
+  bleiben erhalten, Upstream-Fehler werden weiterhin durchgereicht.
+
+### Fixed
+
+- Adapter-Refusal-Pfad (R121): ein generisches 400 des Upstreams lief in ein
+  `AttributeError: 'Refusal' object has no attribute 'headers'` und tötete die
+  Verbindung, bevor der Body den Client erreichte (Gateway sah 502
+  upstream_error); `RefusalResponse` stellt jetzt Status, Fehlerstruktur,
+  `content-length` und die R110-Logzeile bereit. Die R100-KV-Budget-Semantik
+  bleibt unverändert.
 
 ## [0.1.0] - 2026-12-20
 

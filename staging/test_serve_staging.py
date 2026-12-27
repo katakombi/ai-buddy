@@ -1259,6 +1259,13 @@ class R110LoggingTests(ProxyTestBase):
         conn.close()
         self.assertEqual(resp.status, 200)
         self.assertEqual(json.loads(body)["echo"], b'{"prompt":"x"}'.decode())
+        # the completion line is written when the handler finishes, which can
+        # lag the client's read by a scheduling slice
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if any(" /images/v1/images/generations " in l for l in self.sink.lines):
+                break
+            time.sleep(0.05)
         self.assertTrue(any(" /images/v1/images/generations " in l
                             for l in self.sink.lines))
 

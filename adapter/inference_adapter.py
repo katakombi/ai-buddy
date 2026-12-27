@@ -177,6 +177,40 @@ BUDGET_ERROR_STATUS = {
     "kv-budget-insufficient": (503, "server_error"),
 }
 
+class RefusalResponse:
+    """Upstream-response stand-in for a refused (non-capacity) 400 body (R121).
+
+    The send path reads status, reason, getheaders(), headers and read(size).
+    The former inline class provided only getheaders() and a no-argument
+    read(), so resp.headers raised AttributeError and the refusal connection
+    died before the body reached the client (the gateway saw upstream_error
+    502). Declaring content-length keeps the body on the exact-length branch;
+    the refused upstream status, error structure and headers are unchanged.
+    """
+
+    def __init__(self, body):
+        self.status = 400
+        self.reason = "Bad Request"
+        self._body = body
+        self.headers = {"content-type": "application/json",
+                        "content-length": str(len(body))}
+
+    def getheaders(self):
+        return list(self.headers.items())
+
+    def read(self, size=-1):
+        if size is None or size < 0:
+            data, self._body = self._body, b""
+            return data
+        chunk, self._body = self._body[:size], self._body[size:]
+        return chunk
+
+    def readline(self):
+        line, sep, rest = self._body.partition(b"\n")
+        self._body = rest
+        return line + sep
+
+
 METRICS_READ_LIMIT = 1024 * 1024   # bound the /metrics exposition size (R64)
 
 # R58 (task 15d.4): bounds for the best-effort request-body drain that early
@@ -1169,18 +1203,9 @@ def make_handler(options, upstream, props, system_prompt_text, gateway_secret=""
                 conn.close()
                 if not budget_error(refused):
                     self._injected_cap = cap
-
-                    class Refusal:
-                        status, reason = 400, "Bad Request"
-
-                        @staticmethod
-                        def getheaders():
-                            return [("content-type", "application/json")]
-
-                        @staticmethod
-                        def read():
-                            return refused
-                    return None, Refusal()
+                    log("upstream refusal passed through %s %s status=400 id=%s bev=%s"
+                        % (self.command, rest, self._request_id, self._beavernet_id))
+                    return None, RefusalResponse(refused)
             return conn, resp
 
         def do_GET(self):

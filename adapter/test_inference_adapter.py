@@ -20,6 +20,7 @@ import http.client
 import http.server
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -2347,6 +2348,72 @@ class R79FramingTests(unittest.TestCase):
                          b"Content-Length: abc\r\n\r\n")
         self._assert_invalid(data)
         self.assertEqual(data.count(b"HTTP/1.1 "), 1)
+
+
+class R121RefusalTests(unittest.TestCase):
+    """R121: upstream refusals reach the client intact and are logged.
+
+    The send path reads resp.headers and resp.read(size). The former inline
+    Refusal object provided neither, so a generic upstream 400 (not a KV
+    capacity refusal) raised AttributeError inside the handler and the
+    connection died before the body reached the client -- the gateway saw
+    upstream_error 502. These tests pin the refusal contract: status, error
+    structure, content-length and the R110 log line.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.mock = MockUpstream()
+        cls.port = free_port()
+        cls.err_path = os.path.join(tempfile.mkdtemp(prefix="r121-"), "adapter.err")
+        cls.err_fh = open(cls.err_path, "wb")
+        cls.adapter = AdapterProcess(cls.mock.port, cls.port,
+                                     extra_args=["--budget-mode", "cap"],
+                                     stderr_file=cls.err_fh)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.adapter.stop()
+        cls.err_fh.close()
+        cls.mock.stop()
+
+    def setUp(self):
+        with self.mock.state.lock:
+            self.mock.state.error_status = 0
+            self.mock.state.reject_above_max_tokens = 0
+
+    def test_generic_upstream_400_passed_through(self):
+        # a 400 without a capacity message takes the refusal path: the
+        # status, the JSON error body and a correct content-length must
+        # reach the client instead of killing the connection
+        with self.mock.state.lock:
+            self.mock.state.error_status = 400
+        status, headers, body = chat_request(self.port, principal="test-user")
+        self.assertEqual(status, 400)
+        self.assertIn(b"mock upstream error", body)
+        self.assertEqual(headers.get("content-type"), "application/json")
+        self.assertEqual(headers.get("content-length"), str(len(body)))
+
+    def test_refusal_logged_with_ids_and_utc_stamp(self):
+        # R110: the refusal and the completion line carry an ISO-8601 UTC
+        # millisecond stamp, the internal request id and the BeaverNet id
+        with self.mock.state.lock:
+            self.mock.state.error_status = 400
+        status, _, _ = chat_request(self.port, principal="test-user",
+                                    extra_headers={"x-beavernet-request-id": "r121-bev"})
+        self.assertEqual(status, 400)
+        time.sleep(0.3)
+        text = open(self.err_path, encoding="utf-8").read()
+        # both tests share one adapter process: filter this request's line
+        refusal = [line for line in text.splitlines()
+                   if "upstream refusal passed through" in line
+                   and "bev=r121-bev" in line]
+        self.assertEqual(len(refusal), 1)
+        self.assertRegex(refusal[0],
+                         r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z ")
+        self.assertIn("id=" , refusal[0])
+        self.assertIn("bev=r121-bev", refusal[0])
+        self.assertIn("status=400", text)
 
 
 if __name__ == "__main__":

@@ -297,6 +297,64 @@ Verifikation (2026-12-23): Ende-zu-Ende auf Staging und Produktion
 die JSON-API 200, `/images` mit 401 ohne und 200 mit Key auf beiden Ketten,
 Monitor 5/5.
 
+## Model-Discovery-Isolation und Adapter-Refusal (R120/R121, vorbereitet 2026-12-27)
+
+Grundlage ist die retrospektive Incident-Analyse vom 27.12.2026: 21 von 22
+BeaverNet-Outage-Fenstern wiesen Sättigung des Inferenz-Pools auf (Probe
+`GET /llm/v1/models` erhielt 429 `queue_timeout` nach 10 s oder sofort 429
+`queue_limit`), und der Adapter produzierte 114 Traceback-Zeilen
+`AttributeError: 'Refusal' object has no attribute 'headers'`, die als
+Gateway-502 `upstream_error` sichtbar wurden.
+
+**R120 (nur Konfiguration):** Die Gateway-Routenauflösung matcht nach längstem
+Präfix (`matchRoute`), daher genügt eine zusätzliche Route vor der bestehenden
+`/llm`-Route, ohne Code-Änderung:
+
+```json
+{"prefix": "/llm/v1/models", "upstream": "<wie /llm>", "strip_prefix": false,
+ "required_privilege": "service.llm", "resource_pool": "models"}
+```
+
+mit dem leichtgewichtigen Pool
+
+```json
+"models": {"requests_per_minute": 60, "burst": 8, "max_concurrent": 2,
+           "max_queue_size": 8, "max_wait_seconds": 5}
+```
+
+`strip_prefix` bleibt `false`: ein Request exakt auf dem Präfix würde sonst
+auf einen leeren Pfad strippen; der Adapter akzeptiert den geprefixten Pfad
+wie heute über `/llm`. Authentifizierung, `required_privilege` und Rate-Limit
+galten weiter; ein ausgefallener Upstream wird weiterhin durchgereicht (kein
+statisches 200). Regressionstests: `gateway/route_isolation_test.go`
+(saturierter Inferenz-Pool, voll belegte Queue, Upstream-Fehler).
+
+**R121 (Adapter):** `RefusalResponse` ersetzt die inline-`Refusal`-Klasse; die
+Sendepfad-Lesearten `headers` und `read(size)` stehen jetzt zur Verfügung,
+`content-length` hält den Body am Exakt-Längen-Zweig, und die Refusal-Zeile
+folgt R110 (UTC-ms-Stempel, Request-ID, BeaverNet-ID). Status, Fehlerstruktur
+und die Unterscheidung 400/503/502/504 bleiben unverändert; R100 wird nicht
+angefasst.
+
+**Deployment-Reihenfolge (je ein Gate, Freigabe erforderlich):**
+
+1. Staging-Gateway-Config um Route und Pool erweitern (`config.json`-Backup
+   unter `/root/backups/`), Staging-Instance neu starten (staging-only).
+2. Verifikation auf Staging: `/llm/v1/models` 200 während laufender Chats;
+   429-Verteilung beobachten.
+3. Adapter auf gpu25 aktualisieren (geteilte Instanz: Backup
+   `inference_adapter.py.pre-r121-<ts>`, Restart ist produktionswirksam);
+   R100-Präsenz vorher prüfen (`kv_budget.py` unverändert).
+4. Produktions-Gateway-Config (`config-prod.json`) erweitern, Produktions-
+   Instance neu starten (nach Freigabe).
+
+**Rollback:** Config-Backups zurückspielen und die jeweilige Instance neu
+starten; Adapter über `inference_adapter.py.pre-r121-<ts>` zurück.
+
+**Canary-Vorschlag:** Nach jedem Gate 24–48 h beobachten: Anteil
+„Could not be reached" bei BeaverNet, 429-Rate auf `/llm/v1/models`,
+Monitor-Checks 5/5 und Abwesenheit von `AttributeError` im Adapter-Journal.
+
 ## Offene Punkte
 
 - Der Cutover (0.1.0-6) ist am 2026-12-20 ausgeführt (siehe oben);
