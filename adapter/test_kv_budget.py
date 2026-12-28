@@ -1053,7 +1053,7 @@ class R130ShadowTests(unittest.TestCase):
         self.assertEqual(decision.action, "error")
         self.assertEqual(decision.reason, "kv-budget-insufficient")
         self.assertEqual(decision.shadow_decision, "rejected-admitted")
-        self.assertGreater(decision.shadow_cap, 0)
+        self.assertGreater(decision.shadow_effective_cap, 0)
 
     def test_shadow_rejects_where_divisor_admits(self):
         # reserved growth nearly exhausts the free pool; the divisor still
@@ -1065,7 +1065,7 @@ class R130ShadowTests(unittest.TestCase):
         _, decision = kb.decide_budget(body, "cap", snapshot=snap)
         self.assertEqual(decision.action, "filled")
         self.assertEqual(decision.shadow_decision, "admitted-rejected")
-        self.assertEqual(decision.shadow_cap, -1)
+        self.assertEqual(decision.shadow_effective_cap, -1)
 
     def test_shadow_same_and_diff(self):
         body = make_body(max_tokens=100)
@@ -1073,7 +1073,7 @@ class R130ShadowTests(unittest.TestCase):
         _, decision = kb.decide_budget(body, "cap", snapshot=snap)
         self.assertEqual(decision.action, "kept")   # client value fits both
         self.assertEqual(decision.shadow_decision, "same")
-        self.assertEqual(decision.shadow_cap, 100)  # applied client value
+        self.assertEqual(decision.shadow_effective_cap, 100)  # applied client value
         snap = make_snapshot(running=0,
                              reserved_growth_bytes=5_000 * kb.GLOBAL_BYTES_PER_TOKEN)
         _, decision = kb.decide_budget(body, "cap", snapshot=snap)
@@ -1084,14 +1084,14 @@ class R130ShadowTests(unittest.TestCase):
         _, decision = kb.decide_budget(make_body(), "cap", snapshot=snap)
         self.assertEqual(decision.action, "filled")
         self.assertEqual(decision.shadow_decision, "diff")
-        self.assertNotEqual(decision.shadow_cap, decision.effective)
+        self.assertNotEqual(decision.shadow_effective_cap, decision.effective)
 
     def test_shadow_missing_and_invalid(self):
         body = make_body()
         snap = make_snapshot(reserved_growth_status="missing")
         _, decision = kb.decide_budget(body, "cap", snapshot=snap)
         self.assertEqual(decision.shadow_decision, "missing")
-        self.assertEqual(decision.shadow_cap, -1)
+        self.assertEqual(decision.shadow_effective_cap, -1)
         self.assertEqual(decision.reserved_growth_bytes, -1.0)
         snap = make_snapshot(reserved_growth_status="invalid")
         _, decision = kb.decide_budget(body, "cap", snapshot=snap)
@@ -1116,7 +1116,7 @@ class R130ShadowTests(unittest.TestCase):
         _, decision = kb.decide_budget(body, "cap", ceiling=2_000,
                                        snapshot=snap)
         self.assertEqual(decision.effective, 2_000)
-        self.assertEqual(decision.shadow_cap, 2_000)
+        self.assertEqual(decision.shadow_effective_cap, 2_000)
         self.assertEqual(decision.shadow_decision, "same")
 
     def test_shadow_rejected_both(self):
@@ -1131,7 +1131,7 @@ class R130ShadowTests(unittest.TestCase):
     def test_fallback_path_shadow_na(self):
         _, decision = kb.decide_budget(make_body(), "cap", snapshot=None)
         self.assertEqual(decision.shadow_decision, "n/a")
-        self.assertEqual(decision.shadow_cap, -1)
+        self.assertEqual(decision.shadow_effective_cap, -1)
         self.assertEqual(decision.reserved_growth_status, "n/a")
 
     def test_log_fields_carry_shadow(self):
@@ -1139,10 +1139,38 @@ class R130ShadowTests(unittest.TestCase):
                              reserved_growth_bytes=100 * kb.GLOBAL_BYTES_PER_TOKEN)
         _, decision = kb.decide_budget(make_body(), "cap", snapshot=snap)
         fields = decision.log_fields()
-        self.assertIn("reserved~=%d" % (100 * kb.GLOBAL_BYTES_PER_TOKEN), fields)
-        self.assertIn("shadow_cap=%d" % decision.shadow_cap, fields)
+        self.assertIn("reserved_growth_bytes=%d" % (100 * kb.GLOBAL_BYTES_PER_TOKEN), fields)
+        self.assertIn("reserved_tokens=%d" % decision.reserved_tokens, fields)
+        self.assertIn("shadow_raw_cap=%d" % decision.shadow_raw_cap, fields)
+        self.assertIn("shadow_effective_cap=%d" % decision.shadow_effective_cap, fields)
         self.assertIn("shadow=%s" % decision.shadow_decision, fields)
+        self.assertIn("admitted=yes shadow_admitted=yes", fields)
         self.assertIn("age=%.1fs" % decision.snapshot_age, fields)
+
+    def test_shadow_raw_and_effective_caps_differ_under_ceiling(self):
+        # raw cap is unclamped; effective applies the ceiling like the
+        # primary formula, so the two differ when the ceiling binds
+        snap = make_snapshot(running=0, reserved_growth_bytes=0.0)
+        _, decision = kb.decide_budget(make_body(max_tokens=30_000), "cap",
+                                       ceiling=2_000, snapshot=snap)
+        self.assertGreater(decision.shadow_raw_cap, 2_000)
+        self.assertEqual(decision.shadow_effective_cap, 2_000)
+        self.assertEqual(decision.reserved_tokens, 0)
+        self.assertEqual(decision.reserved_growth_bytes, 0.0)
+
+    def test_shadow_uses_same_snapshot_no_extra_fetch(self):
+        text = ('gewell:kv_cache_capacity_bytes{tier="gpu"} %d\n'
+                'gewell:kv_cache_free_bytes{tier="gpu"} %d\n'
+                'gewell:kv_cache_reserved_growth_bytes{tier="gpu"} %d\n'
+                % (CAPACITY_BYTES, FREE_BYTES, 10 * kb.GLOBAL_BYTES_PER_TOKEN))
+        cache = kb.CapacityCache(lambda: text, ttl=2.0, max_age=10.0)
+        snap1 = cache.snapshot()
+        _, d1 = kb.decide_budget(make_body(), "cap", snapshot=snap1)
+        snap2 = cache.snapshot()
+        _, d2 = kb.decide_budget(make_body(), "cap", snapshot=snap2)
+        self.assertEqual(cache.fetch_count, 1)  # one fetch served both
+        self.assertEqual(d1.shadow_decision, d2.shadow_decision)
+        self.assertEqual(d1.shadow_raw_cap, d2.shadow_raw_cap)
 
     def test_cache_snapshot_carries_reserved_status(self):
         text = ('gewell:kv_cache_capacity_bytes{tier="gpu"} %d\n'

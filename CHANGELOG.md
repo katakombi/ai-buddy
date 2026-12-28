@@ -18,11 +18,13 @@ orientiert sich an [SemVer](https://semver.org/lang/de/).
   `gewell:kv_cache_reserved_growth_bytes` (GPU-Tier) und berechnet die native
   Reservierungsformel (`base − reserved_growth`, Tokens aufgerundet) parallel
   zur R100-Formel; nur die bisherige Formel wird angewendet, der Shadow
-  erscheint ausschließlich in der R110-Budget-Zeile (`reserved~=`,
-  `shadow_cap=`, `shadow=` mit Kategorien `same`/`diff`/`rejected-admitted`/
-  `admitted-rejected`/`rejected-both`/`missing`/`invalid`). Fehlende und
-  ungültige (inkonsistente) Metriken werden unterschieden; keine zusätzlichen
-  Metrics-Abfragen, keine Änderungen an TTL oder Retry-Verhalten.
+  erscheint ausschließlich in der R110-Budget-Zeile (`reserved_growth_bytes=`
+  und `reserved_tokens=`, `shadow_raw_cap=` und `shadow_effective_cap=` sowie
+  `admitted=`/`shadow_admitted=` mit Kategorien `same`/`diff`/
+  `rejected-admitted`/`admitted-rejected`/`rejected-both`/`missing`/
+  `invalid`). Fehlende und ungültige (inkonsistente) Metriken werden
+  unterschieden; keine zusätzlichen Metrics-Abfragen, keine Änderungen an
+  TTL oder Retry-Verhalten.
 - Model-Discovery-Isolation (R120): eigene Gateway-Route `/llm/v1/models` mit
   leichtgewichtigem `models`-Pool, damit Modelllistenabfragen nicht mehr um
   Inferenz-Slots und -Queue-Plätze konkurrieren (429 queue_timeout/queue_limit

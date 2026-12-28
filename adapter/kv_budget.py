@@ -510,26 +510,42 @@ class BudgetDecision:
     margin: int = 1024
     below_preferred: bool = False
     # R130 shadow evaluation (dynamic path only; never applied):
-    # reserved_growth_bytes -1 when missing/invalid, else the parsed value
+    # reserved_growth_bytes / reserved_tokens -1 when missing/invalid,
+    # else the parsed value and its conservatively rounded-up token count
     reserved_growth_bytes: float = -1.0
+    reserved_tokens: int = -1
     reserved_growth_status: str = "n/a"  # ok | missing | invalid | n/a
-    shadow_cap: int = -1           # effective shadow cap; -1 = shadow error
+    # shadow_raw_cap is the unclamped shadow value (<= 0 = shadow error);
+    # shadow_effective_cap applies the client value and ceiling like the
+    # primary formula; both -1 when the metric is missing or invalid
+    shadow_raw_cap: int = -1
+    shadow_effective_cap: int = -1
     shadow_decision: str = "n/a"   # same | diff | rejected-admitted |
                                    # admitted-rejected | rejected-both |
                                    # missing | invalid | n/a
 
     def log_fields(self):
         """Compact, content-free key=value string for the request log."""
+        admitted = "yes" if self.action != "error" else "no"
+        if self.shadow_decision in ("same", "diff", "rejected-admitted"):
+            shadow_admitted = "yes"
+        elif self.shadow_decision in ("admitted-rejected", "rejected-both"):
+            shadow_admitted = "no"
+        else:  # missing | invalid | n/a: no hypothetical decision
+            shadow_admitted = "n/a"
         return ("mode=%s action=%s requested=%s prompt~=%d free~=%d "
                 "reclaim~=%d base~=%d horizon=%d running=%d age=%.1fs "
                 "eff=%d reason=%s below_preferred=%s "
-                "reserved~=%d shadow_cap=%d shadow=%s"
+                "reserved_growth_bytes=%d reserved_tokens=%d "
+                "shadow_raw_cap=%d shadow_effective_cap=%d shadow=%s "
+                "admitted=%s shadow_admitted=%s"
                 % (self.mode, self.action, self.requested, self.prompt_tokens,
                    self.free_tokens, self.reclaimable_tokens, self.base_tokens,
                    self.horizon, self.running, self.snapshot_age,
                    self.effective, self.reason, self.below_preferred,
-                   int(self.reserved_growth_bytes), self.shadow_cap,
-                   self.shadow_decision))
+                   int(self.reserved_growth_bytes), self.reserved_tokens,
+                   self.shadow_raw_cap, self.shadow_effective_cap,
+                   self.shadow_decision, admitted, shadow_admitted))
 
 
 def _decision(mode, action, reason, effective=0, **fields):
@@ -713,30 +729,36 @@ def decide_budget(body, mode, ceiling=-1, margin=1024, fallback=4096,
 
     def shadow_fields(action, effective):
         if shadow_status != "ok":
-            return {"reserved_growth_bytes": -1.0,
+            return {"reserved_growth_bytes": -1.0, "reserved_tokens": -1,
                     "reserved_growth_status": shadow_status,
-                    "shadow_cap": -1, "shadow_decision": shadow_status}
+                    "shadow_raw_cap": -1, "shadow_effective_cap": -1,
+                    "shadow_decision": shadow_status}
         if shadow_raw <= 0:
             return {"reserved_growth_bytes": snapshot.reserved_growth_bytes,
+                    "reserved_tokens": snapshot.reserved_tokens,
                     "reserved_growth_status": shadow_status,
-                    "shadow_cap": -1,
+                    "shadow_raw_cap": shadow_raw,
+                    "shadow_effective_cap": -1,
                     "shadow_decision": ("rejected-both" if action == "error"
                                         else "admitted-rejected")}
-        shadow_cap = (min(client_value, shadow_raw)
-                      if client_value is not None else shadow_raw)
+        shadow_effective = (min(client_value, shadow_raw)
+                            if client_value is not None else shadow_raw)
         if ceiling > 0:
-            shadow_cap = min(shadow_cap, ceiling)
+            shadow_effective = min(shadow_effective, ceiling)
         # effective == 0 for a kept client limit: compare the client value
         primary_applied = effective if effective else (client_value or 0)
         if action == "error":
             decision = "rejected-admitted"
-        elif shadow_cap == primary_applied:
+        elif shadow_effective == primary_applied:
             decision = "same"
         else:
             decision = "diff"
         return {"reserved_growth_bytes": snapshot.reserved_growth_bytes,
+                "reserved_tokens": snapshot.reserved_tokens,
                 "reserved_growth_status": shadow_status,
-                "shadow_cap": shadow_cap, "shadow_decision": decision}
+                "shadow_raw_cap": shadow_raw,
+                "shadow_effective_cap": shadow_effective,
+                "shadow_decision": decision}
 
     if base_tokens <= 0:
         # R61: the pool is genuinely exhausted (nothing free and nothing
