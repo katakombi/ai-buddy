@@ -36,9 +36,13 @@ def make_body(messages=None, **extra):
 
 
 def make_snapshot(free_bytes=FREE_BYTES, capacity_bytes=CAPACITY_BYTES,
-                  running=0, metrics_present=True, age=0.0):
+                  running=0, metrics_present=True, age=0.0,
+                  reserved_growth_bytes=0.0, reserved_growth_status="ok"):
     return kb.KvSnapshot(capacity_bytes=capacity_bytes, free_bytes=free_bytes,
-                         used_bytes=0.0, budget_bytes=0.0, running=running,
+                         used_bytes=0.0,
+                         reserved_growth_bytes=reserved_growth_bytes,
+                         reserved_growth_status=reserved_growth_status,
+                         budget_bytes=0.0, running=running,
                          metrics_present=metrics_present,
                          taken_at=time.monotonic() - age)
 
@@ -987,6 +991,180 @@ class R100ReclaimableBaseTests(unittest.TestCase):
         snap = cache.snapshot()
         self.assertEqual(snap.reclaimable_tokens, 75000)
         self.assertEqual(snap.free_tokens, 30247)
+
+
+class R130ShadowTests(unittest.TestCase):
+    """Reserved-growth shadow evaluation (R130): parsing, status, formula."""
+
+    def test_parse_reserved_growth_gpu_tier_only(self):
+        text = ('gewell:kv_cache_capacity_bytes{tier="gpu"} %d\n'
+                'gewell:kv_cache_free_bytes{tier="gpu"} %d\n'
+                'gewell:kv_cache_reserved_growth_bytes{tier="gpu"} %d\n'
+                'gewell:kv_cache_reserved_growth_bytes{tier="cpu"} %d\n'
+                % (CAPACITY_BYTES, FREE_BYTES, 2 * kb.GLOBAL_BYTES_PER_TOKEN,
+                   99 * kb.GLOBAL_BYTES_PER_TOKEN))
+        got = kb.parse_metrics(text)
+        self.assertEqual(got["reserved_growth_bytes"],
+                         2 * kb.GLOBAL_BYTES_PER_TOKEN)
+
+    def test_parse_missing_vs_valid_zero(self):
+        got = kb.parse_metrics('gewell:kv_cache_free_bytes{tier="gpu"} %d\n'
+                               % FREE_BYTES)
+        self.assertNotIn("reserved_growth_bytes", got)
+        got = kb.parse_metrics(
+            'gewell:kv_cache_reserved_growth_bytes{tier="gpu"} 0\n')
+        self.assertEqual(got["reserved_growth_bytes"], 0.0)
+
+    def test_parse_rejects_negative_and_nonfinite(self):
+        for bad in ("-1", "nan", "inf"):
+            got = kb.parse_metrics(
+                'gewell:kv_cache_reserved_growth_bytes{tier="gpu"} %s\n' % bad)
+            self.assertNotIn("reserved_growth_bytes", got)
+
+    def test_reserved_status_ok_missing_invalid(self):
+        self.assertEqual(kb._reserved_growth_status(
+            {"reserved_growth_bytes": 10.0, "free_bytes": 100.0}), "ok")
+        self.assertEqual(kb._reserved_growth_status({}), "missing")
+        # reserved pages are drawn from the free pool: beyond free is invalid
+        self.assertEqual(kb._reserved_growth_status(
+            {"reserved_growth_bytes": 101.0, "free_bytes": 100.0}), "invalid")
+        self.assertEqual(kb._reserved_growth_status(
+            {"reserved_growth_bytes": 101.0, "capacity_bytes": 100.0}),
+            "invalid")
+
+    def test_reserved_tokens_round_up(self):
+        snap = make_snapshot(reserved_growth_bytes=kb.GLOBAL_BYTES_PER_TOKEN + 1)
+        self.assertEqual(snap.reserved_tokens, 2)
+        snap = make_snapshot(reserved_growth_bytes=2 * kb.GLOBAL_BYTES_PER_TOKEN)
+        self.assertEqual(snap.reserved_tokens, 2)
+        snap = make_snapshot(reserved_growth_bytes=0.0)
+        self.assertEqual(snap.reserved_tokens, 0)
+        snap = make_snapshot(reserved_growth_status="missing")
+        self.assertEqual(snap.reserved_tokens, 0)
+
+    def test_shadow_admits_where_divisor_rejects(self):
+        # the 42-error pattern: running=1 halves the base; with no actual
+        # reserved growth the native formula still fits the prompt
+        body = make_body([{"role": "user", "content": "x" * 40_000}],
+                         max_tokens=6096)
+        snap = make_snapshot(free_bytes=17_029 * kb.GLOBAL_BYTES_PER_TOKEN,
+                             running=1, reserved_growth_bytes=0.0)
+        _, decision = kb.decide_budget(body, "cap", snapshot=snap)
+        self.assertEqual(decision.action, "error")
+        self.assertEqual(decision.reason, "kv-budget-insufficient")
+        self.assertEqual(decision.shadow_decision, "rejected-admitted")
+        self.assertGreater(decision.shadow_cap, 0)
+
+    def test_shadow_rejects_where_divisor_admits(self):
+        # reserved growth nearly exhausts the free pool; the divisor still
+        # admits, the native formula correctly errors
+        body = make_body()
+        snap = make_snapshot(
+            free_bytes=10_000 * kb.GLOBAL_BYTES_PER_TOKEN, running=0,
+            reserved_growth_bytes=9_900 * kb.GLOBAL_BYTES_PER_TOKEN)
+        _, decision = kb.decide_budget(body, "cap", snapshot=snap)
+        self.assertEqual(decision.action, "filled")
+        self.assertEqual(decision.shadow_decision, "admitted-rejected")
+        self.assertEqual(decision.shadow_cap, -1)
+
+    def test_shadow_same_and_diff(self):
+        body = make_body(max_tokens=100)
+        snap = make_snapshot(running=0, reserved_growth_bytes=0.0)
+        _, decision = kb.decide_budget(body, "cap", snapshot=snap)
+        self.assertEqual(decision.action, "kept")   # client value fits both
+        self.assertEqual(decision.shadow_decision, "same")
+        self.assertEqual(decision.shadow_cap, 100)  # applied client value
+        snap = make_snapshot(running=0,
+                             reserved_growth_bytes=5_000 * kb.GLOBAL_BYTES_PER_TOKEN)
+        _, decision = kb.decide_budget(body, "cap", snapshot=snap)
+        self.assertEqual(decision.action, "kept")   # client value fits both
+        self.assertEqual(decision.shadow_decision, "same")
+        snap = make_snapshot(running=1,
+                             reserved_growth_bytes=5_000 * kb.GLOBAL_BYTES_PER_TOKEN)
+        _, decision = kb.decide_budget(make_body(), "cap", snapshot=snap)
+        self.assertEqual(decision.action, "filled")
+        self.assertEqual(decision.shadow_decision, "diff")
+        self.assertNotEqual(decision.shadow_cap, decision.effective)
+
+    def test_shadow_missing_and_invalid(self):
+        body = make_body()
+        snap = make_snapshot(reserved_growth_status="missing")
+        _, decision = kb.decide_budget(body, "cap", snapshot=snap)
+        self.assertEqual(decision.shadow_decision, "missing")
+        self.assertEqual(decision.shadow_cap, -1)
+        self.assertEqual(decision.reserved_growth_bytes, -1.0)
+        snap = make_snapshot(reserved_growth_status="invalid")
+        _, decision = kb.decide_budget(body, "cap", snapshot=snap)
+        self.assertEqual(decision.shadow_decision, "invalid")
+        self.assertEqual(decision.reserved_growth_bytes, -1.0)
+
+    def test_shadow_never_changes_primary(self):
+        body = make_body(max_tokens=30_000)
+        _, plain = kb.decide_budget(
+            body, "cap", snapshot=make_snapshot(running=1))
+        _, shadowed = kb.decide_budget(
+            body, "cap", snapshot=make_snapshot(
+                running=1,
+                reserved_growth_bytes=20_000 * kb.GLOBAL_BYTES_PER_TOKEN))
+        self.assertEqual(plain.effective, shadowed.effective)
+        self.assertEqual(plain.action, shadowed.action)
+        self.assertEqual(plain.reason, shadowed.reason)
+
+    def test_shadow_ceiling_and_client_value(self):
+        body = make_body(max_tokens=30_000)
+        snap = make_snapshot(running=0, reserved_growth_bytes=0.0)
+        _, decision = kb.decide_budget(body, "cap", ceiling=2_000,
+                                       snapshot=snap)
+        self.assertEqual(decision.effective, 2_000)
+        self.assertEqual(decision.shadow_cap, 2_000)
+        self.assertEqual(decision.shadow_decision, "same")
+
+    def test_shadow_rejected_both(self):
+        body = make_body()
+        snap = make_snapshot(free_bytes=2 * kb.GLOBAL_BYTES_PER_TOKEN,
+                             running=5,
+                             reserved_growth_bytes=2 * kb.GLOBAL_BYTES_PER_TOKEN)
+        _, decision = kb.decide_budget(body, "cap", snapshot=snap)
+        self.assertEqual(decision.action, "error")
+        self.assertEqual(decision.shadow_decision, "rejected-both")
+
+    def test_fallback_path_shadow_na(self):
+        _, decision = kb.decide_budget(make_body(), "cap", snapshot=None)
+        self.assertEqual(decision.shadow_decision, "n/a")
+        self.assertEqual(decision.shadow_cap, -1)
+        self.assertEqual(decision.reserved_growth_status, "n/a")
+
+    def test_log_fields_carry_shadow(self):
+        snap = make_snapshot(running=1,
+                             reserved_growth_bytes=100 * kb.GLOBAL_BYTES_PER_TOKEN)
+        _, decision = kb.decide_budget(make_body(), "cap", snapshot=snap)
+        fields = decision.log_fields()
+        self.assertIn("reserved~=%d" % (100 * kb.GLOBAL_BYTES_PER_TOKEN), fields)
+        self.assertIn("shadow_cap=%d" % decision.shadow_cap, fields)
+        self.assertIn("shadow=%s" % decision.shadow_decision, fields)
+        self.assertIn("age=%.1fs" % decision.snapshot_age, fields)
+
+    def test_cache_snapshot_carries_reserved_status(self):
+        text = ('gewell:kv_cache_capacity_bytes{tier="gpu"} %d\n'
+                'gewell:kv_cache_free_bytes{tier="gpu"} %d\n'
+                'gewell:kv_cache_reserved_growth_bytes{tier="gpu"} %d\n'
+                % (CAPACITY_BYTES, FREE_BYTES, 123 * kb.GLOBAL_BYTES_PER_TOKEN))
+        cache = kb.CapacityCache(lambda: text, ttl=2.0, max_age=10.0)
+        snap = cache.snapshot()
+        self.assertEqual(snap.reserved_growth_status, "ok")
+        self.assertEqual(snap.reserved_growth_bytes,
+                         123 * kb.GLOBAL_BYTES_PER_TOKEN)
+        text = ('gewell:kv_cache_capacity_bytes{tier="gpu"} %d\n'
+                'gewell:kv_cache_free_bytes{tier="gpu"} %d\n'
+                % (CAPACITY_BYTES, FREE_BYTES))
+        cache = kb.CapacityCache(lambda: text, ttl=2.0, max_age=10.0)
+        self.assertEqual(cache.snapshot().reserved_growth_status, "missing")
+        text = ('gewell:kv_cache_capacity_bytes{tier="gpu"} %d\n'
+                'gewell:kv_cache_free_bytes{tier="gpu"} 100\n'
+                'gewell:kv_cache_reserved_growth_bytes{tier="gpu"} 101\n'
+                % CAPACITY_BYTES)
+        cache = kb.CapacityCache(lambda: text, ttl=2.0, max_age=10.0)
+        self.assertEqual(cache.snapshot().reserved_growth_status, "invalid")
 
 
 if __name__ == "__main__":

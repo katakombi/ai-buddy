@@ -26,6 +26,20 @@ measured 2026-12-04, corrected for review findings R61-R66):
 A missing or unreadable reclaimable metric stays 0, so the base then equals
 the old free base (backward compatible).
 
+R130 (shadow evaluation only): the native reserved-growth formula
+
+    shadow_base = base - reserved_growth_tokens   reserved growth subtracted
+    shadow_room = min(horizon, shadow_base)        instead of the R63 divisor
+    shadow_cap = shadow_room - prompt_tokens - margin
+
+is computed in parallel on the dynamic path and logged, but never applied:
+the R100 formula above stays the only one that sets the effective budget.
+``reserved_growth_bytes`` (gpu tier) is parsed separately and its presence
+is distinguished from a real zero; an inconsistent reading (reserved growth
+beyond free or capacity) marks the shadow as invalid, never the primary
+decision. Reserved bytes are converted to tokens by rounding UP, so the
+shadow is at least as conservative as the byte-exact reservation.
+
 ``preferred_min`` (4096 by default) is diagnostic only: it is reported in the
 decision but never enforced (R62). When no positive budget remains,
 ``decide_budget`` returns an error decision instead of inflating the cap; the
@@ -72,18 +86,20 @@ METRIC_CAPACITY = "gewell:kv_cache_capacity_bytes"
 METRIC_FREE = "gewell:kv_cache_free_bytes"
 METRIC_USED = "gewell:kv_cache_used_bytes"
 METRIC_RECLAIMABLE = "gewell:kv_cache_reclaimable_bytes"
+METRIC_RESERVED_GROWTH = "gewell:kv_cache_reserved_growth_bytes"
 METRIC_BUDGET = "gewell:kv_budget_bytes"
 METRIC_RUNNING = "vllm:num_requests_running"
 
 # Pool metrics carry a tier label; only the gpu tier is the pool a request
 # competes for. budget_bytes and running are unlabelled gauges.
 GPU_TIER_METRICS = frozenset({METRIC_CAPACITY, METRIC_FREE, METRIC_USED,
-                              METRIC_RECLAIMABLE})
+                              METRIC_RECLAIMABLE, METRIC_RESERVED_GROWTH})
 GPU_TIER_MARKER = 'tier="gpu"'
 _POOL_KEYS = {METRIC_CAPACITY: "capacity_bytes",
               METRIC_FREE: "free_bytes",
               METRIC_USED: "used_bytes",
-              METRIC_RECLAIMABLE: "reclaimable_bytes"}
+              METRIC_RECLAIMABLE: "reclaimable_bytes",
+              METRIC_RESERVED_GROWTH: "reserved_growth_bytes"}
 _PLAIN_KEYS = {METRIC_BUDGET: "budget_bytes",
                METRIC_RUNNING: "running"}
 
@@ -176,6 +192,11 @@ class KvSnapshot:
     free_bytes: float = 0.0
     used_bytes: float = 0.0
     reclaimable_bytes: float = 0.0
+    reserved_growth_bytes: float = 0.0
+    # R130: distinguishes a missing/invalid reserved-growth reading from a
+    # real zero: "ok" | "missing" | "invalid" (reserved bytes beyond free
+    # or capacity are inconsistent, never data)
+    reserved_growth_status: str = "missing"
     budget_bytes: float = 0.0
     running: int = 0
     metrics_present: bool = False
@@ -196,6 +217,19 @@ class KvSnapshot:
         return int(self.reclaimable_bytes // GLOBAL_BYTES_PER_TOKEN)
 
     @property
+    def reserved_tokens(self):
+        """Reserved growth in tokens, rounded UP (R130, conservative).
+
+        A partially covered page still reserves a whole page, so rounding
+        up subtracts at least as many tokens as the byte-exact reservation
+        covers; rounding down could over-admit the shadow budget. 0 when
+        the metric is missing or invalid (status != "ok").
+        """
+        if self.reserved_growth_status != "ok":
+            return 0
+        return -(-int(self.reserved_growth_bytes) // GLOBAL_BYTES_PER_TOKEN)
+
+    @property
     def capacity_tokens(self):
         """Physical pool size in tokens; 0 when the capacity is unknown."""
         if not self.capacity_bytes or self.capacity_bytes <= 0:
@@ -209,6 +243,25 @@ class KvSnapshot:
 # ---------------------------------------------------------------------------
 # 2. metric acquisition and thread-safe cache
 # ---------------------------------------------------------------------------
+
+def _reserved_growth_status(got):
+    """Classify the parsed reserved-growth reading (R130).
+
+    "missing" when the metric was absent (or rejected as non-finite or
+    negative by parse_metrics), "invalid" when the value contradicts the
+    pool (reserved growth beyond free bytes or capacity -- reserved pages
+    are drawn from the free pool, so this cannot be data), "ok" otherwise.
+    Only the shadow formula uses the status; the primary path never does.
+    """
+    if "reserved_growth_bytes" not in got:
+        return "missing"
+    reserved = got["reserved_growth_bytes"]
+    capacity = got.get("capacity_bytes")
+    free = got.get("free_bytes")
+    if (capacity is not None and reserved > capacity) or \
+            (free is not None and reserved > free):
+        return "invalid"
+    return "ok"
 
 class CapacityCache:
     """Thread-safe, single-flight reader bound to exactly one upstream.
@@ -284,6 +337,9 @@ class CapacityCache:
                         free_bytes=got.get("free_bytes", 0.0),
                         used_bytes=got.get("used_bytes", 0.0),
                         reclaimable_bytes=got.get("reclaimable_bytes", 0.0),
+                        reserved_growth_bytes=got.get("reserved_growth_bytes",
+                                                       0.0),
+                        reserved_growth_status=_reserved_growth_status(got),
                         budget_bytes=got.get("budget_bytes", 0.0),
                         running=int(got.get("running", 0) or 0),
                         metrics_present=True,
@@ -453,16 +509,27 @@ class BudgetDecision:
     ceiling: int = -1
     margin: int = 1024
     below_preferred: bool = False
+    # R130 shadow evaluation (dynamic path only; never applied):
+    # reserved_growth_bytes -1 when missing/invalid, else the parsed value
+    reserved_growth_bytes: float = -1.0
+    reserved_growth_status: str = "n/a"  # ok | missing | invalid | n/a
+    shadow_cap: int = -1           # effective shadow cap; -1 = shadow error
+    shadow_decision: str = "n/a"   # same | diff | rejected-admitted |
+                                   # admitted-rejected | rejected-both |
+                                   # missing | invalid | n/a
 
     def log_fields(self):
         """Compact, content-free key=value string for the request log."""
         return ("mode=%s action=%s requested=%s prompt~=%d free~=%d "
                 "reclaim~=%d base~=%d horizon=%d running=%d age=%.1fs "
-                "eff=%d reason=%s below_preferred=%s"
+                "eff=%d reason=%s below_preferred=%s "
+                "reserved~=%d shadow_cap=%d shadow=%s"
                 % (self.mode, self.action, self.requested, self.prompt_tokens,
                    self.free_tokens, self.reclaimable_tokens, self.base_tokens,
                    self.horizon, self.running, self.snapshot_age,
-                   self.effective, self.reason, self.below_preferred))
+                   self.effective, self.reason, self.below_preferred,
+                   int(self.reserved_growth_bytes), self.shadow_cap,
+                   self.shadow_decision))
 
 
 def _decision(mode, action, reason, effective=0, **fields):
@@ -628,6 +695,49 @@ def decide_budget(body, mode, ceiling=-1, margin=1024, fallback=4096,
                   horizon=horizon, running=snapshot.running,
                   snapshot_age=snapshot.age())
 
+    # R130 shadow evaluation (evaluation only, never applied): compute the
+    # native reserved-growth raw cap in parallel to the R100 formula below.
+    # shadow_raw <= 0 means the shadow errors; shadow_raw is None when the
+    # reserved-growth metric is missing or invalid. The closure classifies
+    # the primary/shadow outcome at every dynamic exit below.
+    shadow_status = snapshot.reserved_growth_status
+    if shadow_status == "ok":
+        shadow_base = base_tokens - snapshot.reserved_tokens
+        if shadow_base <= 0:
+            shadow_raw = 0
+        else:
+            shadow_room = min(horizon, shadow_base) if horizon else shadow_base
+            shadow_raw = shadow_room - prompt - margin
+    else:
+        shadow_raw = None
+
+    def shadow_fields(action, effective):
+        if shadow_status != "ok":
+            return {"reserved_growth_bytes": -1.0,
+                    "reserved_growth_status": shadow_status,
+                    "shadow_cap": -1, "shadow_decision": shadow_status}
+        if shadow_raw <= 0:
+            return {"reserved_growth_bytes": snapshot.reserved_growth_bytes,
+                    "reserved_growth_status": shadow_status,
+                    "shadow_cap": -1,
+                    "shadow_decision": ("rejected-both" if action == "error"
+                                        else "admitted-rejected")}
+        shadow_cap = (min(client_value, shadow_raw)
+                      if client_value is not None else shadow_raw)
+        if ceiling > 0:
+            shadow_cap = min(shadow_cap, ceiling)
+        # effective == 0 for a kept client limit: compare the client value
+        primary_applied = effective if effective else (client_value or 0)
+        if action == "error":
+            decision = "rejected-admitted"
+        elif shadow_cap == primary_applied:
+            decision = "same"
+        else:
+            decision = "diff"
+        return {"reserved_growth_bytes": snapshot.reserved_growth_bytes,
+                "reserved_growth_status": shadow_status,
+                "shadow_cap": shadow_cap, "shadow_decision": decision}
+
     if base_tokens <= 0:
         # R61: the pool is genuinely exhausted (nothing free and nothing
         # reclaimable). Never fall back to the full horizon and never treat
@@ -637,7 +747,8 @@ def decide_budget(body, mode, ceiling=-1, margin=1024, fallback=4096,
         # never depends on whether live metrics happen to be available.
         reason = ("prompt-too-large" if horizon and prompt + margin >= horizon
                   else "kv-pool-exhausted")
-        return body, _decision(**common, action="error", reason=reason)
+        return body, _decision(**common, action="error", reason=reason,
+                               **shadow_fields("error", 0))
 
     # R63: conservative fair share. gewell's admission already reserves the
     # worst case of running requests, so this divisor double-counts on
@@ -647,7 +758,9 @@ def decide_budget(body, mode, ceiling=-1, margin=1024, fallback=4096,
     # R100: the share is computed over the reclaimable-aware base.
     share = base_tokens // max(1, snapshot.running + 1)
     if share <= 0:
-        return body, _decision(**common, action="error", reason="kv-pool-exhausted")
+        return body, _decision(**common, action="error",
+                               reason="kv-pool-exhausted",
+                               **shadow_fields("error", 0))
     room = min(horizon, share) if horizon else share
     raw_cap = room - prompt - margin
     if raw_cap <= 0:
@@ -660,7 +773,8 @@ def decide_budget(body, mode, ceiling=-1, margin=1024, fallback=4096,
             reason = "prompt-too-large"
         else:
             reason = "kv-budget-insufficient"
-        return body, _decision(**common, action="error", reason=reason)
+        return body, _decision(**common, action="error", reason=reason,
+                               **shadow_fields("error", 0))
 
     effective = raw_cap
     if ceiling > 0:
@@ -672,16 +786,19 @@ def decide_budget(body, mode, ceiling=-1, margin=1024, fallback=4096,
         # when it cannot fit the estimated budget (instead of a gewell 400).
         if client_value <= effective:
             return body, _decision(**common, action="kept", reason="client-limit",
-                                   below_preferred=below)
+                                   below_preferred=below,
+                                   **shadow_fields("kept", 0))
         effective = min(client_value, effective)
         payload["max_tokens"] = effective
         reason = "below-preferred-min" if below else "dynamic-cap"
         return (json.dumps(payload).encode(),
                 _decision(**common, action="capped", effective=effective,
-                          reason=reason, below_preferred=below))
+                          reason=reason, below_preferred=below,
+                          **shadow_fields("capped", effective)))
 
     payload["max_tokens"] = effective
     reason = "below-preferred-min" if below else "dynamic-filled"
     return (json.dumps(payload).encode(),
             _decision(**common, action="filled", effective=effective,
-                      reason=reason, below_preferred=below))
+                      reason=reason, below_preferred=below,
+                      **shadow_fields("filled", effective)))
