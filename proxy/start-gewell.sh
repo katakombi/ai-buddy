@@ -27,7 +27,7 @@
 #
 # Tunables (environment):
 #   GEWELL_HOME, GEWELL_GPU, GEWELL_HOST, GEWELL_PORT, GEWELL_MODEL_ID,
-#   GEWELL_MAX_BATCH, GEWELL_KV_GPU_MIB, GEWELL_KV_CPU_MIB,
+#   GEWELL_MAX_BATCH, GEWELL_MAX_CONNECTIONS, GEWELL_KV_GPU_MIB, GEWELL_KV_CPU_MIB,
 #   GEWELL_MTP_DEPTH, GEWELL_PREFILL_BATCH_TOKENS, GEWELL_LOG_FORMAT,
 #   GEWELL_IMAGE_MAX_SOFT_TOKENS, GEWELL_MODE
 set -euo pipefail
@@ -69,6 +69,7 @@ UPSTREAM_HOST="127.0.0.1"
 UPSTREAM_PORT="${GEWELL_UPSTREAM_PORT:-8890}"
 MODEL_ID="${GEWELL_MODEL_ID:-gemma-4-31b-g32}"
 MAX_BATCH="${GEWELL_MAX_BATCH:-2}"
+MAX_CONNECTIONS="${GEWELL_MAX_CONNECTIONS:-8}"
 KV_GPU_MIB="${GEWELL_KV_GPU_MIB:-3072}"   # measured ceiling for this card: 4096 OOMs on image prefill
 KV_CPU_MIB="${GEWELL_KV_CPU_MIB:-8192}"
 MTP_DEPTH="${GEWELL_MTP_DEPTH:-5}"
@@ -113,6 +114,7 @@ ARGS=(
   --prefill-batch-tokens "$PREFILL_BATCH_TOKENS"
   --image-max-soft-tokens "$IMAGE_MAX_SOFT_TOKENS"
   --max-batch "$MAX_BATCH"
+  --max-connections "$MAX_CONNECTIONS"
   --model "$MODEL_ID"
   --host "$SERVER_HOST"
   --port "$SERVER_PORT"
@@ -161,7 +163,7 @@ mkdir -p "$LOG_DIR"
 FREE_MIB="$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits -i "$GPU_ID" 2>/dev/null || echo '?')"
 echo "Starting gewell on GPU$GPU_ID (free: ${FREE_MIB} MiB), mode=$MODE"
 echo "  gewell: $SERVER_HOST:$SERVER_PORT   client: $HOST:$PORT   model id '$MODEL_ID'"
-echo "  kv gpu ${KV_GPU_MIB} MiB (~$(( (KV_GPU_MIB - 430) * 1024 * 1024 / 26870 / 1000 ))k token horizon), kv cpu ${KV_CPU_MIB} MiB, max-batch $MAX_BATCH, mtp-depth $MTP_DEPTH"
+echo "  kv gpu ${KV_GPU_MIB} MiB (~$(( (KV_GPU_MIB - 430) * 1024 * 1024 / 26870 / 1000 ))k token horizon), kv cpu ${KV_CPU_MIB} MiB, max-batch $MAX_BATCH, max-connections $MAX_CONNECTIONS, mtp-depth $MTP_DEPTH"
 echo "  log:      $LOG"
 echo "  metrics:  $METRICS_CSV"
 echo "  mtp stats: $MTP_STATS"

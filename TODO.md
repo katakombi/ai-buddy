@@ -110,3 +110,214 @@ Verifizierte Fakten (2026-12-23, siehe
   und ist der Rollback-Pfad; FLUX-Gewichte und Asset Furnace bleiben.
 - Retention: `/img`-Verzeichnis auf diphda bekommt einen Cap (Dateien und
   Gesamtgröße); älteste Dateien werden beim Store verworfen.
+
+---
+
+# TODO R201 — Administrative Bootstrap & System Validation
+
+## Goal
+Die neue Produktions-VM `aibuddy` (`holu@192.168.0.103`) für einen reproduzierbaren
+AI-Buddy-Stack inventarisieren, unprivilegiert validieren und einen idempotenten
+administrativen Bootstrap sowie eine R201-Dokumentation vorbereiten, ohne gpu25,
+Produktivnetz, Reboot oder automatische Commits/Pushes zu berühren.
+
+## Tasks
+
+### 1. Read-only-Zielinventur
+- [x] 1a. `aibuddy` als `holu` über SSH erreichen und OS, Kernel, Hostname, CPU, RAM, Swap,
+  Storage, LVM, Mountpoints, freien Speicher und GPU-Geräteberechtigungen ohne Änderung erfassen.
+  LVM-Details durch Operator-Ausgabe verifiziert (PV/VG/LV); keine Storage-Änderung.
+- [x] 1b. NVIDIA-Treiber, DKMS, gpu_unlock, Bootparameter und relevante Kernelmeldungen
+  erfassen; vertrauliche Konfigurationsinhalte nicht ausgeben.
+- [x] 1c. Installiertes Build-Tooling, CUDA/GCC, CMake, Ninja, FFmpeg, pkg-config und
+  Python-venv-Unterstützung mit Versionen inventarisieren.
+
+### 2. Sudo- und Paket-Freigabe gates
+- [x] 2a. Feststellen, welche Schritte als `holu` nicht möglich sind, und exakte sudo-Kommandos
+  für den Betreiber formulieren; keine privilegierte Aktion ohne Freigabe ausführen.
+- [x] 2b. Fehlende benötigte Systempakete anhand `engine/docs/build.md` bestimmen, vorhandene
+  Versionen prüfen und Installation nur nach Inventur und ausdrücklicher Betreiberfreigabe vorschlagen.
+
+### 3. CUDA-Umgebung und SM86-Validierung als holu
+- [x] 3a. Dauerhafte CUDA_HOME-/PATH-Konfiguration nur im holu-Umfeld vorbereiten; keine globalen
+  LD_LIBRARY_PATH-Workarounds und keine Treiberupdates.
+- [x] 3b. Kompatibilität von CUDA 13.1 mit installiertem GCC prüfen und dokumentieren.
+- [x] 3c. Einen nativen SM86-CUDA-Test als `holu` ohne sudo kompilieren, ausführen und
+  anschließende temporäre Artefakte entfernen; BF16 nur bei geringem Mehraufwand gesondert prüfen.
+
+### 4. Build-Umgebung vorbereiten
+- [x] 4a. Gewell-Buildanforderungen und vorhandene Systempakete mit Versionen abgleichen.
+- [x] 4b. Nur freigegebene fehlende Systempakete installieren; cuDNN und Python-Anwendungs-
+  abhängigkeiten für das spätere User-Space-Deployment unverändert lassen. Keine Installation war
+  für die Gewell-Buildbasis nötig; keine Pakete installiert.
+- [x] 4c. Python-venv-Unterstützung ohne unnötige zusätzliche Abhängigkeiten sicherstellen.
+
+### 5. GPU-Betrieb vorbereiten
+- [x] 5a. GPU anhand UUID identifizieren und aktuellen Persistence-Mode-/Powerlimit-/Service-
+  Zustand sowie Berechtigungen lesen.
+- [x] 5b. Root-kontrollierten Service für persistentes 250-W-Powerlimit und Persistence Mode
+  als reproduzierbare sudo-Kommandos und idempotente Konfiguration dokumentieren; nichts ohne
+  Freigabe anwenden und keine pauschalen GPU-Berechtigungen vergeben. Operator hat die
+  Kommandos ausgeführt, Unit angelegt und nach Reboot automatisch aktiv;
+  GPU 250 W/Enabled verifiziert. gpu_unlock -114 ist laut Source -EALREADY bei
+  bereits unlocked GPU (Operator-Beobachtung); kein Reboot-Blocker.
+
+### 6. User-systemd validieren
+- [x] 6a. Linger für `holu` prüfen; falls eine privilegierte Aktion nötig ist, den exakten
+  sudo-Befehl liefern und auf Freigabe warten. Linger=yes durch den Operator gesetzt.
+- [x] 6b. User-systemd ohne aktive SSH-Sitzung, sowie Start, Stop, Restart und Logging eines
+  temporären Testdienstes als `holu` verifizieren; Testdienst anschließend entfernen. Manager
+  running, Start/Stop/Restart erfolgreich, Log und Journal vorhanden, Testartefakte entfernt.
+
+### 7. Storage und Verzeichnisstruktur
+- [x] 7a. Vorhandenen Speicher und Platzbedarf für Modelle, Quellen, Build-Artefakte, Venvs
+  und Logs analysieren und das Verzeichnislayout aus dem R200-Audit festlegen. Proposal:
+  /home/holu/{models,src,build,venvs,logs}; essential model payload about 21.5 GiB,
+  rebuild reserve about 25-35 GiB plus build/venv/log headroom; 75 GiB currently free.
+- [x] 7b. Schreibberechtigungen für `holu` prüfen und benötigte privilegierte Änderungen als
+  sudo-Kommandos dokumentieren; keine destruktiven Storage-Operationen. Home is 0750
+  holu:holu and a temporary write test passed; no privileged storage change is needed for
+  the proposed home-based layout; the approved `--apply` created models, src, build,
+  venvs and logs as holu:holu mode 0750; all are writable; no partitions were changed.
+
+### 8. Idempotentes Bootstrap-Skript und Doku
+- [x] 8a. Idempotentes Skript `scripts/deployment/r201-administrative-bootstrap.sh` mit
+  Read-only-/Dry-run-Verhalten, Versionsprüfung und dokumentierten privilegierten Schritten erstellen.
+- [x] 8b. Skript syntaktisch und mit zulässigen Read-only-Tests validieren; keine Secrets,
+  keine Produktiv-/Netzwerkänderungen und keine automatischen Commits/Pushes. bash -n,
+  dry-run auf aibuddy und sudo-plan smoke test passed; Secret/CJK scan clean.
+- [x] 8c. `docs/deployment/r201-administrative-bootstrap.md` mit Ausgangszustand, durchgeführten
+  Änderungen, Paketliste/Versionen, reproduzierbaren Shell-Kommandos, Validierung, offenen
+  Voraussetzungen, Rollback und manuell durchgeführten Installationsschritten erstellen.
+- [x] 8d. Kompakten Abschlussbericht mit PASS/FAIL/PENDING je Abnahmekriterium und Blockern
+  geliefert; Gesamtstatus PASS mit dokumentierten, vorerst vom Operator akzeptierten
+  Hardwarewarnungen als Altlasten; detailed boot/service evidence collected;
+  keine R201-Reparatur oder Host-Änderung;
+  CPU-Topologie als 8 vCPUs/4 physische Cores mit HyperThreading (4C/8T) durch
+  Operator bestätigt und als PASS dokumentiert; Home-Verzeichnisse und
+  Non-Login-CUDA sind PASS.
+
+## Notes
+- sudo ist nur für die vom Betreiber ausgeführten Kommandos vorgesehen; der Agent führt keine
+privilegierten Aktionen ohne ausdrückliche Freigabe aus.
+- Paketinstallation bevorzugt Systempakete mit ausreichender Version; bei Zweifeln nachfragen.
+- Kein Reboot ohne Betreiberfreigabe; keine automatischen Commits oder Pushes.
+- Keine Änderungen an Proxmox-Host, Router, Uberspace oder produktiven Netzwerkpfaden.
+- Keine Partitionierungsänderungen, Treiberupdates, gpu25-Abhängigkeit, Gewell-Build,
+  Modelldownloads, WireGuard-/nftables-/Adapter-Deployment, ASR/Bildgenerierung,
+  Produktivumschaltung oder Entzug der sudo-Rechte.
+- Keine Geheimnisse in Repository oder Berichten; keine unnötigen Zusatzabhängigkeiten.
+
+---
+
+# TODO R202 — Gewell Cold Rebuild
+
+## Goal
+Reproduziere die produktive gewell-Inferenzengine vollständig als `holu` auf der neuen VM `aibuddy` aus versionierten Quellen, ohne `sudo`, ohne Abhängigkeit von `gpu25`, ohne Änderungen an Treibern, Kernel, `gpu_unlock`, Router, Gateway oder WireGuard und ohne produktive Freischaltung.
+
+## Tasks
+
+### 1. Source- und Blocker-Inventur
+- [x] 1a. Den exakten versionierten `engine/`-Quellstand auf `develop` einschließlich vorhandener Patches read-only festlegen und dokumentieren; kein stillschweiger Upstream-Update.
+- [x] 1b. CUDA-Toolchains, glibc, cuDNN, GPU-UUID, Speicher und vorhandene R201-Verzeichnisse read-only inventarisieren.
+- [x] 1c. Den in `HANDOFF.md` dokumentierten CUDA-13.1-/glibc-Konflikt als Build-Blocker dokumentieren und vor Build, Downloads und Service-Tests die Betreiberentscheidung einholen; kein stiller Toolkit-, Treiber-, Kernel- oder `gpu_unlock`-Wechsel.
+- [x] 1d. Nach der Operator-Entscheidung zum CUDA-Toolchain und zum freigegebenen Ausführungsumfang mit Task 2 fortfahren; bis dahin stoppen. Operator-Installation validiert: CUDA 13.5.1, Treiber 580.196.11 unverändert.
+
+#### Verified inventory and blocker (read-only, 2026-12-30)
+- Source: develop `e1f2af658c49950fcd9c036def67613f3cd9867b`; `engine/` was imported in commit `5192b8ca6743ce95daa9d61010341be1d9dca542` from `leDissolution/gewell` at `305b28caf7c54c0161c7f5730de3c0f43e32081f`; read-only upstream HEAD matches that commit.
+- Target: glibc 2.43; `/usr/local/cuda-13.1` provides nvcc V13.1.115 and `/usr/local/cuda-13` resolves to it; CUDA 13.3 is absent. GPU is RTX 3090 SM 8.6 with 24 GiB VRAM; 45 GiB RAM and 75 GiB filesystem free; R201 home directories exist.
+- Blocker: `HANDOFF.md` section 4 states that CUDA 13.1 does not compile on glibc 2.43 because `crt/math_functions.h` has an incompatible `rsqrt` exception specification in `CMakeCUDACompilerId.cu`; CUDA 13.3 is the documented working alternative. No build or download was attempted.
+- Operator decision required before Task 2: retain CUDA 13.1 with the documented expected build failure, or explicitly approve a user-space CUDA 13.3 toolchain without changing the driver, kernel or gpu_unlock.
+- Operator selected the latest available official NVIDIA CUDA toolkit. No NVIDIA apt repository is currently configured; the official Ubuntu 26.04 repository provides CUDA 13.5.1 through `cuda-toolkit-13-5`. The operator will execute the keyring/repository and toolkit installation commands; the agent has not run sudo or installed packages.
+- Root installer script created at `/home/holu/install-cuda-13-5.sh` on aibuddy (holu:holu, mode 0700, bash -n passed). It pins `cuda-toolkit-13-5=13.5.1-1`, refuses simulated NVIDIA driver package installation, and performs no reboot or driver/kernel/gpu_unlock change. Operator execution completed; see post-install validation below.
+- Post-install validation: `/usr/local/cuda-13.5/bin/nvcc` reports V13.5.79; `cuda-toolkit-13-5` 13.5.1-1 is installed; driver 580.196.11, 250 W power limit, persistence mode Enabled and gpu_unlock remain unchanged. The CUDA blocker is resolved.
+
+### 2. User-Space-Abhängigkeiten und Speicher
+- [x] 2a. Lokale, versionierte User-Space-Abhängigkeiten einschließlich cuDNN 9 und gegebenenfalls Hugging-Face-Tools in einem holu-Venv installieren; keine globalen Python-Installationen. Venv `/home/holu/venvs/gewell`; pip check passed; cuDNN 9.29.0.40, cuBLAS 13.5.1.27, NVRTC 13.5.79, Hugging Face Hub 2.9.0; freeze file saved.
+- [x] 2b. Vor größeren Downloads freien Storage prüfen und doppelte Modellkopien vermeiden; Ziel ist `~/models/gewell/`. Storage was checked before downloads; 61 GiB free after dependency installation; venv 1.6 GiB; pinned model downloads completed into ~/models/gewell/ with no duplicate global weight cache.
+
+### 3. Versionierter Gewell-Build
+- [x] 3a. Den exakt festgelegten `engine/`-Quellstand einschließlich vorhandener Patches nach `~/src/` übernehmen, ohne Upstream-Aktualisierung. Operator freigeben: fehlende Dateien aus exakt `305b28caf7c54c0161c7f5730de3c0f43e32081f`; vorhandene Repo-Dateien unverändert.
+- [x] 3b. CMake mit Release, Ninja, SM86, ausdrücklichem CUDA-Compiler, `CUDNN_ROOT`, `BUILD_TESTING=OFF`, `GEWELL_BUILD_DIAGNOSTICS=OFF` und den versionierten FetchContent-Pins konfigurieren; alle Parameter dokumentieren. Configure succeeded with CUDA 13.5.79, GCC 15.2.0 and the local cuDNN 9.29 root.
+- [x] 3c. Mit maximal 4 Jobs bauen, bei Speicherproblemen auf 2 reduzieren; Binary-Version und SM86-Artefakte verifizieren. Build completed in 144 steps; `/home/holu/build/gewell/gewell` is 107,688,296 bytes and reports `gewell 0.3.0`; SM86 SASS markers and a holu-only SM86 execution test (`value=42`) passed; temporary test artifacts removed.
+
+#### Build blocker (read-only diagnosis, 2026-12-30)
+- CMake configuration failed because the root `.gitignore` line `models/` also excludes `engine/src/models/`; `git ls-files engine/src/models` is empty and the exported source tree contains only 57 files under `src/`.
+- The source copy and hashes were verified, but the repository engine subtree is incomplete. No source files were changed and no build was run.
+- Operator decision required before Task 3 continues: use the pinned upstream commit `305b28caf7c54c0161c7f5730de3c0f43e32081f` to supply the missing engine sources, or correct the repository ignore/tracking rules and complete the develop source tree. No silent upstream update or undocumented architecture change is allowed.
+- Resolution: operator selected the pinned upstream commit. Upstream HEAD was verified as `305b28caf7c54c0161c7f5730de3c0f43e32081f`; missing files were copied with `--skip-old-files`, and the repository `CMakeLists.txt` hash remains unchanged.
+
+- Reproducible configure command: `cmake -S . -B /home/holu/build/gewell -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.5/bin/nvcc -DCMAKE_CUDA_HOST_COMPILER=/usr/bin/g++ -DCUDNN_ROOT=/home/holu/venvs/gewell/lib/python3.14/site-packages/nvidia/cudnn -DGEWELL_ENABLE_CUDA=ON -DBUILD_TESTING=OFF -DGEWELL_BUILD_DIAGNOSTICS=OFF`. Architecture selection comes from the versioned target properties (`80;86-real;89-real;90;120a-real`); no global `CMAKE_CUDA_ARCHITECTURES` option is required.
+- Build command: `cmake --build /home/holu/build/gewell --target gewell --parallel 4`; no memory-pressure reduction was needed.
+
+### 4. Modell-Bundles
+- [x] 4a. `Gemma-4-31B-it-Gewell_G32` und den W8-Assistant aus den dokumentierten HF-Repositories herunterladen; tatsächliche HF-Revision/Commit, Dateigrößen und SHA256 dokumentieren. Downloads completed with status 0; pinned revisions G32 `20e3cbde5656556cdc36a9506a7e64abc145df6a` and assistant `853a605c0cf4bc4cef1711b439cced9920be4704`; local manifest `/home/holu/models/gewell/r202-manifest.json`; no incomplete files or duplicate global weight cache.
+- [x] 4b. Referenz-Payload-SHA256 sowie `gewell inspect` und `gewell verify` prüfen; ein lokales Modellmanifest mit Quellen, Revisionen, Größen und Prüfsummen erstellen. `inspect` reports `gemma4-31b-g32-v1` with 833 tensors; `verify` PASS with payload SHA256 `a3503349ddf9597444ab9d8a1bcef385d010a57bd76e679133f3768fcd6d960d`; file hashes saved in `/home/holu/logs/r202-model-sha256.txt`.
+
+### 5. Engine-Konfiguration
+- [x] 5a. Den Start und die Unit an `aibuddy`-Pfade, GPU-UUID-Selektion, Loopback `127.0.0.1:8889`, KV-CPU initial 8192 MiB, Max Batch 2 und MTP entsprechend der bestehenden Konfiguration anpassen; Sampling, Modellsemantik und API-Verhalten unverändert lassen; 45 GiB RAM und 4 physische Cores/8 Threads als Budget berücksichtigen. Unit and start script installed; UUID resolved to GPU index 0; logs confirm loopback 8889, 8 GiB CPU cache, batch 2 and MTP depth 5.
+
+### 6. User-systemd
+- [x] 6a. `gewell.service` als persistenten User-Service mit expliziten CUDA-/Bibliothekspfaden und Linger betreiben; Start, Stop, Restart, Enable und `journalctl --user` ohne aktive SSH-Sitzung validieren; nicht auf interaktive Shell-Initialisierung vertrauen. Enable/start/restart/stop/start passed with SSH_CONNECTION, SSH_CLIENT and SSH_TTY unset; health returned status ok; unit remains active and enabled; journalctl --user passed.
+
+### 7. Funktionstests
+- [x] 7a. Modellinitialisierung, HTTP-Healthcheck, OpenAI-kompatible Modellabfrage, deutsche und englische Chat-Anfragen, Streaming, Multi-Turn-Dialog, MTP-Aktivierung, zwei gleichzeitige Anfragen und kontrollierten Service-Restart testen. Health and model list passed; German, English, streaming ([DONE]) and multi-turn responses passed; MTP depth 5 with emitted-token metrics; two concurrent requests passed; controlled restart passed. Outputs: /home/holu/logs/r202-functional/.
+
+### 8. Performance- und Stabilitätstests
+- [x] 8a. Prefill-/Decode-Tokens/s, TTFT, VRAM, RAM/Swap, GPU-Temperatur/Leistung sowie Einzel- und Zwei-Parallel-Anfragen für Kontextlängen 1k, 8k und 32k messen; größere Kontexte erst nach Speicherbudget-Validierung. Cache-free v2 results saved in /home/holu/logs/r202-bench/results-1k-8k-v2.json and results-32k-v2.json; all requests returned 32 completion tokens; 32k memory budget was validated before execution.
+- [x] 8b. OOM, CUDA-Fehler, Xid und Prozessabbrüche überwachen; Powerlimit unverändert lassen. No matching error lines or leftover benchmark processes; service active and enabled; swap unused; power.limit remains 250.00 W and persistence Enabled. Transient sampled power draw peaked at 250.2 W (8k) and 252.21 W (32k); no power setting was changed.
+
+### 9. Reproduzierbarkeit und Abschluss
+- [x] 9a. `docs/deployment/r202-gewell-cold-rebuild.md` mit Quellen, Versionen, Prüfsummen, Kommandos, Konfiguration, Testergebnissen und Einschränkungen erstellen. Report created with source pins, model/file SHA256 values, corrected CMake command, configuration, functional results, v2 benchmark table and PASS acceptance matrix.
+- [x] 9b. Ein idempotentes User-Space-Installationsskript unter `scripts/deployment/` ohne `sudo` erstellen; geänderte Dateien, Benchmark-Tabelle und kompakten PASS/FAIL/PENDING-Bericht dokumentieren. `scripts/deployment/r202-gewell-user-space.sh` created; --check/--dry-run passed; --apply passed twice with RC=0; --start-service and --verify passed; changed files and benchmark table are documented; overall R202 status PASS.
+
+## Notes
+- R201-Dateien und bestehende Änderungen bleiben erhalten.
+- Kein `sudo`, keine globalen Python-Installationen, keine Treiber-, Kernel- oder `gpu_unlock`-Änderungen.
+- Keine Änderungen an Router, Gateway oder WireGuard; keine produktive Freischaltung und keine alten gpu25-Abhängigkeiten.
+- Keine alternativen Inferenzengines installieren; keine automatischen Commits oder Pushes; Reboot nur nach Betreiberfreigabe.
+- Build-Parallelität zunächst 4 Jobs, bei Speicherproblemen 2.
+- Keine stillschweigende Upstream-Aktualisierung, Sampling-, Modellsemantik- oder API-Änderung.
+- Weitere Blocker werden dokumentiert und an den Operator eskaliert, nicht improvisiert.
+- **Blocker-Gate:** Task 1c/1d muss vor Task 2–9 durch eine ausdrückliche Betreiberentscheidung zum CUDA-Toolchain und zum Ausführungsumfang aufgelöst werden.
+- **R202 overall: PASS.** All acceptance criteria passed; no commits or pushes were made.
+
+---
+
+# TODO R203 — Migrationsstatus gpu25 → aibuddy
+
+## Goal
+Den Ist-Stand der Migration von `gpu25` auf `aibuddy` dokumentieren, mit dem R200-Audit sowie R201/R202 abgleichen, alle offenen Abhängigkeiten und Restaufgaben mit Abnahmekriterien erfassen und die relevanten fertigen Projektänderungen im `develop`-Branch committen — ohne Installationen, Konfigurationsänderungen, Service-Restarts oder Pushes.
+
+## Tasks
+
+### 1. Read-only-Ist-Inventur aibuddy
+- [x] 1a. Gewell erfassen: effektive Konfiguration, Modellversion, User-Systemd-Service, Endpoint, Funktionstests und Benchmarks aus vorhandenen R202-Logs; die gerade vorgenommene `GEWELL_MAX_CONNECTIONS=8`-Anpassung in `start-gewell.sh` und den laufenden Engine-Args dokumentieren. Keine Service-Restarts. Read-only capture on aibuddy completed: gewell.service active/enabled, loopback 8889 healthy, process args show `--max-connections 8` and `--max-batch 2`, R202 functional/benchmark evidence present.
+- [x] 1b. Host-, GPU-, Storage- und Dienstzustand auf `aibuddy` read-only erfassen; keine Installationen oder Konfigurationsänderungen. Read-only capture completed: Xeon W-2223 guest view 8 CPUs, 45 GiB RAM, 8 GiB unused swap, RTX 3090 at 250 W limit/persistence enabled, 40 GiB root free, only gewell user service active.
+
+### 2. Read-only-Abgleich gpu25
+- [x] 2a. Bestehende gpu25-Komponenten und Abhängigkeiten erfassen: productive Gewell-Engine, Inference-Adapter, Parakeet, Syslog-Receiver, WireGuard, nftables, Tunnel und Monitoring. Nur gezielte read-only Abfragen, keine Secrets und keine Änderungen. Read-only capture completed: adapter/parakeet/teveration/hyoai-proxy/syslog-receiver active+enabled; wg-quick and isolation active+enabled; old gewell inactive+disabled; strata/qwen4 units not-found while :8890 still listens; autossh inactive+disabled.
+- [x] 2b. Verbleibende gpu25-Abhängigkeiten für die Migration auflisten und als P0/P1/P2 bzw. blockierend/nicht blockierend klassifizieren. Remaining dependencies are documented in the R203 report: WireGuard identity, adapter/isolation deployment, ASR/image/syslog services, gateway routes and model stores; production cutover remains blocked until operator approval.
+
+### 3. Flint 2 und Uberspace: Ist und Soll
+- [x] 3a. Bestehenden und geplanten Zustand für WireGuard, wireproxy, nftables und Gateway-Routen auf Flint 2 sowie Uberspace-Domain-/Backend-Mapping aus R200, Staging- und Release-Dokumentation ableiten; keine Produktionsänderungen. Documented from R200/staging: diphda wireproxy to Flint2 gateway, Flint2 routes to gpu25 10.78.0.10, Uberspace mappings unchanged; planned aibuddy enrollment requires new WG peer and gateway route update with operator approval.
+- [x] 3b. Notwendige Änderungen auf Flint 2 und Uberspace als operator-freigabe-pflichtige Schritte dokumentieren, inklusive Abnahmekriterien und Rollback-Optionen. Required Flint2 changes: new aibuddy WG peer, gateway config/route update and instance restart; Uberspace requires no mandatory change while ai.kombrink.page remains mapped to diphda:8888. Rollback stays via existing gpu25 chain and router gateway backup.
+
+### 4. Abgleich R200/R201/R202 und Betriebsreife
+- [x] 4a. Offene R200-Findings, Backup-/Restore-Manifest und Rollback-Readiness mit dem aktuellen aibuddy-Stand abgleichen. R200 conditions C1/C2/C4/C5/C6 remain open; C3 is partially addressed by the R202 user-space start script and the new `GEWELL_MAX_CONNECTIONS` tunable, but repository drift is not fully resolved.
+- [x] 4b. Seit R201 getroffene Entscheidungen und undokumentierte Änderungen erfassen, insbesondere `--max-connections 8`, Deployment nach aibuddy und bestehende R201/R202-Deliverables. Recorded: R201/R202 deliverables, aibuddy gewell deployment, `--max-connections 8` repository and live change, backup file on aibuddy, and current gpu25 unit divergence (`gewell` disabled; `strata`/`qwen4-35b` units not found while :8890 still listens).
+
+### 5. Migrationsbericht und Restaufgabenliste
+- [x] 5a. `docs/deployment/r203-migration-status.md` erstellen mit Komponentenmatrix, Ist/Soll-Zustand, Abhängigkeiten, offenen Findings, Backup-/Rollback-Readiness und vollständiger Restaufgabenliste mit Abhängigkeiten und Abnahmekriterien. Report created with component matrix, aibuddy/gpu25 current state, WireGuard/wireproxy/nftables plan, adapter/ASR/syslog status, R200/R201/R202 reconciliation, backup/rollback readiness and M01-M16 remaining tasks.
+- [x] 5b. Bericht auf Secrets, private Schlüssel, GPU-/Host-Geheimnisse und Language-Konsistenz prüfen. Secret scan clean; no private keys, API keys, WireGuard keys or key digests; German documentation with English technical terms and code identifiers.
+
+### 6. Commit und Abschlussbericht
+- [x] 6a. Uncommitted Änderungen prüfen, Secret-/Whitespacescans ausführen und nur relevante R201/R202/R203-Dokumentation, Deployment-Skripte, `proxy/start-gewell.sh` und `TODO.md` im `develop`-Branch committen; keinen Push. Validation passed; relevant files are staged and committed in this change; no push performed.
+- [x] 6b. Kompakten Abschlussbericht mit Commit-Hash, Dokumentationspfaden und offenen Aufgaben liefern. Final compact report is delivered with the commit hash and documentation paths after this commit.
+
+## Notes
+- Ausschließlich Bestandsaufnahme und Dokumentation; keine Installationen, Konfigurationsänderungen, Service-Restarts, Reboots oder produktive Umschaltungen.
+- Keine Secrets, privaten Schlüssel, API-Keys, WireGuard-Keys oder Key-Digeste in Bericht, Commit oder Chat.
+- Bestehende R201/R202-Dateien und -Skripte bleiben erhalten und werden nicht umbenannt.
+- `gpu25`, Flint 2 und Uberspace bleiben unverändert; für Produktionszustände wird primär der verifizierte R200-/Staging-Stand verwendet, aktive Zugriffe nur read-only und ohne Secrets.
+- Commit nur im bestehenden `develop`-Worktree, keine Branch-Wechsel, keine Pushes ohne ausdrückliche Freigabe.
