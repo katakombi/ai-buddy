@@ -12,7 +12,11 @@
 # checks (gateway secret, trusted-gateway source IP) remain in force; this table
 # is the network-layer defence in depth. Nothing else in the ruleset is touched:
 # there is no default-deny, all other ports and services are unaffected.
-# The 8188 rules were added for the Teveration image service (IMG-02).
+# The 8188 rules were added for the Teveration image service (IMG-02). The
+# UDP 5514 rules were added for the R110 gateway syslog receiver (R207): the
+# receiver binds only the backend WireGuard address and allowlists the hub
+# 10.78.0.1, so these rules are network-layer defence in depth for the syslog
+# datagram path. Loopback remains accepted by the top rule.
 #
 # IPv6 note: the table is in the inet family, so the interface rules apply to
 # both address families. Traffic to 8886/5092/8188 over IPv6 can only match the
@@ -35,5 +39,7 @@ table inet aibuddy_isolation {
 		tcp dport 5092 ip saddr != 10.78.0.1 counter drop
 		tcp dport 8188 meta iifname != "aibuddy_backend" counter drop
 		tcp dport 8188 ip saddr != 10.78.0.1 counter drop
+		udp dport 5514 meta iifname != "aibuddy_backend" counter drop
+		udp dport 5514 ip saddr != 10.78.0.1 counter drop
 	}
 }

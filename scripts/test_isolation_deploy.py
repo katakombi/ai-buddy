@@ -39,6 +39,8 @@ EXPECTED_RULES = [
     'tcp dport 5092 ip saddr != 10.78.0.1 counter drop',
     'tcp dport 8188 meta iifname != "aibuddy_backend" counter drop',
     'tcp dport 8188 ip saddr != 10.78.0.1 counter drop',
+    'udp dport 5514 meta iifname != "aibuddy_backend" counter drop',
+    'udp dport 5514 ip saddr != 10.78.0.1 counter drop',
 ]
 
 # Full chain dump as rendered by "nft list chain" (normalized: no "meta").
@@ -54,6 +56,8 @@ _RULES_FULL = (
     '\t\ttcp dport 5092 ip saddr != 10.78.0.1 counter drop\n'
     '\t\ttcp dport 8188 iifname != "aibuddy_backend" counter drop\n'
     '\t\ttcp dport 8188 ip saddr != 10.78.0.1 counter drop\n'
+    '\t\tudp dport 5514 iifname != "aibuddy_backend" counter drop\n'
+    '\t\tudp dport 5514 ip saddr != 10.78.0.1 counter drop\n'
     '\t}\n}\n')
 _RULES_FULL_COUNTER_VALUES = (
     '\t\tiifname "lo" accept\n'
@@ -63,11 +67,13 @@ _RULES_FULL_COUNTER_VALUES = (
     '\t\ttcp dport 5092 ip saddr != 10.78.0.1 counter packets 0 bytes 0 drop\n'
     '\t\ttcp dport 8188 iifname != "aibuddy_backend" counter packets 0 bytes 0 drop\n'
     '\t\ttcp dport 8188 ip saddr != 10.78.0.1 counter packets 0 bytes 0 drop\n'
+    '\t\tudp dport 5514 iifname != "aibuddy_backend" counter packets 0 bytes 0 drop\n'
+    '\t\tudp dport 5514 ip saddr != 10.78.0.1 counter packets 0 bytes 0 drop\n'
     '\t}\n}\n')
 _CHAIN_TAIL = '\t}\n}\n'
 
 CHAIN_VARIANTS = {
-    # The happy path: exactly the seven expected rules in order.
+    # The happy path: exactly the nine expected rules in order.
     "full": _CHAIN_HEAD + _RULES_FULL,
     # Live nft renderings include the current counter values; the apply
     # script must normalize them away before comparing signatures.
@@ -78,7 +84,7 @@ CHAIN_VARIANTS = {
     "wrong-priority": _CHAIN_HEAD.replace("filter - 10", "filter - 20") + _RULES_FULL,
     # Wrong policy (would turn the chain into a default deny).
     "policy-drop": _CHAIN_HEAD.replace("policy accept", "policy drop") + _RULES_FULL,
-    # All seven rules present but the loopback accept moved to position two.
+    # All nine rules present but the loopback accept moved to position two.
     "wrong-order": (_CHAIN_HEAD
                     + '\t\ttcp dport 8886 iifname != "aibuddy_backend" counter drop\n'
                     + _RULE_LO
@@ -87,6 +93,8 @@ CHAIN_VARIANTS = {
                       '\t\ttcp dport 5092 ip saddr != 10.78.0.1 counter drop\n'
                       '\t\ttcp dport 8188 iifname != "aibuddy_backend" counter drop\n'
                       '\t\ttcp dport 8188 ip saddr != 10.78.0.1 counter drop\n'
+                      '\t\tudp dport 5514 iifname != "aibuddy_backend" counter drop\n'
+                      '\t\tudp dport 5514 ip saddr != 10.78.0.1 counter drop\n'
                       + _CHAIN_TAIL),
     # An extra rule that would bypass the isolation (accept before drops).
     "extra-rule": (_CHAIN_HEAD
@@ -310,6 +318,8 @@ class NftArtifactTests(unittest.TestCase):
     def test_only_protected_ports_filtered(self):
         ports = set(re.findall(r"tcp dport (\d+)", self.text))
         self.assertEqual(ports, {"8886", "5092", "8188"})
+        udp_ports = set(re.findall(r"udp dport (\d+)", self.text))
+        self.assertEqual(udp_ports, {"5514"})
 
     def test_no_foreign_table_or_global_rules(self):
         self.assertNotIn("flush ruleset", self.text)

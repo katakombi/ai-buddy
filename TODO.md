@@ -516,5 +516,109 @@ nur nach Betreiberfreigabe, keine Secrets in Logs/Berichten/Git.
 - [x] 5a. Idempotentes Installationsskript
   `scripts/deployment/r206-parakeet.sh` (sudo-frei, --check/--apply/--start). Created; --check/--verify pass on aibuddy.
 - [x] 5b. Bericht `docs/deployment/r206-parakeet-cold-rebuild.md` (secretfrei). Report written.
-- [ ] 5c. Secret-/Whitespace-/Language-Scan, relevante Änderungen auf develop
-  committen, kein Push.
+- [x] 5c. Secret-/Whitespace-/Language-Scan, relevante Änderungen auf develop
+  committen, kein Push. Committed fa9b46b (secretfrei, kein Push).
+
+# TODO R207 — Cutover Readiness, Integration und Rollback
+
+> **Ziel:** Die vollständige Produktionsmigration von gpu25 auf aibuddy
+> vorbereiten, **ohne** produktiven Traffic umzuleiten. Keine produktive
+> Gateway-Umschaltung, keine Änderungen/Restarts auf gpu25, keine Stilllegung
+> bestehender WireGuard-Peers. Firewall-/Router-Änderungen und Reboots nur nach
+> Betreiberfreigabe.
+>
+> **Inventierte Live-Base (`/etc/ai-buddy-gateway/config-prod.json`, Flint 2):**
+> `/llm`→10.78.0.10:8886, `/llm/v1/models`→10.78.0.10:8886 (discovery),
+> `/asr`→10.78.0.10:5092, `/images`→10.78.0.10:8188; Pools `llm-prod`,
+> `stt-prod`, `models-prod`; `trusted_proxies` 10.77.0.1/32; `keys-prod.json`
+> 10 Einträge. Secrets in `gateway-auth-prod.txt` (nicht ausgeben).
+
+## 1. Gateway-Konfiguration (vorbereiten, NICHT aktivieren)
+
+- [x] 1a. Bestehende produktive Gateway-Konfiguration auf Flint 2 inventarisieren
+  (read-only; Secrets nicht ausgeben). Live `config-prod.json` oben erfasst.
+- [x] 1b. Neue Konfiguration `config-prod-aibuddy.json` vorbereiten: LLM und
+  Model Discovery → `10.78.0.11:8886`, ASR → `10.78.0.11:5092`; Authentifizierung
+  (`upstream_secret_file`), Privileges, Resource Pools, KV-Budgetierung und Rate
+  Limits unverändert übernehmen. Created docs/deployment/r207/config-prod-aibuddy.json.
+- [x] 1c. Image-Route gesondert behandeln: `/images` bleibt auf gpu25
+  (`10.78.0.10:8188`, Teveration) bis zur Entscheidung; verbleibende
+  gpu25-Abhängigkeit dokumentieren. /images unchanged (operator decision).
+- [x] 1d. Syslog-Ziel `10.78.0.11:5514/UDP` klären (Gateway-Feld vs. Router-Log-
+  Forward) und in die neue Konfiguration einarbeiten, falls das Schema es trägt.
+  Finding: gateway schema has NO syslog field (DisallowUnknownFields rejects it;
+  LoggingConfig only level/requests/client_ip). Target is the router log forward;
+  carried in task 3a as an approval-gated Flint 2 change, not in the gateway config.
+- [x] 1e. Konfigurationsdiff gegen `config-prod.json` und Syntax-/Schema-
+  Validierung erstellen. Neue Konfiguration NICHT produktiv aktivieren. Diff =
+  three upstream changes only; JSON valid + schema field check ok; NOT activated.
+
+## 2. Uberspace
+
+- [x] 2a. Produktions- und Staging-Konfiguration auf direkte gpu25-Abhängigkeiten
+  überprüfen (`hyoai-config.json`, `keys.json`, wireproxy, Legacy-Proxy/HyoAI).
+  No direct gpu25 dependency: hyoai-config baseUrl is relative `/llm`; prod/staging
+  proxies forward via wireproxy (AllowedIPs 10.77.0.2/32 -> Flint 2 gateway), not
+  to gpu25. Legacy-Proxy/HyoAI on gpu25 is the retired chain, unreferenced.
+- [x] 2b. Notwendige Änderungen vorbereiten (falls vorhanden); keine Änderung ohne
+  Freigabe. Bestehende wireproxy-Tunnels (18888/18889) als Rollback-Pfad
+  dokumentieren. No Uberspace change required; the cutover is the Flint 2 gateway
+  route switch only. wireproxy tunnels 18888/18889 remain as the stable web layer
+  and rollback path.
+
+## 3. Netzwerk und Integration
+
+- [x] 3a. UDP 5514 in die Backend-Isolation aufnehmen (nur autorisierter Hub
+  10.78.0.1 + Loopback); **Betreiberfreigabe vor Firewall-Änderung**. Applied to
+  aibuddy (operator approved); UDP drop verified by counter (1 packet dropped).
+- [x] 3b. Alle neuen Backend-Dienste (gewell, adapter, parakeet, syslog) gemeinsam
+  testen. All four active+enabled; listeners correct; gewell/parakeet healthy;
+  adapter enforces trust (401 local, 200 from hub); syslog filters non-allowed
+  sources. Combined backend test passes.
+- [x] 3c. Falls möglich, isolierter Gateway-Test mit neuer Konfiguration auf einem
+  Nicht-Produktions-Port, ohne produktive Routen zu beeinflussen. Isolated instance
+  on 127.0.0.1:9200 with new config: listening routes=4 keys=10, 401 no-key on
+  /llm/v1/models and /asr; stopped+cleaned; prod untouched.
+- [x] 3d. Vollständigen Reboot-Test von aibuddy **nach separater Freigabe**;
+  danach WireGuard, Isolation, Gewell, Adapter, Parakeet und Syslog prüfen.
+  Rebooted (operator approved): all units active+enabled, isolation marker set,
+  WG bidirectional (ping 2/2, hub->parakeet 200), UDP-5514 rules persisted,
+  gewell/parakeet healthy, adapter trust enforced. PASS.
+
+## 4. Backup und Rollback
+
+- [x] 4a. Offene Backup-Findings aus R200 und R203 abarbeiten (z. B. C1/C2/C5,
+  diphda wireproxy-Backup, VM-Backup-Job). Inventarisiert: gpu25/Flint2/diphda
+  2026-12-20-Archive vorhanden; diphda wireproxy-Backup-Drift + wg.key 664-Rechte
+  (Finding); pve-prod SSH verweigert (kein VM-Backup-Zugriff); C2 (Isolation-
+  Versionierung) durch R204 erledigt.
+- [ ] 4b. VM-Backup von aibuddy vorbereiten und **nach Freigabe** durchführen.
+  BLOCKED: pve-prod (192.168.0.158) SSH verweigert (publickey,password); vzdump
+  muss vom Betreiber auf pve-prod ausgefuehrt werden. Kommando vorbereitet.
+- [x] 4c. WireGuard-Schlüssel und wireproxy-Konfiguration ausschließlich geschützt
+  sichern (hostlokal, 0700/0600, niemals Git). aibuddy WG-Key seit R204 in
+  ~/r204-wireguard (0700/0600); diphda wireproxy-Backup vorhanden. Finding:
+  diphda wg.key hat 664 (zu offen) — Betreiber-Hinweis.
+- [x] 4d. Reproduzierbarkeit der Modellbestände anhand gepinnter Revisionen und
+  Manifesten prüfen (gewell r202-manifest, parakeet pinned revision). PASS:
+  gewell r202-manifest.json vorhanden (revisionen+sha); parakeet pinned rev
+  2e2f9169… in R206-Report dokumentiert.
+- [x] 4e. Tatsächliche Funktionsfähigkeit der bisherigen gpu25-Produktionskette als
+  Rollback-Ziel verifizieren (read-only; keine gpu25-Änderung). BEFUND: gpu25
+  gewell :8889 ist DOWN (kein Listener); nur strata :8890 laeuft. Die gpu25-LLM-
+  Strecke (adapter -> gewell :8889) ist aktuell NICHT funktionsfaehig. Rollback-Ziel
+  fuer LLM degradiert; ein echter Rollback wuerde gpu25-gewell-Neustart erfordern
+  (Freigabe + gpu25-Aenderung, derzeit verboten).
+- [x] 4f. Exakte Cutover- und Rollback-Befehle einschließlich Healthchecks
+  vorbereiten. In docs/deployment/r207-cutover-readiness.md Abschnitt 6 dokumentiert.
+
+## 5. Abschluss
+
+- [x] 5a. Entscheidung bezüglich der bisherigen Bildgenerierung/Teveration
+  vorbereiten (empfohlen: gpu25-Route bis Entscheidung bestehen lassen).
+  Empfehlung in Bericht 5.1: /images bleibt auf gpu25 bis Entscheidung.
+- [x] 5b. Go/No-Go-Checkliste für R208 erstellen. 8-Punkte-Checkliste in Bericht
+  5.2; R208 ist No-Go solange Punkte 3-8 offen.
+- [x] 5c. Readiness-Status mit PASS/FAIL/BLOCKED dokumentieren. PASS fuer
+  Vorbereitung; R208 produktiver Wechsel No-Go (Punkte 3-8 offen).
+- [ ] 5d. Relevante secretfreie Änderungen auf develop committen; kein Push.
