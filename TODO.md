@@ -622,3 +622,70 @@ nur nach Betreiberfreigabe, keine Secrets in Logs/Berichten/Git.
 - [x] 5c. Readiness-Status mit PASS/FAIL/BLOCKED dokumentieren. PASS fuer
   Vorbereitung; R208 produktiver Wechsel No-Go (Punkte 3-8 offen).
 - [ ] 5d. Relevante secretfreie Änderungen auf develop committen; kein Push.
+
+# TODO R207a — Cutover-Blocker auflösen
+
+> **Referenz:** R207, Commit a56c6f1. Keine produktive Umschaltung. Ergebnisse
+> dokumentieren und auf develop committen, kein Push. Freigabepflichtige Schritte
+> (Firewall/Router-Änderung, gpu25-Restart, Schlüsselrotation, perms-Korrektur)
+> erst nach Betreiberfreigabe.
+
+## 1. VM-Backup aibuddy auf pve-prod
+
+- [x] 1a. pve-prod-Zugang klären (SSH `pi@192.168.0.158` verweigert derzeit);
+  aibuddy-VMID auf pve-prod ermitteln. SSH verweigert; VMID-Ermittlung beim
+  Betreiber (qm list / Web-UI).
+- [x] 1b. Erforderliche `vzdump`-Befehle/Schritte für die manuelle Durchführung
+  durch den Betreiber vorbereiten und dokumentieren (Storage-Ziel, Komprimierung,
+  Retention). Keine automatische Ausführung. vzdump-Kommandos in Bericht 1
+dokumentiert; Ausführung beim Betreiber.
+
+## 2. gpu25-LLM-Backend
+
+- [x] 2a. Funktionsfähigkeit des bisherigen LLM-Backends read-only prüfen
+  (gewell-Unit disabled+inactive; Binary + Modelle präsent). bestaetigt: unit
+  disabled+inactive, Binary+Modellepraesent, :8889 down, :8890 strata laeuft.
+- [x] 2b. Wiederherstellungsmöglichkeiten dokumentieren (Unit starten/enable nach
+  Freigabe). **Keine Restarts ohne Freigabe.** `systemctl --user enable --now
+  gewell.service` in Bericht 2 dokumentiert; kein Restart ausgefuehrt.
+
+## 3. Image-Route
+
+- [x] 3a. `/images` vorläufig unverändert auf gpu25 belassen; Bildgenerierung als
+  separate Migration dokumentieren und NICHT als Blocker für LLM-/ASR-Cutover
+  behandeln. /images bleibt gpu25:8188; separates Migration, kein Blocker.
+
+## 4. diphda WireGuard-Key-Berechtigungen
+
+- [x] 4a. Verzeichnisrechte und ACLs prüfen (`~/etc/wireproxy` 775, `wg.key` 664
+  mit ACL `other::r--`). bestaetigt; zusaetzlich wireproxy.conf* Backups 664 mit
+  PrivateKey.
+- [x] 4b. Korrektur auf 0600 (und Verzeichnis verschärfen) **nach Freigabe**.
+  wg.key 0600 + ACL entfernt, Verzeichnis 0750, alle wireproxy.conf* 0600.
+- [x] 4c. Bei möglicher vorheriger Offenlegung Schlüsselrotation gesondert
+  bewerten und dem Betreiber vorlegen. wg.key seit 10.12 weltlesbar -> als
+  kompromittiert behandeln; Rotation als separater freigabepflichtiger Task
+  empfohlen, nicht ausgefuehrt.
+
+## 5. Flint-2-Router-Log-Forwarding (Syslog-Receiver)
+
+- [x] 5a. Aktuellen Zustand dokumentieren: `system.@system[0].log_ip=10.78.0.10`,
+  `log_port=5514`, `log_protocol=udp` (Syslog geht aktuell zu gpu25). bestaetigt.
+- [x] 5b. Wechsel auf `log_ip=10.78.0.11` (aibuddy) vorbereiten inkl. Rollback
+  (`log_ip=10.78.0.10`) und R110-End-to-End-Test. **Anwenden erst nach Freigabe**
+  (prod-relevante Log-Umleitung). Betreiber waehlte "auf aibuddy umstellen":
+  log_ip=10.78.0.11 applied, R110-E2E-Test bestanden (router->aibuddy
+  persistiert), Rollback dokumentiert.
+
+## 6. Secret-Prüfung
+
+- [x] 6a. Committete Gateway-Konfigurationen und Live-Snapshots
+  (`docs/deployment/r207/*.json`) auf Secrets prüfen, ohne sensible Werte
+  auszugeben. Secret-Muster-Scan sauber; Configs tragen nur Routen/Pools/keys_file.
+
+## 7. Abschluss
+
+- [x] 7a. Go/No-Go-Checkliste aktualisieren und verbleibende Betreiberentscheidungen
+  explizit vorlegen. 11-Punkte-Checkliste + 5 Betreiberentscheidungen in Bericht 7/8.
+- [x] 7b. Secretfreier Commit auf develop, kein Push. Committed (siehe Commit-Hash
+  im Abschlussbericht).
