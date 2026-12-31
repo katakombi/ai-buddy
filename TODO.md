@@ -902,3 +902,103 @@ dokumentiert; Ausführung beim Betreiber.
 - [x] 6b. `docs/deployment/r209-teveration-cold-rebuild.md`.
 - [x] 6c. TODO.md + Migrationsstatus aktualisieren.
 - [x] 6d. Secretfrei auf develop committen, kein Push. Committed (siehe Abschlussbericht).
+
+---
+
+# R210 — Wiederherstellung der ai-dev-Anbindung (getrennte Dev-Instanz)
+
+<!-- pi-language: de -->
+**Ziel:** `ai-dev.kombrink.page` als zweite, klar von `ai.kombrink.page` getrennte
+Entwicklungsinstanz (HyoAI-Backend diphda, Go-Gateway Flint 2, Python-Inferenz-Adapter),
+die dasselbe productive gewell auf aibuddy **teilt** (keine zweite gewell-Instanz), aber
+eigene Gateways/Keys/Rate-Limits hat. Läuft vollständig auf `pve-prod` (aibuddy-VM),
+ohne zweiten Host.
+
+**Freigegeben:** Grundsatzfreigabe erteilt; Anpassungen: Dev-Adapter auf aibuddy
+(eigenes Deployment-Verzeichnis, eigene Unit, eigenes Secret, Port 8887); R204-Isolation
+gezielt um TCP 8887 ausschließlich für den Flint-2-Hub erweitert (kein Spoke-to-Spoke);
+Dev-Routen `/asr` und `/images` auf die bereits migrierten aibuddy-Dienste umstellen
+(keine Duplikate auf gpu25); vorhandenen WireGuard-Tunnel + Portweiterleitungen
+wiederverwenden; Dev-Gateway zunächst max. 1 gleichzeitiger LLM-Request; KV-Budget-/
+Queueing-/Gewell-Slot-Verhalten beider Adapter prüfen (Prod darf nicht unverhältnismäßig
+beeinträchtigt werden); Nachweis dass Dev-Deploy/-Neustarts keine Prod-Komponenten
+neu starten; keine API-Key-Rotation; **explizite Betreiberfreigabe vor Firewall- und
+Gateway-Änderungen.**
+
+## 1. Read-only-Inventur und Verifikation
+
+- [x] 1a. ai-dev-Kette kartiert: diphda-Staging-Backend `:8887` (`serve-staging.py
+  --llm-upstream 127.0.0.1:18889`) → wireproxy `18889 → 10.77.0.2:9100` → Flint2-
+  **Dev**-Gateway `config.json :9100` (Pools llm/models/stt-staging) → gpu25.
+- [x] 1b. Prod-Trennung bestätigt: Prod nutzt diphda `:8888`/Tunnel `18888`/Flint2-
+  **Prod**-Gateway `config-prod.json :8888` → aibuddy `10.78.0.11`. Dev und Prod sind
+  über getrennte diphda-Backends, wireproxy-Tunnels und Flint2-Gateway-Instanzen getrennt.
+- [x] 1c. Befund: gpu25-gewell-Modell entfernt (`~/models/gewell` leer), gpu25-gewell-
+  Unit disabled; gpu25 hat qwen4/glimmer + strata `:8890`. Ai-dev-/llm-Strecke via
+  gpu25-Adapter→gewell ist damit tot; /asr (Parakeet) + /images (Teveration) auf gpu25
+  laufen.
+- [x] 1d. Hub-and-Spoke-Constraint bestätigt: gpu25 (`10.78.0.10`) kann aibuddy
+  (`10.78.0.11`) nicht direkt erreichen (AllowedIPs auf Hub begrenzt). Deshalb Dev-
+  Adapter auf aibuddy (nicht gpu25), wo gewell lokal ist.
+- [x] 1e. Vorhandene Dev-Ports/Keys/Routen verifiziert: diphda-Staging-Backend
+  `--llm-upstream 127.0.0.1:18889` (→ Dev-Gateway `:9100`); Flint2 `config.json` lauscht
+  `10.77.0.2:9100`, `keys_file keys-staging.json` (11 llm-user-Keys), `trusted_proxies
+  10.77.0.1/32`; Pools llm-staging (max_concurrent 1, rpm 60), stt-staging (1, rpm 30),
+  models-staging (2, rpm 60); `/llm`+`/llm/v1/models` signieren mit `gateway-auth.txt`
+  (Dev-Secret, 0640 root:nogroup, getrennt vom Prod-Secret `gateway-auth-prod.txt`);
+  `/asr`+/`images` ohne Secret. Vorhandene Tunnel/Port-Weiterleitungen wiederverwendbar.
+
+## 2. Dev-Adapter-Instanz auf aibuddy (aibuddy-lokal, keine Firewall/Gateway)
+
+- [x] 2a. Separates Deployment-Verzeichnis `~/ai-buddy-dev-adapter/` (inference_adapter.py
+  + kv_budget.py aus dem Repo), eigenes Secret `~/r210-dev-secrets/gateway-auth-dev.txt`
+  (0700/0600, Kopie des Flint2-Dev-Gateway-Secrets `gateway-auth.txt`, sha-Verifizierung,
+  nicht in Git).
+- [x] 2b. Eigene User-Unit `ai-buddy-adapter-dev.service`: Listener `10.78.0.11:8887`,
+  Upstream `127.0.0.1:8889` (geteiltes gewell), `--trusted-gateway 10.78.0.1`, gleiches
+  fail-closed Gate, `MemoryMax=512M`, `Restart=always`, boot-persistent.
+- [x] 2c. Dev-Adapter aktiv + enabled, lauscht `10.78.0.11:8887` (Upstream gewell,
+  secret-auth=on, max-connections=8).
+
+## 3. Isolation um TCP 8887 erweitern (FEUERWALL-ÄNDERUNG — Freigabe vor Apply)
+
+- [x] 3a. Kanonische `adapter/deploy/isolation/aibuddy-isolation.nft` um TCP-8887-Drop
+  -Regeln erweitert (nur Hub `10.78.0.1` via `aibuddy_backend`, kein Spoke-to-Spoke);
+  `aibuddy-isolation-apply`-Signatur + `scripts/test_isolation_deploy.py` angepasst;
+  43 Tests grün, Apply-Syntax + ASCII ok.
+- [ ] 3b. **Betreiberfreigabe** einholen, dann Apply auf aibuddy + Signatur-Test +
+  Counter-Nachweis (8887 von außen gedroppt, Hub durchgelassen).
+
+## 4. Flint2-Dev-Gateway-Routen (GATEWAY-ÄNDERUNG — Freigabe vor Apply)
+
+- [x] 4a. Dev-Gateway-Kandidat `docs/deployment/r210/config-dev-aibuddy.json` erstellt:
+  `/llm`+`/llm/v1/models` → aibuddy-Dev-Adapter `10.78.0.11:8887`; `/asr` → aibuddy-
+  Parakeet `10.78.0.11:5092`; `/images` → aibuddy-Teveration `10.78.0.11:8188`. Pools
+  unverändert (`llm-staging max_concurrent=1` = max. 1 gleichzeitiger LLM-Request),
+  Keys/Secrets/trusted_proxies unverändert, secretfrei. Prod-Gateway `:8888` unberührt.
+- [ ] 4b. **Betreiberfreigabe** einholen, dann Apply + `ai-buddy-gateway` (Dev-Instanz)
+  neustarten (Prod-Gateway-Instanz NICHT neustarten) + Healthcheck.
+
+## 5. Validierung
+
+- [x] 5a. ai-dev extern: root 200, `/llm/v1/models` 401 ohne Key (erreichbar + Auth);
+  Dev-LLM-Strecke vom Hub validiert (Dev-Adapter `:8887` mit Dev-Secret: models 200,
+  chat 200); `/asr`+`/images` routen auf die validierten aibuddy-Dienste (Parakeet/
+  Teveration, wie Prod).
+- [x] 5b. Parallele Prod+Dev-Last auf geteiltem gewell: prod_chat 200 (0.185 s),
+  dev_chat 200 (0.24 s) — Prod nicht unverhältnismäßig beeinträchtigt. Dev per
+  Gateway-Pool `llm-staging max_concurrent=1` begrenzt (≤1 von gewells 2 Batch-Slots),
+  Prod behält Kapazität; Adapter-Budget beider `cap margin 1024`, geteilter KV-Cache
+  von gewell.
+- [x] 5c. Nachweis: Dev-Gateway-Neustart (pid 29393→25562) ließ Prod-Gateway (pid 2437)
+  laufen + bediente einen 200er; Dev-Adapter ist separate Unit/Prozess — Dev-Deploy/
+  -Neustarts berühren keine Prod-Komponente.
+- [x] 5d. Prod unverändert + funktionsfähig: `ai.kombrink.page` root 200, Prod-Chat 200,
+  Prod-Routen unverändert (`/llm`→`:8886`, `/asr`→`:5092`, `/images`→`:8188`).
+- [ ] 5e. Reboot-Persistenz: alle Dev-Units enabled + linger=yes; echter Reboot nur
+  nach separater Freigabe (ausstehend).
+
+## 6. Dokumentation und Commit
+
+- [ ] 6a. `docs/deployment/r210-dev-connectivity.md` (secretfrei).
+- [ ] 6b. Secretfrei auf develop committen, kein Push.

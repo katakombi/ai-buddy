@@ -35,6 +35,8 @@ EXPECTED_RULES = [
     'meta iifname "lo" accept',
     'tcp dport 8886 meta iifname != "aibuddy_backend" counter drop',
     'tcp dport 8886 ip saddr != 10.78.0.1 counter drop',
+    'tcp dport 8887 meta iifname != "aibuddy_backend" counter drop',
+    'tcp dport 8887 ip saddr != 10.78.0.1 counter drop',
     'tcp dport 5092 meta iifname != "aibuddy_backend" counter drop',
     'tcp dport 5092 ip saddr != 10.78.0.1 counter drop',
     'tcp dport 8188 meta iifname != "aibuddy_backend" counter drop',
@@ -52,6 +54,8 @@ _RULES_FULL = (
     '\t\tiifname "lo" accept\n'
     '\t\ttcp dport 8886 iifname != "aibuddy_backend" counter drop\n'
     '\t\ttcp dport 8886 ip saddr != 10.78.0.1 counter drop\n'
+    '\t\ttcp dport 8887 iifname != "aibuddy_backend" counter drop\n'
+    '\t\ttcp dport 8887 ip saddr != 10.78.0.1 counter drop\n'
     '\t\ttcp dport 5092 iifname != "aibuddy_backend" counter drop\n'
     '\t\ttcp dport 5092 ip saddr != 10.78.0.1 counter drop\n'
     '\t\ttcp dport 8188 iifname != "aibuddy_backend" counter drop\n'
@@ -63,6 +67,8 @@ _RULES_FULL_COUNTER_VALUES = (
     '\t\tiifname "lo" accept\n'
     '\t\ttcp dport 8886 iifname != "aibuddy_backend" counter packets 0 bytes 0 drop\n'
     '\t\ttcp dport 8886 ip saddr != 10.78.0.1 counter packets 0 bytes 0 drop\n'
+    '\t\ttcp dport 8887 iifname != "aibuddy_backend" counter packets 0 bytes 0 drop\n'
+    '\t\ttcp dport 8887 ip saddr != 10.78.0.1 counter packets 0 bytes 0 drop\n'
     '\t\ttcp dport 5092 iifname != "aibuddy_backend" counter packets 0 bytes 0 drop\n'
     '\t\ttcp dport 5092 ip saddr != 10.78.0.1 counter packets 0 bytes 0 drop\n'
     '\t\ttcp dport 8188 iifname != "aibuddy_backend" counter packets 0 bytes 0 drop\n'
@@ -73,7 +79,7 @@ _RULES_FULL_COUNTER_VALUES = (
 _CHAIN_TAIL = '\t}\n}\n'
 
 CHAIN_VARIANTS = {
-    # The happy path: exactly the nine expected rules in order.
+    # The happy path: exactly the eleven expected rules in order.
     "full": _CHAIN_HEAD + _RULES_FULL,
     # Live nft renderings include the current counter values; the apply
     # script must normalize them away before comparing signatures.
@@ -89,6 +95,8 @@ CHAIN_VARIANTS = {
                     + '\t\ttcp dport 8886 iifname != "aibuddy_backend" counter drop\n'
                     + _RULE_LO
                     + '\t\ttcp dport 8886 ip saddr != 10.78.0.1 counter drop\n'
+                      '\t\ttcp dport 8887 iifname != "aibuddy_backend" counter drop\n'
+                      '\t\ttcp dport 8887 ip saddr != 10.78.0.1 counter drop\n'
                       '\t\ttcp dport 5092 iifname != "aibuddy_backend" counter drop\n'
                       '\t\ttcp dport 5092 ip saddr != 10.78.0.1 counter drop\n'
                       '\t\ttcp dport 8188 iifname != "aibuddy_backend" counter drop\n'
@@ -317,7 +325,7 @@ class NftArtifactTests(unittest.TestCase):
 
     def test_only_protected_ports_filtered(self):
         ports = set(re.findall(r"tcp dport (\d+)", self.text))
-        self.assertEqual(ports, {"8886", "5092", "8188"})
+        self.assertEqual(ports, {"8886", "8887", "5092", "8188"})
         udp_ports = set(re.findall(r"udp dport (\d+)", self.text))
         self.assertEqual(udp_ports, {"5514"})
 

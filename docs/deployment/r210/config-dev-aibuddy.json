@@ -1,0 +1,66 @@
+{
+  "listen": "10.77.0.2:9100",
+  "keys_file": "keys-staging.json",
+  "routes": [
+    {
+      "prefix": "/llm",
+      "upstream": "http://10.78.0.11:8887",
+      "strip_prefix": true,
+      "required_privilege": "service.llm",
+      "resource_pool": "llm-staging",
+      "upstream_secret_file": "gateway-auth.txt"
+    },
+    {
+      "prefix": "/llm/v1/models",
+      "upstream": "http://10.78.0.11:8887",
+      "strip_prefix": false,
+      "required_privilege": "service.llm",
+      "resource_pool": "models-staging",
+      "upstream_secret_file": "gateway-auth.txt"
+    },
+    {
+      "prefix": "/asr",
+      "upstream": "http://10.78.0.11:5092",
+      "strip_prefix": true,
+      "required_privilege": "service.asr",
+      "resource_pool": "stt-staging",
+      "max_body_bytes": 16777216,
+      "upload_timeout_seconds": 30,
+      "response_header_timeout_seconds": 120
+    },
+    {
+      "prefix": "/images",
+      "upstream": "http://10.78.0.11:8188",
+      "strip_prefix": true,
+      "max_body_bytes": 16777216,
+      "response_header_timeout_seconds": 180,
+      "required_privilege": "service.llm"
+    }
+  ],
+  "resource_pools": {
+    "llm-staging": {
+      "requests_per_minute": 60,
+      "burst": 4,
+      "max_concurrent": 1,
+      "max_queue_size": 4,
+      "max_wait_seconds": 10
+    },
+    "stt-staging": {
+      "requests_per_minute": 30,
+      "burst": 2,
+      "max_concurrent": 1,
+      "max_queue_size": 2,
+      "max_wait_seconds": 30
+    },
+    "models-staging": {
+      "requests_per_minute": 60,
+      "burst": 8,
+      "max_concurrent": 2,
+      "max_queue_size": 8,
+      "max_wait_seconds": 5
+    }
+  },
+  "trusted_proxies": [
+    "10.77.0.1/32"
+  ]
+}
