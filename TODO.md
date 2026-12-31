@@ -362,7 +362,7 @@ aibuddy sicher als zusätzlichen Peer in das bestehende `aibuddy_backend`-WireGu
 
 ### 6. Persistenz und Reboot
 - [x] 6a. `wg-quick@aibuddy_backend` und `aibuddy-isolation.service` als enabled prüfen; Reboot-Persistenz-Konfiguration dokumentieren. Both enabled; documented in r204 report.
-- [ ] 6b. Echten Reboot-Test von `aibuddy` nur nach separater Betreiberfreigabe und Wartungsfenster ausführen; danach wg, Isolation, SSH und gewell-Service prüfen.
+- [x] 6b. Echten Reboot-Test von `aibuddy` nur nach separater Betreiberfreigabe und Wartungsfenster ausführen; danach wg, Isolation, SSH und gewell-Service prüfen. Operator approved; rebooted 2026-12-31 15:13; after boot wg-quick+isolation active/enabled, marker present, handshake re-established, bidirectional ping ok, gewell user service active, gpu25 intact.
 
 ### 7. Dokumentation und Commit
 - [x] 7a. `docs/deployment/r204-wireguard-isolation.md` erstellen mit Inventur, Entscheidungen, secretfreien Konfigurationen, Testergebnissen, Rollback-Verfahren und offenen Punkten. Report complete with sections 1-10.
