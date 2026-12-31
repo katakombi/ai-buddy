@@ -1002,3 +1002,28 @@ Gateway-Änderungen.**
 
 - [ ] 6a. `docs/deployment/r210-dev-connectivity.md` (secretfrei).
 - [ ] 6b. Secretfrei auf develop committen, kein Push.
+
+## R211 — Closeout: Bereinigung + gpu25-Entkopplung + Reboot-Test
+
+- [x] 1. Bereinigung freigegeben (A/B/C/E/F) und ausgeführt.
+  - [x] 1a. gpu25: ehemalige Prod-Units entfernt (adapter/syslog/hyoai-proxy/parakeet/
+    teveration), Prod-Secret gelöscht, `wg-quick@aibuddy_backend` deaktiviert +
+    Config entfernt, Isolation entfernt.
+  - [x] 1b. gpu25 dev/Benchmark unangetastet: gewell/qwen4/strata (deaktiviert),
+    strata-Daten (~264 GB), `~/models` (~94 GB).
+  - [x] 1c. Flint 2: gpu25-Peer (`10.78.0.10`) aus `aibuddy_backend` entfernt (laufend
+    + uci, kein Reload, kein Endpoint-Churn); deutlich überholte alte Config-Backups
+    entfernt; Rollback-/Key-Backups erhalten.
+  - [x] 1d. diphda: `wireproxy-guard.sh` entfernt; Restore-Backups erhalten.
+  - [x] 1e. aibuddy: unbenutztes `r205-secrets/gateway-auth.txt` + Test-Artefakte
+    entfernt; benötigte Secrets/Key-Backup/Dienstdaten erhalten.
+- [x] 2. gpu25-Entkopplung nachgewiesen (Test approximiert): Prod-/Dev-Gateway-Configs
+  haben 0 gpu25-Verweise, Upstreams nur aibuddy; physikalischer off-Test wegen
+  Agent-/strata-Host nicht durchführbar.
+- [x] 3. Reboot-Test aibuddy bestanden (2026-12-31 20:36): alle 6 User-Units
+  active+enabled, wg-quick+Isolation+Marker, Listener, Hub-Handshake, extern
+  Prod/Dev 200/401, Syslog, Prod-LLM-Kette 200.
+- [ ] 4. VM-Backup (vzdump auf pve-prod): Betreiber hat manuell angestossen;
+  Abschluss vom Betreiber zu bestätigen.
+- [x] 5. Dokumentation + Commit: `docs/deployment/r211-closeout.md`, secretfrei auf
+  develop, kein Push.
