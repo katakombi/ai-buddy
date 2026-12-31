@@ -689,3 +689,54 @@ dokumentiert; Ausführung beim Betreiber.
   explizit vorlegen. 11-Punkte-Checkliste + 5 Betreiberentscheidungen in Bericht 7/8.
 - [x] 7b. Secretfreier Commit auf develop, kein Push. Committed (siehe Commit-Hash
   im Abschlussbericht).
+
+# TODO R207b — WireGuard-Schlüsselrotation (diphda)
+
+> **Ziel:** Den potenziell kompromittierten WireGuard-Private-Key auf Uberspace
+> (diphda) kontrolliert ersetzen. Ausschließlich den diphda-Key rotieren; keine
+> API-Keys/Adapter-Secrets, keine gpu25/aibuddy-Peers, keine produktiven
+> Gateway-Routen. Keine Secrets in Logs/Berichten/Git. **Produktive Umschaltung
+> erst nach Betreiberfreigabe.**
+>
+> **Ist-Zustand (read-only):** diphda `wireproxy.conf` hat einen Inline-
+> PrivateKey (Address 10.77.0.1/32, ListenPort 45600), Peer = Flint-2-Hub
+> (nZHB1ou…, AllowedIPs 10.77.0.2/32), Tunnels 18888→8888 / 18889→9100.
+> wireproxy läuft unter supervisord (`supervisorctl restart wireproxy`).
+> `wg.pub` = aktueller Flint-2-Peer[0] (u/+0qK5RtfKx…, allowed_ips 10.77.0.1/32).
+
+## 1. Vorbereitung
+
+- [x] 1a. Neues WireGuard-Schlüsselpaar auf diphda erzeugen (X25519), Dateirechte
+  0600/Verzeichnis 0750; privaten Schlüssel niemals ausgeben. Erzeug (lokal,
+  cryptography), privater Key per ssh-Pipe nach diphda `r207b-staging/new_private.key`
+  (0600), lokales Temp geloescht.
+- [x] 1b. Neues Public Key notieren (für Flint-2-Peer-Update); Alt-Key referenzieren.
+  Neu: VnJcS2p0qAqnkUTHDiYv6rqqFOIA+oqFGPrc4nz56no=; Alt: u/+0qK5RtfKx… (= wg.pub).
+- [x] 1c. Flint-2-Änderung vorbereiten: `network.@wireguard_uberspace[0].public_key`
+  auf neuen Key (uci set + commit + `wg sync`/ifup), inkl. Rollback auf Alt-Key.
+  Kommandos in Bericht R207b Abschnitt 3 dokumentiert.
+- [x] 1d. diphda-Änderung vorbereiten: Inline-PrivateKey in `wireproxy.conf` +
+  `wg.key`/`wg.pub` ersetzen, `supervisorctl restart wireproxy`, inkl. Rollback.
+  Kommandos in Bericht R207b Abschnitt 3 dokumentiert.
+- [x] 1e. Rollback-Plan mit minimaler Unterbrechung dokumentieren (Reihenfolge +
+  Zeitfenster). In Bericht R207b Abschnitt 3/4 dokumentiert.
+
+## 2. Freigabe und Durchführung
+
+- [ ] 2a. Betreiberfreigabe vor der produktiven Umschaltung einholen.
+- [ ] 2b. Rotation ausführen (diphda-Key-Tausch + wireproxy-Restart, dann Flint-2-
+  Peer-Update + wg sync) mit möglichst kurzer Unterbrechung.
+
+## 3. Verifikation nach der Rotation
+
+- [ ] 3a. WireGuard-Handshake (Flint-2 `wg show uberspace`: endpoint/handshake/transfer).
+- [ ] 3b. wireproxy-Restart/Status (supervisorctl RUNNING, Tunnels 18888/18889).
+- [ ] 3c. Gateway-Erreichbarkeit + Authentifizierung (10.77.0.2:8888/9100, 401/200).
+- [ ] 3d. Externe API-Erreichbarkeit (`https://ai.kombrink.page/` 200, `/llm/v1/models`).
+
+## 4. Bereinigung und Abschluss
+
+- [ ] 4a. Alte private Schlüssel und Config-Backups sicher behandeln und nach
+  erfolgreicher Abnahme entfernen (hostlokal, verschrottet; keine Secrets in Git).
+- [ ] 4b. Go/No-Go für R208 aktualisieren.
+- [ ] 4c. Ergebnis dokumentieren und auf develop committen, kein Push.
