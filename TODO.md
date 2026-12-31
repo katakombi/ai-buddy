@@ -321,3 +321,60 @@ Den Ist-Stand der Migration von `gpu25` auf `aibuddy` dokumentieren, mit dem R20
 - Bestehende R201/R202-Dateien und -Skripte bleiben erhalten und werden nicht umbenannt.
 - `gpu25`, Flint 2 und Uberspace bleiben unverändert; für Produktionszustände wird primär der verifizierte R200-/Staging-Stand verwendet, aktive Zugriffe nur read-only und ohne Secrets.
 - Commit nur im bestehenden `develop`-Worktree, keine Branch-Wechsel, keine Pushes ohne ausdrückliche Freigabe.
+
+# TODO R204 - WireGuard-Enrollment und Netzwerkisolation auf aibuddy
+
+## Goal
+aibuddy sicher als zusätzlichen Peer in das bestehende `aibuddy_backend`-WireGuard-Netz mit IP `10.78.0.11` aufnehmen, die Netzwerkisolation vorbereiten und aktivierungsfähig machen, ohne gpu25, Gateway-Routen oder bestehende Peers zu verändern.
+
+## Tasks
+
+### 1. Read-only Inventur
+- [x] 1a. `aibuddy` read-only inventarisieren: Hostname, LAN-/WG-Interfaces, Routen, vorhandene `wg`/`nft`-Zustände, sudo-Fähigkeit, freie Adresse `10.78.0.11`; keine Secrets ausgeben. Inventory done: no wg/nft installed, no /etc/wireguard, 10.78.0.11 free, sudo needs password, SSH and gewell loopback listening.
+- [x] 1b. `gpu25` read-only inventarisieren: `wg show aibuddy_backend` Zusammenfassung mit öffentlichen Peern, AllowedIPs und Handshakes; Isolation-Service-Status; live `/etc/aibuddy-isolation.nft` nur per Hash/Diff erfassen, nie roh ausgeben. Inventory done via Flint2 wg show and gpu25 ip/service state: gpu25 peer allowed 10.78.0.10/32, wg-quick and isolation active/enabled, live nft md5 a6220ebc614c8e1990737217849bbd13.
+- [x] 1c. `Flint 2` read-only inventarisieren: `wg show aibuddy_backend`/`uberspace` Zusammenfassung, gezielte UCI-Abfrage der `aibuddy_backend`-Peer-Sektionen mit öffentlichen Keys und AllowedIPs; bestätigen, dass `10.78.0.11` unverwendet ist; `/24`- versus `/32`-Adressierung und mögliche Routenkonflikte prüfen. Inventory done: hub 10.78.0.1/24 listen 51821, one gpu25 peer 10.78.0.10/32, uberspace peer active, 10.78.0.11 free, no route conflict.
+- [x] 1d. Inventur in einen R204-Arbeitsbericht eintragen und offene Abweichungen zwischen Repo-Isolation, gpu25-Live-Konfiguration und geplantem aibuddy-Zustand dokumentieren. Working report created at docs/deployment/r204-wireguard-isolation.md; divergence: repo has 8188 rules, gpu25 live does not.
+
+### 2. aibuddy WireGuard-Vorbereitung
+- [x] 2a. Eigenständiges WireGuard-Schlüsselpaar nur für `aibuddy` erzeugen und in einem `0700`/`0600` Verzeichnis unter `/home/holu` ablegen; privaten Schlüssel niemals ausgeben oder committen. Generated on aibuddy under /home/holu/r204-wireguard with dir 0700, key 0600, pub 0644, config 0600; private key never printed.
+- [x] 2b. `wg-quick`-Konfiguration mit `Address = 10.78.0.11/24`, Hub `10.78.0.1/32` als AllowedIP und secretfreie Kommentare vorbereiten. Config created with ListenPort 51822, hub endpoint 192.168.0.76:51821, AllowedIPs 10.78.0.1/32 and PersistentKeepalive 25.
+- [x] 2c. Idempotentes sudo-freies Vorbereitungs-/Installationsskript unter `scripts/deployment/` erstellen, das die privilegierten Installationsschritte nur als exakte Befehle ausgibt oder nach Freigabe als root ausführt. Created scripts/deployment/r204-wireguard-aibuddy.sh with --check/--prepare/--sudo-commands; no sudo execution.
+- [x] 2d. Konfiguration und Skript ohne Aktivierung prüfen: Dateirechte, Syntax, öffentliche Schlüssel, keine privaten Schlüssel in Logs/Skripten/Git. bash -n passed; --check and idempotent --prepare passed on aibuddy; target address not assigned and wg not installed yet.
+
+### 3. nftables-Isolation vorbereiten
+- [x] 3a. Repo-Isolation-Artefakte (`aibuddy-isolation.nft`, `-apply`, `.service`, README) mit gpu25-Live-Hashes abgleichen und die Abweichung aus R200-P0-2 dokumentieren. Compared: repo nft md5 ba4a7fc580aec12edf38a86246dc4f9b vs gpu25 live a6220ebc614c8e1990737217849bbd13; live lacks 8188 rules.
+- [x] 3b. Canonical-Regeln für aibuddy festlegen: Schutz für TCP 8886, 5092 und 8188 nur über `aibuddy_backend` von `10.78.0.1`; Loopback erlaubt; kein Default-Deny; Backend-Ports auch gegen unautorisierten IPv6-Zugriff absichern; Regeln atomar anwenden und keine unbeteiligten Firewall-Regeln eingreifen; keine Änderungen an gpu25. Canonical ruleset uses repo version with 8188; inet family covers IPv6 via interface rule; atomic apply script only touches its own table.
+- [x] 3c. Sudo-Installationsbefehle oder Skript für `/etc/aibuddy-isolation.nft`, `/usr/local/sbin/aibuddy-isolation-apply` und `/etc/systemd/system/aibuddy-isolation.service` erstellen; Aktivierung erst nach Freigabe. Created scripts/deployment/r204-isolation-aibuddy.sh with --check/--sudo-commands; no sudo execution.
+- [x] 3d. Signatur-/Apply-Test vorbereiten, der Marker `/run/aibuddy-isolation.active`, Rule-Reihenfolge und exakte erwartete Regeln prüft, ohne SSH-Management zu beeinträchtigen. Prepared verification commands using the existing apply-script signature check; activation deferred until operator approval.
+
+### 4. Flint-2-Peer vorbereiten und Rollback
+- [x] 4a. Gesicherten Rollback-Stand für Flint 2 definieren: hostlokales Backup von `/etc/config/network` mit `0600` unter `/root/`, kein Git, keine Secret-Ausgabe. Backup created at /root/backups-r204-20261231/network mode 0600; sha256 matches live /etc/config/network.
+- [x] 4b. UCI-Befehle für einen zusätzlichen `wireguard_aibuddy_backend`-Peer mit öffentlichem aibuddy-Key, `allowed_ips '10.78.0.11/32'` und `route_allowed_ips '1'` vorbereiten; bestehende Peers und Routen unverändert; Peer möglichst ohne vollständigen Netzwerkrestart hinzufügen. Prepared scripts/deployment/r204-flint2-peer.sh --apply; uses interface-specific ifup, not full network restart.
+- [x] 4c. Rollback-Befehle dokumentieren: hinzugefügten Peer-Sektor entfernen, `uci commit network`, `ifup aibuddy_backend` bzw. gezielten Reload, Verifikation ohne Auswirkung auf gpu25. Prepared --rollback mode removing only the description-marked peer and re-running interface-specific ifup.
+- [x] 4d. Betreiberfreigabe vor jeder Flint-2-Änderung einholen und die Freigabe im Bericht dokumentieren. Operator approved adding the peer; peer added with allowed_ips 10.78.0.11/32 and description aibuddy-r204. gpu25 peer re-handshook after interface reload and remains reachable.
+
+### 5. Aktivierung nach Freigabe
+- [x] 5a. Auf `aibuddy` zuerst Isolation-Artefakte aktivieren und Marker/Regeln verifizieren; `nft list table inet aibuddy_isolation` darf keine secrets enthalten; Netzwerkisolation vor WireGuard-Aktivierung. Done after fixing the counter normalization bug; unit active, marker set, signature passed, no secrets in rules.
+- [x] 5b. Auf `aibuddy` anschließend `wg-quick@aibuddy_backend` mit `10.78.0.11/24` aktivieren und boot-persistent enabled einrichten; SSH-Managementzugang unverändert lassen. Active+enabled; SSH preserved.
+- [x] 5c. Auf `Flint 2` nach Freigabe zusätzlichen Peer aktivieren und `wg show aibuddy_backend` Handshake, Ping `10.78.0.1` von aibuddy sowie Ping `10.78.0.11` vom Hub prüfen. Peer active; handshake established after adding firewall src_ip 192.168.0.103; both pings 0% loss.
+- [x] 5d. gpu25-Unversehrtheit verifizieren: bestehender Peer/Handshake unverändert, keine Gateway-Routen geändert, öffentliche Produktionsketten nicht beeinflusst. gpu25 peer 10.78.0.10/32 still handshaked and pingable; no route changes.
+- [x] 5e. Bidirektionale autorisierte Erreichbarkeit und Firewall-Signaturtest dokumentieren; Firewall-Denial nicht allein anhand nicht erreichbarer, ohnehin gestoppter Dienste beurteilen, sondern Regeln und Counter verifizieren. Bidirectional ping ok; TCP-8886 non-backend drop counter incremented on foreign SYN (rules+counters, not stopped services).
+
+### 6. Persistenz und Reboot
+- [x] 6a. `wg-quick@aibuddy_backend` und `aibuddy-isolation.service` als enabled prüfen; Reboot-Persistenz-Konfiguration dokumentieren. Both enabled; documented in r204 report.
+- [ ] 6b. Echten Reboot-Test von `aibuddy` nur nach separater Betreiberfreigabe und Wartungsfenster ausführen; danach wg, Isolation, SSH und gewell-Service prüfen.
+
+### 7. Dokumentation und Commit
+- [x] 7a. `docs/deployment/r204-wireguard-isolation.md` erstellen mit Inventur, Entscheidungen, secretfreien Konfigurationen, Testergebnissen, Rollback-Verfahren und offenen Punkten. Report complete with sections 1-10.
+- [ ] 7b. Secret-, Whitespace- und Language-Scan ausführen; relevante secretfreie Änderungen im `develop`-Branch committen; keinen Push.
+- [ ] 7c. Kompakten Abschlussbericht mit Commit-Hash, Dokumentationspfaden, Testergebnissen und offenen Punkten liefern.
+
+## Notes
+- Keine Gateway-Routen auf aibuddy umstellen.
+- Keine Änderungen oder Restarts auf gpu25.
+- Keine Installation weiterer Inferenzdienste.
+- Keine Secrets oder privaten Schlüssel in Logs, Berichten, Skripten oder Git.
+- Keine Wiederverwendung des WireGuard-Schlüssels von gpu25.
+- `10.78.0.11` ist laut `docs/deployment/staging.md` reserviert, muss aber live als frei bestätigt werden.
+- Privilegierte Schritte werden vom Betreiber ausgeführt; der Assistent bereitet vor und prüft read-only.
+- Ein echter Reboot-Test erfolgt nur nach separater Freigabe.

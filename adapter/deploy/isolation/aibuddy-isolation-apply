@@ -70,16 +70,19 @@ ACTUAL=$(printf '%s\n' "$CHAIN" | awk '
 		sub(/[ \t]+$/, "", line)
 		sub(/;[ \t]*$/, "", line)
 		sub(/^[ \t]+/, "", line)
+		# Normalize live counter renderings so the signature is stable
+		# regardless of the current packet/byte counts.
+		sub(/counter packets [0-9]+ bytes [0-9]+ /, "counter ", line)
 		print line
 	}
 ')
 EXPECTED='iifname "lo" accept
-tcp dport 8886 iifname != "aibuddy_backend" drop
-tcp dport 8886 ip saddr != 10.78.0.1 drop
-tcp dport 5092 iifname != "aibuddy_backend" drop
-tcp dport 5092 ip saddr != 10.78.0.1 drop
-tcp dport 8188 iifname != "aibuddy_backend" drop
-tcp dport 8188 ip saddr != 10.78.0.1 drop'
+tcp dport 8886 iifname != "aibuddy_backend" counter drop
+tcp dport 8886 ip saddr != 10.78.0.1 counter drop
+tcp dport 5092 iifname != "aibuddy_backend" counter drop
+tcp dport 5092 ip saddr != 10.78.0.1 counter drop
+tcp dport 8188 iifname != "aibuddy_backend" counter drop
+tcp dport 8188 ip saddr != 10.78.0.1 counter drop'
 if [ "$ACTUAL" != "$EXPECTED" ]; then
 	echo "isolation verification failed: active rule list does not match the expected ruleset (order, count or extra rules):" >&2
 	printf '%s\n' "$ACTUAL" >&2

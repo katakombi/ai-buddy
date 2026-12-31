@@ -33,10 +33,12 @@ GATEWAY_EXAMPLE = os.path.join(REPO_ROOT, "gateway", "deploy", "staging", "gatew
 
 EXPECTED_RULES = [
     'meta iifname "lo" accept',
-    'tcp dport 8886 meta iifname != "aibuddy-backend" drop',
-    'tcp dport 8886 ip saddr != 10.78.0.1 drop',
-    'tcp dport 5092 meta iifname != "aibuddy-backend" drop',
-    'tcp dport 5092 ip saddr != 10.78.0.1 drop',
+    'tcp dport 8886 meta iifname != "aibuddy_backend" counter drop',
+    'tcp dport 8886 ip saddr != 10.78.0.1 counter drop',
+    'tcp dport 5092 meta iifname != "aibuddy_backend" counter drop',
+    'tcp dport 5092 ip saddr != 10.78.0.1 counter drop',
+    'tcp dport 8188 meta iifname != "aibuddy_backend" counter drop',
+    'tcp dport 8188 ip saddr != 10.78.0.1 counter drop',
 ]
 
 # Full chain dump as rendered by "nft list chain" (normalized: no "meta").
@@ -46,29 +48,45 @@ _CHAIN_HEAD = ('table inet aibuddy_isolation {\n'
 _RULE_LO = '\t\tiifname "lo" accept\n'
 _RULES_FULL = (
     '\t\tiifname "lo" accept\n'
-    '\t\ttcp dport 8886 iifname != "aibuddy-backend" drop\n'
-    '\t\ttcp dport 8886 ip saddr != 10.78.0.1 drop\n'
-    '\t\ttcp dport 5092 iifname != "aibuddy-backend" drop\n'
-    '\t\ttcp dport 5092 ip saddr != 10.78.0.1 drop\n'
+    '\t\ttcp dport 8886 iifname != "aibuddy_backend" counter drop\n'
+    '\t\ttcp dport 8886 ip saddr != 10.78.0.1 counter drop\n'
+    '\t\ttcp dport 5092 iifname != "aibuddy_backend" counter drop\n'
+    '\t\ttcp dport 5092 ip saddr != 10.78.0.1 counter drop\n'
+    '\t\ttcp dport 8188 iifname != "aibuddy_backend" counter drop\n'
+    '\t\ttcp dport 8188 ip saddr != 10.78.0.1 counter drop\n'
+    '\t}\n}\n')
+_RULES_FULL_COUNTER_VALUES = (
+    '\t\tiifname "lo" accept\n'
+    '\t\ttcp dport 8886 iifname != "aibuddy_backend" counter packets 0 bytes 0 drop\n'
+    '\t\ttcp dport 8886 ip saddr != 10.78.0.1 counter packets 0 bytes 0 drop\n'
+    '\t\ttcp dport 5092 iifname != "aibuddy_backend" counter packets 0 bytes 0 drop\n'
+    '\t\ttcp dport 5092 ip saddr != 10.78.0.1 counter packets 0 bytes 0 drop\n'
+    '\t\ttcp dport 8188 iifname != "aibuddy_backend" counter packets 0 bytes 0 drop\n'
+    '\t\ttcp dport 8188 ip saddr != 10.78.0.1 counter packets 0 bytes 0 drop\n'
     '\t}\n}\n')
 _CHAIN_TAIL = '\t}\n}\n'
 
 CHAIN_VARIANTS = {
-    # The happy path: exactly the five expected rules in order.
+    # The happy path: exactly the seven expected rules in order.
     "full": _CHAIN_HEAD + _RULES_FULL,
+    # Live nft renderings include the current counter values; the apply
+    # script must normalize them away before comparing signatures.
+    "counter-values": _CHAIN_HEAD + _RULES_FULL_COUNTER_VALUES,
     # Only the loopback rule present (incomplete installation).
     "incomplete": _CHAIN_HEAD + _RULE_LO + _CHAIN_TAIL,
     # Wrong chain priority.
     "wrong-priority": _CHAIN_HEAD.replace("filter - 10", "filter - 20") + _RULES_FULL,
     # Wrong policy (would turn the chain into a default deny).
     "policy-drop": _CHAIN_HEAD.replace("policy accept", "policy drop") + _RULES_FULL,
-    # All five rules present but the loopback accept moved to position two.
+    # All seven rules present but the loopback accept moved to position two.
     "wrong-order": (_CHAIN_HEAD
-                    + '\t\ttcp dport 8886 iifname != "aibuddy-backend" drop\n'
+                    + '\t\ttcp dport 8886 iifname != "aibuddy_backend" counter drop\n'
                     + _RULE_LO
-                    + '\t\ttcp dport 8886 ip saddr != 10.78.0.1 drop\n'
-                      '\t\ttcp dport 5092 iifname != "aibuddy-backend" drop\n'
-                      '\t\ttcp dport 5092 ip saddr != 10.78.0.1 drop\n'
+                    + '\t\ttcp dport 8886 ip saddr != 10.78.0.1 counter drop\n'
+                      '\t\ttcp dport 5092 iifname != "aibuddy_backend" counter drop\n'
+                      '\t\ttcp dport 5092 ip saddr != 10.78.0.1 counter drop\n'
+                      '\t\ttcp dport 8188 iifname != "aibuddy_backend" counter drop\n'
+                      '\t\ttcp dport 8188 ip saddr != 10.78.0.1 counter drop\n'
                       + _CHAIN_TAIL),
     # An extra rule that would bypass the isolation (accept before drops).
     "extra-rule": (_CHAIN_HEAD
@@ -102,6 +120,9 @@ case "$1" in
         case "$CHAIN" in
             full)
                 printf '%s\n' "$SHIM_CHAIN_FULL"
+                ;;
+            counter-values)
+                printf '%s\n' "$SHIM_CHAIN_COUNTER_VALUES"
                 ;;
             incomplete)
                 printf '%s\n' "$SHIM_CHAIN_INCOMPLETE"
@@ -288,7 +309,7 @@ class NftArtifactTests(unittest.TestCase):
 
     def test_only_protected_ports_filtered(self):
         ports = set(re.findall(r"tcp dport (\d+)", self.text))
-        self.assertEqual(ports, {"8886", "5092"})
+        self.assertEqual(ports, {"8886", "5092", "8188"})
 
     def test_no_foreign_table_or_global_rules(self):
         self.assertNotIn("flush ruleset", self.text)
@@ -590,6 +611,13 @@ class LifecycleSemanticsTests(SandboxMixin, unittest.TestCase):
         self.assertTrue(os.path.exists(self.state_file),
                         "previous rules must survive a failed reload")
         self.assertFalse(os.path.exists(self.marker))
+
+    def test_counter_value_rendering_is_normalized(self):
+        # The live nft renders counters as "counter packets N bytes M";
+        # the signature check must normalize the values away and still pass.
+        result = self.run_apply(table_exists=False, chain="counter-values")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(os.path.exists(self.marker))
 
     def test_successful_reload_is_atomic_and_sets_marker(self):
         open(self.state_file, "w").close()
