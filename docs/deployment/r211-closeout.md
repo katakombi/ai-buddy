@@ -9,8 +9,7 @@ Boot-Persistenz-Test und den Abschließungsstatus. Er ist secretfrei.
 
 ## 0. Zusammenfassung
 
-**Status: Erledigt bis auf den VM-Backup-Abschluss (PENDING, Betreiber bestätigt).**
-Die Migration gpu25 -> aibuddy ist abgeschlossen. Alle vier produktiven Routen
+**Status: ABGESCHLOSSEN.** Die Migration gpu25 -> aibuddy ist abgeschlossen. Alle vier produktiven Routen
 (`/llm`, `/llm/v1/models`, `/asr`, `/images`) laufen auf aibuddy (`10.78.0.11`).
 gpu25 ist aus dem AI-Buddy-Request-Pfad entfernt. Die Bereinigung der Altlasten
 ist freigegeben und ausgeführt. Der Reboot-Test der aibuddy-VM war erfolgreich.
@@ -104,9 +103,8 @@ kurz, die Erholung automatisch.
 
 ## 4. VM-Backup
 
-Der Betreiber hat das vzdump-Backup der aibuddy-VM auf `pve-prod` manuell
-angestoßen. Der Abschluss ist vom Betreiber zu bestätigen (kein Assistant-
-Zugriff auf `pve-prod`).
+Das vzdump-Backup der aibuddy-VM auf `pve-prod` wurde manuell angestoßen und
+der Abschluss durch den Betreiber bestätigt.
 
 ## 5. Abschließende Abnahme
 
@@ -116,12 +114,11 @@ Zugriff auf `pve-prod`).
 | strata + gpu25-Modelle unangetastet | PASS |
 | AI-Buddy Prod/Dev ohne gpu25-Abhängigkeit | PASS (approximiert) |
 | Reboot-Persistenz aibuddy | PASS |
-| VM-Backup | PENDING (Betreiber bestätigt Abschluss) |
+| VM-Backup | PASS |
 | Dokumentation + Commit | PASS |
 
 ## 6. Verbleibende Punkte
 
-- VM-Backup-Abschluss durch Betreiber bestätigen.
 - gpu25 bleibt als Agent-Host + strata-Inferenz-Provider + Dev/Benchmark-Host
   im Betrieb; eine vollständige Außerbetriebnahme ist keine AI-Buddy-Migration
   mehr und bleibt Betreiber-Entscheid.

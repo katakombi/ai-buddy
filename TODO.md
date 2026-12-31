@@ -1023,7 +1023,7 @@ Gateway-Änderungen.**
 - [x] 3. Reboot-Test aibuddy bestanden (2026-12-31 20:36): alle 6 User-Units
   active+enabled, wg-quick+Isolation+Marker, Listener, Hub-Handshake, extern
   Prod/Dev 200/401, Syslog, Prod-LLM-Kette 200.
-- [ ] 4. VM-Backup (vzdump auf pve-prod): Betreiber hat manuell angestossen;
-  Abschluss vom Betreiber zu bestätigen.
+- [x] 4. VM-Backup (vzdump auf pve-prod): abgeschlossen und durch Betreiber
+  bestätigt.
 - [x] 5. Dokumentation + Commit: `docs/deployment/r211-closeout.md`, secretfrei auf
   develop, kein Push.
