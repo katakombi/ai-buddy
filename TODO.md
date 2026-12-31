@@ -378,3 +378,71 @@ aibuddy sicher als zusätzlichen Peer in das bestehende `aibuddy_backend`-WireGu
 - `10.78.0.11` ist laut `docs/deployment/staging.md` reserviert, muss aber live als frei bestätigt werden.
 - Privilegierte Schritte werden vom Betreiber ausgeführt; der Assistent bereitet vor und prüft read-only.
 - Ein echter Reboot-Test erfolgt nur nach separater Freigabe.
+
+# TODO R205 - Inference-Adapter und Syslog-Receiver auf aibuddy
+
+Ziel: die vollständige LLM-Backend-Funktionalität auf `aibuddy` herstellen und
+unabhängig von gpu25 validieren. Referenzen: R200-R204, insbesondere
+`docs/deployment/r203-migration-status.md` und
+`docs/deployment/r204-wireguard-isolation.md`.
+
+Einschränkungen: keine Änderungen/Restarts auf gpu25, keine produktiven
+Gateway-Routen, keine Uberspace-Änderungen, kein produktiver Cutover,
+administrative Eingriffe nur nach Betreiberfreigabe, keine Secrets in Logs,
+Berichten oder Git.
+
+## 1. Read-only Abgleich gpu25 <-> develop
+
+- [x] 1a. `gpu25` Adapter-Live-Zustand read-only erfassen: Unit-ExecStart/Flags,
+  App-Verzeichnis, Config-Pfade, Hash von `inference_adapter.py` und Unit;
+  keine Secret-Inhalte ausgeben. Captured: ExecStart 10.78.0.10:8886 -> upstream 127.0.0.1:8889, trusted 10.78.0.1, secret 0600.
+- [x] 1b. Abgleich mit `develop` (`adapter/inference_adapter.py`,
+  `adapter/deploy/ai-buddy-adapter.service`): Divergenzen dokumentieren
+  (gpu25 nutzt 10.78.0.10, aibuddy-Ziel 10.78.0.11). inference_adapter.py and kv_budget.py md5-identical to develop; only divergence is the bind address (10.78.0.10 vs 10.78.0.11).
+
+## 2. Adapter auf aibuddy reproduzierbar installieren
+
+- [x] 2a. Adapter-Code aus gepinntem `develop`-Commit nach `aibuddy` übernehmen
+  (App-Verzeichnis unter `/home/holu`), sudo-frei, idempotent. Code runs from the pinned repo checkout ~/src/ai-buddy-repo/adapter (md5-identical to develop).
+- [x] 2b. Angepasstes User-Unit für aibuddy erstellen: `--listen-host
+  10.78.0.11`, `--upstream-host 127.0.0.1 --upstream-port 8889` (lokales
+  gewell), `--trusted-gateway 10.78.0.1`, Startgate auf `10.78.0.11/24` +
+  Isolation-Marker, `WantedBy=default.target`, lingering nutzen. Unit created and enabled; listening 10.78.0.11:8886.
+- [x] 2c. Gateway-Secret-Datei für aibuddy erzeugen (0600, nur auf aibuddy,
+  niemals in Git); für autorisierte Tests wird ein temporärer 0600-Kopie auf dem
+  Hub verwendet und danach entfernt. Secret at ~/r205-secrets/gateway-auth.txt 0600; hub temp copy removed after tests.
+- [x] 2d. User-Unit aktivieren und starten (boot-persistent); Service-Status und
+  Journal prüfen. active+enabled, journal shows listening on 10.78.0.11:8886.
+
+## 3. Syslog-Receiver (R110) auf aibuddy
+
+- [x] 3a. Receiver-Code und Unit nach `aibuddy` übernehmen;
+  `AIBUDDY_SYSLOG_HOST=10.78.0.11`, Port 5514, Logrotation via
+  `AIBUDDY_SYSLOG_MAX_BYTES`/`_BACKUPS`, Log unter `~/logs` mit 0600. Unit with UMask=0077; log 0600.
+- [x] 3b. User-Unit aktivieren und starten (boot-persistent). active+enabled, bound 10.78.0.11:5514 UDP.
+- [x] 3c. Syslog-Firewall-Bedarf prüfen: UDP 5514 ist nicht in der R204-
+  Isolation; Receiver bindet nur an 10.78.0.11 und allowlistet 10.78.0.1/
+  127.0.0.1. Optionalen Isolation-Zusatz (UDP-5514-Drop) nur nach
+  Betreiberfreigabe vorschlagen, nicht anwenden. Reviewed: 5514 not in isolation; receiver binds backend addr + allowlist, so exposure limited; optional UDP-5514 drop rule proposed but NOT applied (needs approval).
+
+## 4. Validierung
+
+- [x] 4a. Model Discovery (`/llm/v1/models`) erfolgreich. GET /v1/models from hub -> 200, 1 model.
+- [x] 4b. Chat-Completions, Streaming, Tool-Calls und Fehlerbehandlung testen. chat 200, stream 200 SSE, tool 200, invalid-json 400.
+- [x] 4c. Zwei parallele Requests funktionieren. parallel [200,200].
+- [x] 4d. Adapter über WireGuard unter `10.78.0.11:8886` vom Hub erreichbar;
+  unautorisierter Zugriff (ohne Secret) bleibt blockiert (401). Hub reachable 200; unauth 401; missing privilege 403.
+- [x] 4e. Syslog-Empfang mit synthetischen Testmeldungen und Logrotation
+  validieren. Synthetic gateway line persisted, non-gateway filtered; live rotation test produced .log/.1/.2 with BACKUPS=2.
+- [x] 4f. Bestehende Adapter-Regressionstests ausführen
+  (`test_inference_adapter.py`, `test_kv_budget.py`,
+  `test_syslog_receiver.py`) und Bestand prüfen. 227 adapter/kv tests OK + 8 syslog tests OK.
+
+## 5. Skripte, Doku, Commit
+
+- [x] 5a. Idempotentes Installationsskript
+  `scripts/deployment/r205-adapter-syslog.sh` (sudo-frei, --check/--apply). Created; --check/--verify pass on aibuddy.
+- [x] 5b. Bericht `docs/deployment/r205-adapter-syslog.md` (secretfrei) mit
+  Abgleich, Installation, Tests, Rollback und offenen Punkten. Report written.
+- [ ] 5c. Secret-/Whitespace-/Language-Scan, relevante Änderungen auf `develop`
+  committen, kein Push.
