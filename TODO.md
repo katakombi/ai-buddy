@@ -446,3 +446,75 @@ Berichten oder Git.
   Abgleich, Installation, Tests, Rollback und offenen Punkten. Report written.
 - [ ] 5c. Secret-/Whitespace-/Language-Scan, relevante Änderungen auf `develop`
   committen, kein Push.
+
+# TODO R206 - Parakeet ASR Cold Rebuild auf aibuddy
+
+Ziel: den bestehenden Speech-to-Text-Dienst reproduzierbar und unabhängig von
+gpu25 auf aibuddy bereitstellen. Referenzen: R200-R205, insbesondere
+`docs/deployment/r203-migration-status.md`.
+
+Einschränkungen: bestehende Implementierung/Modellversion übernehmen (keine
+funktionale Erweiterung), keine Änderungen/Restarts auf gpu25, keine
+produktiven Gateway-Routen/Uberspace, kein Cutover, administrative Eingriffe
+nur nach Betreiberfreigabe, keine Secrets in Logs/Berichten/Git.
+
+## 1. Read-only Inventur gpu25 (abgeschlossen)
+
+- [x] 1a. Modell/Version: `Buttermilk03/parakeet-primeline-onnx`, HF-Revision
+  `2e2f9169c7030984cf0e9e35c0a68eadfac376e4`, Default-Modell
+  `parakeet-primeline-de`.
+- [x] 1b. Engine/Abhängigkeiten: onnx-asr (onnxruntime CPU), Python 3.14-Venv
+  `~/venvs/parakeet`, gepinnte `asr/requirements.txt`; Code identisch zum Repo
+  `asr/` (md5).
+- [x] 1c. CPU/GPU: `PARAKEET_USE_GPU=false`, `ORT_INTRA_THREADS=6` (CPU-only,
+  kein VRAM-Bedarf).
+- [x] 1d. Unit/Parameter: `scripts/parakeet.service` (User-Unit), Workdir
+  `parakeet-tdt-0.6b-v3-fastapi-openai`, ExecStart `venvs/parakeet/bin/python
+  server.py`, Listener `0.0.0.0:5092`.
+- [x] 1e. API: OpenAI-kompatibel `POST /v1/audio/transcriptions` (+`/health`,
+  `/healthz`, `/v1/audio/transcriptions/batch`).
+
+## 2. Reproduzierbare Umgebung auf aibuddy
+
+- [x] 2a. Separates Venv `~/venvs/parakeet` aus gepinntem `asr/requirements.txt`
+  erstellen (Python 3.14, sudo-frei); Abhängigkeiten installieren und Versionen
+  dokumentieren. Venv built: onnx-asr 0.12.0, onnxruntime 1.32.0, fastapi 0.170.8,
+  numpy 2.6.0, audioop-lts 0.3.1, uvicorn 0.58.0.
+- [x] 2b. Parakeet-Code aus Repo-`asr/` (md5-identisch zu gpu25) nach aibuddy
+  übernehmen; idempotent, sudo-frei. Runs from pinned repo checkout asr/ (md5-identical to gpu25).
+- [x] 2c. Modell `parakeet-primeline-onnx` bei gepinnter Revision laden
+  (`hf download`), Größe/SHA dokumentieren; kein Modell-Update. Downloaded rev
+  2e2f9169c7030984cf0e9e35c0a68eadfac376e4 (3.3G) to ~/parakeet/models; no update.
+
+## 3. Dienst und Startgate
+
+- [x] 3a. Angepasstes User-Unit: `PARAKEET_HOST=10.78.0.11`, `PARAKEET_PORT=
+  5092`, `USE_GPU=false`, `DEFAULT_MODEL=parakeet-primeline-de`, `MODELS_DIR`,
+  ORT-Threads für aibuddy (8 Threads/4 Kerne) wählen und dokumentieren. Unit with
+  ORT_INTRA_THREADS=4 (headroom for gewell), documented as tunable.
+- [x] 3b. Fail-closed-Startgate analog zum Inference-Adapter: warten auf
+  `10.78.0.11/24` + Isolation-Marker; `WantedBy=default.target`, lingering. Gate added, unit verify clean.
+- [x] 3c. Unit aktivieren und starten (boot-persistent); Status/Journal prüfen. active+enabled; listening 10.78.0.11:5092; model loaded.
+
+## 4. Validierung
+
+- [x] 4a. API-Kompatibilität: `/health` und `/v1/audio/transcriptions` mit
+  deutscher und englischer Testaufnahme. /health ok; DE and EN espeak test audio
+  transcribed correctly via OpenAI-compatible /v1/audio/transcriptions.
+- [x] 4b. Anbindung über WireGuard-Hub (`10.78.0.11:5092`) funktionieren. Hub /health 200.
+- [x] 4c. Unautorisierter Netzwerkzugriff blockiert (Isolation 5092 nur
+  aibuddy_backend von 10.78.0.1). Service binds only 10.78.0.11; LAN attempt to
+  :5092 dropped by isolation (iifname!=aibuddy_backend counter 5).
+- [x] 4d. Latenz, RAM, CPU und VRAM-Bedarf dokumentieren (VRAM erwartet 0,
+  CPU-only). Warm transcription ~0.20s for ~5s audio; RSS ~1.7G; idle CPU ~3.5%;
+  VRAM 0 (not in nvidia-smi compute apps; gewell holds 22.9G).
+- [x] 4e. Gleichzeitiger Betrieb mit Gewell ohne Fehler/Ressourcenengpässe. Parallel gewell chat 200 + parakeet 200; RAM ~11.9G used, 35G available; both units active.
+- [x] 4f. Bootpersistenz konfigurieren (enabled + lingering). enabled; lingering active from R201.
+
+## 5. Skript, Doku, Commit
+
+- [x] 5a. Idempotentes Installationsskript
+  `scripts/deployment/r206-parakeet.sh` (sudo-frei, --check/--apply/--start). Created; --check/--verify pass on aibuddy.
+- [x] 5b. Bericht `docs/deployment/r206-parakeet-cold-rebuild.md` (secretfrei). Report written.
+- [ ] 5c. Secret-/Whitespace-/Language-Scan, relevante Änderungen auf develop
+  committen, kein Push.
