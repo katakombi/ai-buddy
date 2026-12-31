@@ -816,3 +816,89 @@ dokumentiert; Ausführung beim Betreiber.
 - [x] 4c. Dokumentation `docs/deployment/r208-production-cutover.md`. Erstellt.
 - [x] 4d. TODO.md aktualisieren und secretfrei auf develop committen, kein Push.
   Committed (siehe Commit-Hash im Abschlussbericht).
+
+# TODO R209 — Teveration-Migration auf aibuddy
+
+> **Ziel:** Letzte produktive Backend-Abhängigkeit von gpu25 (/images) beseitigen,
+> ohne LLM-/ASR-Performance wesentlich zu beeinträchtigen.
+> **Einschränkungen:** keine API-Key-Rotation, keine Änderungen an LLM-/ASR-Routen,
+> keine Rate-Limit-Änderungen, keine Stilllegung von gpu25, keine WireGuard-Änderungen.
+> R210 (ai-dev-Anbindung) bleibt separater Auftrag. **Cutover/Reboot nur nach Freigabe.**
+>
+> **Inventur (read-only):** gpu25 `teveration-serve.service` (User) ExecStart
+> `t2/teveration serve --model dl/Teveration-2.gguf --cpu --threads 6 --host
+> 10.78.0.10 --port 8188`, Nice=10, active+enabled, lauscht 10.78.0.10:8188.
+> Engine = vorbaute Binary (`t2/teveration` + `libteveration.so`, linux-x64-cpu,
+> Dec 6). Modelle `Teveration-1-balanced.gguf` (2 786 772 032 B) +
+> `Teveration-2.gguf` (1 828 939 744 B). Quelle: GitHub
+> `DmitrofNETDev/Teveration-2` (Releases linux-x64-cpu 2.0.0) + HF
+> `DmitrofNET/Teveration-2`. Repo hat nur Bench-Skripte + Benchmark-Doku.
+> API: `POST /v1/images/generations`, `/v1/images/edits` (b64_json) + A1111 txt2img.
+> **Befund:** Serve-Prozess ist eine Binary — ein Python-Venv ist für den Betrieb
+> nicht erforderlich (nur fürs Python-Binding: NumPy+Pillow).
+
+## 1. Inventur
+
+- [x] 1a. gpu25-Deployment read-only inventarisiert (Unit, Binary, Modelle, Parameter,
+  API-Vertrag, Startparameter).
+- [x] 1b. Repo-Abgleich: nur Bench-Skripte + `docs/benchmarks/teveration-cpu-20261223.md`;
+  Engine/Modell nicht versioniert (Prebuilt-Download).
+
+## 2. Cold-Rebuild auf aibuddy
+
+- [x] 2a. Engine-Quelle festlegen: Prebuilt-Release `teveration-2.0.0-linux-x64-cpu.zip`
+  (GitHub `DmitrofNETDev/Teveration-2` v2.0.0); Betreiberentscheidung: Prebuilt.
+- [x] 2b. Modell `Teveration-2.gguf` von HF `DmitrofNET/Teveration-2` bei Revision
+  `27870733589995971673070eb0490a3c03f9be74` geladen; Bytegröße 1 828 939 744 verifiziert
+  (SIZE_OK). sha256-Präfix Modell 09cc4aab…, Engine-zip 44ffb27c….
+- [x] 2c. Installation unter `~/teveration` (engine/ + models/), Reproduzierbarkeit
+  dokumentiert.
+- [x] 2d. Bootpersistente User-Unit `teveration-serve.service`: `--cpu --threads 4
+  --host 10.78.0.11 --port 8188`, `Nice=19`, `CPUWeight=1`, `IOSchedulingClass=idle`,
+  `IOWeight=1`, **kein** CPUQuota, Restart=always. aktiv+enabled, lauscht 10.78.0.11:8188.
+- [x] 2e. Fail-closed Startgate analog Parakeet (wartet auf exakt `10.78.0.11/24` auf
+  `aibuddy_backend` + Marker `/run/aibuddy-isolation.active`).
+
+## 3. Ressourcenpriorisierung
+
+- [x] 3a. Effektive Priorisierung + cgroup-Controller verifiziert: `cpu.weight=1`
+  (Slice 100), `cpu.max=max` (kein Quota), nice=19, IO-Scheduling idle.
+- [x] 3b. RAM-Verbrauch ~2 GB bei 33 GB frei — Reserven für Gewell + Parakeet
+  ausreichend.
+- [x] 3c. GPU-Nutzung ausgeschlossen (`--cpu`; nvidia-smi zeigt nur gewell, keine
+  Teveration-VRAM).
+
+## 4. Validierung
+
+- [x] 4a. Bildgenerierung + API-Kompatibilität (`/v1/images/generations`, `/edits`):
+  b64_json 787 KB PNG, OpenAI-Images-API ok.
+- [x] 4b. Generierungsdauer ~25 s (512px, 4 Threads, niedrige Priorität), RAM ~2 GB.
+- [x] 4c. Parakeet-Latenz 0.21→0.29 s (+0.08 s) unter paralleler Teveration-Last;
+  Gewell-TTFT unverändert (Prefix-Cache); Prod-Pools 24×200, keine 5xx.
+- [x] 4d. Isolation: Teveration bindet nur 10.78.0.11 (WG); LAN-Zugriff blockiert
+  (rc=000); 8188-Drop-Regeln deployed.
+- [ ] 4e. Bootpersistenz prüfen; echter Reboot nur nach separater Freigabe.
+  enabled+linger gesetzt; Reboot ausstehend (Freigabe).
+- [x] 4f. Produktiven Betrieb + BeaverNet-Erfolgsquote überwacht: Prod-Pools healthy
+  während der Tests (keine 5xx auf models-prod/stt-prod).
+
+## 5. Produktiver Cutover (nach Freigabe)
+
+- [x] 5a. Gateway-Konfiguration sichern.
+  Backup `config-prod.json.pre-r209-20261231-191330` (0640 root:nogroup).
+- [x] 5b. Ausschließlich `/images` auf `10.78.0.11:8188` umstellen.
+  `/images`-upstream gpu25:8188 → aibuddy:8188; übrige Routen unverändert.
+- [x] 5c. Externe Bildgenerierung über Uberspace testen.
+  `/images` ohne Key 401 (Route verdrahtet); Teveration direkt vom Hub validiert
+  (Bildgenerierung 200); Gateway→10.78.0.11:8188 erreichbar.
+- [x] 5d. LLM-/ASR-Funktion + Gateway-Logs erneut prüfen.
+  root 200, `/llm/v1/models` 401 ohne Key; Prod-Pools 13×200, keine 5xx.
+- [x] 5e. Rollback auf gpu25-Image-Route sicherstellen (gpu25 Teveration ist aktiv →
+  Rollback funktionsfähig). Backup `.pre-r209-*` + gpu25:8188 als Rollback-Ziel.
+
+## 6. Dokumentation und Commit
+
+- [x] 6a. `scripts/deployment/r209-teveration.sh` (sudo-frei, idempotent; --check/--apply/--start/--verify).
+- [x] 6b. `docs/deployment/r209-teveration-cold-rebuild.md`.
+- [x] 6c. TODO.md + Migrationsstatus aktualisieren.
+- [x] 6d. Secretfrei auf develop committen, kein Push. Committed (siehe Abschlussbericht).

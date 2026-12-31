@@ -7,6 +7,16 @@
 
 **Gesamtstatus:** Die Migration ist technisch vorbereitet, aber **nicht produktiv umgeschaltet**. `aibuddy` verfügt über einen reproduzierten, funktionsfähigen gewell-Stack und einen abgeschlossenen administrativen Bootstrap. Die produktive Request-Kette läuft weiterhin über `gpu25`, Flint 2 und Uberspace. Für einen Cutover sind WireGuard-Enrollment, Adapter-/Isolation-Deployment, Gateway-Routenänderung und Betreiberfreigaben erforderlich.
 
+> **Update (R204–R209, 2026-12-31):** Der produktive Cutover ist inzwischen
+> **durchgeführt**. aibuddy ist als Backend-Peer (10.78.0.11) in WireGuard +
+> Isolation enrolled (R204/R205); Gewell (R202), Inferenz-Adapter + Syslog-Receiver
+> (R205), Parakeet (R206) und Teveration (R209) laufen boot-persistent auf aibuddy.
+> Die Flint-2-Prod-Gateway-Routen `/llm`, `/llm/v1/models`, `/asr` (R208) und
+> `/images` (R209) zeigen auf aibuddy (10.78.0.11). `gpu25` bleibt ausschließlich als
+> Rollback-Ziel erhalten (Stilllegung erst nach Betreiberentscheidung). Details:
+> `docs/deployment/r208-production-cutover.md` und
+> `docs/deployment/r209-teveration-cold-rebuild.md`.
+
 ## 0. Scope und Schutzregeln
 
 R203 erfasst nur den Migrationsstatus. Nicht Teil dieses Auftrags waren:
