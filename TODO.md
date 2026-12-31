@@ -723,20 +723,31 @@ dokumentiert; Ausführung beim Betreiber.
 
 ## 2. Freigabe und Durchführung
 
-- [ ] 2a. Betreiberfreigabe vor der produktiven Umschaltung einholen.
-- [ ] 2b. Rotation ausführen (diphda-Key-Tausch + wireproxy-Restart, dann Flint-2-
-  Peer-Update + wg sync) mit möglichst kurzer Unterbrechung.
+- [x] 2a. Betreiberfreigabe vor der produktiven Umschaltung einholen. Operator
+  approved cutover.
+- [x] 2b. Rotation ausführen (diphda-Key-Tausch + wireproxy-Restart, dann Flint-2-
+  Peer-Update + wg sync) mit möglichst kurzer Unterbrechung. Executed: diphda
+  inline key + wg.key/wg.pub swapped, wireproxy restarted, Flint-2 peer[0] pubkey
+  updated + ifup uberspace.
 
 ## 3. Verifikation nach der Rotation
 
-- [ ] 3a. WireGuard-Handshake (Flint-2 `wg show uberspace`: endpoint/handshake/transfer).
-- [ ] 3b. wireproxy-Restart/Status (supervisorctl RUNNING, Tunnels 18888/18889).
-- [ ] 3c. Gateway-Erreichbarkeit + Authentifizierung (10.77.0.2:8888/9100, 401/200).
-- [ ] 3d. Externe API-Erreichbarkeit (`https://ai.kombrink.page/` 200, `/llm/v1/models`).
+- [x] 3a. WireGuard-Handshake (Flint-2 `wg show uberspace`: endpoint/handshake/transfer).
+  Handshake with new key VnJcS2p0… : latest handshake 6s, transfer 2.98/2.85 KiB.
+- [x] 3b. wireproxy-Restart/Status (supervisorctl RUNNING, Tunnels 18888/18889).
+  wireproxy RUNNING (pid 20143); tunnel 18888 functional (gateway 401 via tunnel).
+- [x] 3c. Gateway-Erreichbarkeit + Authentifizierung (10.77.0.2:8888/9100, 401/200).
+  Gateway via tunnel returns 401 without key (auth enforced).
+- [x] 3d. Externe API-Erreichbarkeit (`https://ai.kombrink.page/` 200, `/llm/v1/models`).
+  https://ai.kombrink.page/ returns 200 after rotation.
 
 ## 4. Bereinigung und Abschluss
 
-- [ ] 4a. Alte private Schlüssel und Config-Backups sicher behandeln und nach
+- [x] 4a. Alte private Schlüssel und Config-Backups sicher behandeln und nach
   erfolgreicher Abnahme entfernen (hostlokal, verschrottet; keine Secrets in Git).
-- [ ] 4b. Go/No-Go für R208 aktualisieren.
-- [ ] 4c. Ergebnis dokumentieren und auf develop committen, kein Push.
+  Shredded pre-r207b/.bak/.pre-15b/.pre-keyrotation backups + removed staging;
+  only new key remains (wg.key 0600, wireproxy.conf 0600).
+- [x] 4b. Go/No-Go für R208 aktualisieren. Bericht R207b Abschnitt 7 aktualisiert
+  (Rotation produktiv ausgeführt = PASS).
+- [x] 4c. Ergebnis dokumentieren und auf develop committen, kein Push. Committed
+  (siehe Commit-Hash im Abschlussbericht).

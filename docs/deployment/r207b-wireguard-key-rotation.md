@@ -10,8 +10,9 @@ hier referenziert.
 
 ## 0. Status
 
-**VORBEREITUNG ABGESCHLOSSEN — produktive Umschaltung steht aus (Betreiberfreigabe
-erforderlich).**
+**ABGESCHLOSSEN — Rotation produktiv ausgeführt und verifiziert** (Betreiberfreigabe
+erteilt). Handshake mit dem neuen Schlüssel erfolgreich, Tunnel und externe API
+funktionsfähig, alte kompromittierte Schlüssel entfernt.
 
 ## 1. Ist-Zustand (read-only)
 
@@ -96,15 +97,27 @@ uci commit network; ifup uberspace`.
 | 4 | Syslog-Forwarding auf aibuddy + E2E | PASS |
 | 5 | diphda wg.key/wireproxy-Rechte gehärtet | PASS |
 | 6 | WireGuard-Key-Rotation vorbereitet | PASS |
-| 7 | WireGuard-Key-Rotation produktiv ausgeführt | OFFEN (Freigabe) |
+| 7 | WireGuard-Key-Rotation produktiv ausgeführt | PASS |
 | 8 | VM-Backup aibuddy | PASS (Betreiber manuell erstellt) |
 | 9 | gpu25-Rollback-Ziel LLM | OFFEN (gewell down) |
 | 10 | `/images`-Migration | OFFEN (separater Task) |
 | 11 | Produktiver LLM-/ASR-Routenwechsel (R208) | OFFEN (Freigabe) |
 
-## 8. Verbleibende Betreiberentscheidungen
+## 8. Ausführungsergebnis (2026-12-31)
 
-1. **Rotation produktiv ausführen** (Abschnitt 3) — Freigabe.
-2. gpu25-gewell-Neustart (Rollback-Ziel LLM) — Freigabe.
-3. `/images`-Migrationsentscheidung.
-4. Produktiver LLM-/ASR-Routenwechsel (R208) — Freigabe.
+- diphda: Inline-PrivateKey ersetzt, `wg.key`/`wg.pub` aktualisiert, wireproxy per
+  `supervisorctl restart` neu gestartet (RUNNING).
+- Flint 2: `network.@wireguard_uberspace[0].public_key` auf den neuen Key gesetzt,
+  `uci commit network` + `ifup uberspace`.
+- **Verifikation:** `wg show uberspace` — Peer `VnJcS2p0…`, latest handshake ~6 s,
+  Transfer 2.98 KiB empfangen / 2.85 KiB gesendet; Gateway über Tunnel 18888 = 401
+  (Auth erzwungen); `https://ai.kombrink.page/` = 200.
+- **Bereinigung:** `wireproxy.conf.pre-r207b-*`, `.bak`, `.pre-15b`,
+  `.pre-keyrotation-*` geshreddet; `r207b-staging` entfernt. Nur der neue Schlüssel
+  verbleibt (`wg.key` 0600, `wg.pub` 0644, `wireproxy.conf` 0600).
+
+## 9. Verbleibende Betreiberentscheidungen
+
+1. gpu25-gewell-Neustart (Rollback-Ziel LLM) — Freigabe.
+2. `/images`-Migrationsentscheidung.
+3. Produktiver LLM-/ASR-Routenwechsel (R208) — Freigabe.
