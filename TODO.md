@@ -751,3 +751,64 @@ dokumentiert; Ausführung beim Betreiber.
   (Rotation produktiv ausgeführt = PASS).
 - [x] 4c. Ergebnis dokumentieren und auf develop committen, kein Push. Committed
   (siehe Commit-Hash im Abschlussbericht).
+
+# TODO R208 — Produktiver LLM-/ASR-Cutover auf aibuddy
+
+> **Ziel:** aibuddy übernimmt den produktiven LLM- und ASR-Betrieb von gpu25.
+> **Einschränkungen:** keine API-Key-Rotation, keine weiteren WireGuard-Änderungen,
+> keine Änderung an Rate-Limits/Resource-Pools, keine Stilllegung von gpu25, keine
+> Image-Migration. **Cutover und Reboots nur nach expliziter Betreiberfreigabe.**
+>
+> **Preflight (read-only, bestanden):** aibuddy gewell/adapter/parakeet/syslog +
+> wg-quick/isolation aktiv+enabled, Isolation-Marker gesetzt, 8 Drop-Regeln.
+> R207-Kandidat `docs/deployment/r207/config-prod-aibuddy.json` hat die Zi-routes
+> (/llm, /llm/v1/models → 10.78.0.11:8886, /asr → 10.78.0.11:5092, /images →
+> 10.78.0.10:8188). Live-Prod-Config zeigt aktuell alle Upstreams auf gpu25.
+> **Rollback-Fähigkeit:** gpu25-gewell ist inactive/disabled (Port 8889 tot), aber
+> Binary+Modelle präsent — Rollback auf gpu25-LLM nur nach Neustart von gpu25-gewell
+> (Betreiberfreigabe) möglich.
+
+## 1. Preflight
+
+- [x] 1a. R207/R207b und Live-Zustand abgeglichen; aibuddy-Dienste geprüft.
+- [x] 1b. gpu25-Rollback-Fähigkeit bewertet (gewell down; Neustart nur mit Freigabe).
+- [x] 1c. Aktuelle Gateway-Konfiguration gesichert/bewertet (Backup + Rollback-Pfad).
+
+## 2. Cutover (nach expliziter Betreiberfreigabe)
+
+- [x] 2a. Laufende Requests auslaufen lassen (kurze Wartezeit). LLM-Strecke war
+  bereits down (ai.kombrink.page/llm), keine aktiven LLM-Requests zu schützen.
+- [x] 2b. `config-prod.json` als `.pre-r208-<ts>` sichern (0640 root:nogroup).
+  Backup `config-prod.json.pre-r208-20261231-181253`.
+- [x] 2c. R207-Kandidat als `config-prod.json` aktivieren (0640 root:nogroup),
+  `/llm`+/`llm/v1/models`→10.78.0.11:8886, `/asr`→10.78.0.11:5092, `/images` bleibt
+  gpu25:8188. Drop-in verifiziert (nur 3 Upstreams differieren; Pools/limits identisch).
+- [x] 2d. Gateway kontrolliert aktivieren: `/etc/init.d/ai-buddy-gateway-prod restart`
+  (kein Hot-Reload), Healthcheck. Restart ok.
+
+## 3. Produktive Validierung
+
+- [x] 3a. Externe Erreichbarkeit über Uberspace (`ai.kombrink.page` 200, `/llm/v1/models`).
+  root 200; `/llm/v1/models` 401 ohne Key (Auth erzwungen).
+- [x] 3b. Model Discovery, Chat, Streaming, Tool-Calls, parallele Requests.
+  Vom Hub gegen den aibuddy-Adapter: models/chat/stream/tool/parallel alle 200.
+- [x] 3c. Deutsche + englische Audiotranskription über `/asr`.
+  de.wav/en.wav korrekt transkribiert; Monitor `/asr` 200 durchs Gateway.
+- [x] 3d. Authentifizierung + Privilege Enforcement (401/403).
+  401 ohne Key; Secret-Mismatch gefunden und behoben (siehe 3g).
+- [x] 3e. R110-Request-ID-Korrelation + Syslog-Persistenz auf aibuddy.
+  Gateway-Syslog wird nach aibuddy geforwarded und persistiert (request_id je Request).
+- [ ] 3f. BeaverNet-Erfolgsquote, TTFT, p95, 429/5xx, Ressourcenauslastung beobachten.
+  Canary-Lauf; siehe Canary-Abschnitt im Bericht.
+- [x] 3g. Canary-Auffälligkeit behoben: Prod-Gateway signierte `/llm` mit
+  `gateway-auth-prod.txt`, der aibuddy-Adapter erwartete das R205-Secret → 401.
+  Prod-Secret sicher (0600) auf aibuddy gesynct, Adapter-Unit umgestellt, Neustart;
+  Monitor `/llm/v1/models` 401 → 200.
+
+## 4. Abschluss
+
+- [ ] 4a. Canary-Phase ≥ 30 Minuten Beobachtung.
+- [ ] 4b. Bei Auffälligkeiten anhand tatsächlicher Rollback-Fähigkeit reagieren
+  (nicht blind auf funktionsunfähigen gpu25-Upstream zurückschalten).
+- [ ] 4c. Dokumentation `docs/deployment/r208-production-cutover.md`.
+- [ ] 4d. TODO.md aktualisieren und secretfrei auf develop committen, kein Push.
