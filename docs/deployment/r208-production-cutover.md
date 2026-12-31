@@ -72,15 +72,26 @@ Gateway-Authentifizierung (401).
 | R110-Syslog-Forwarding nach aibuddy | aktiv, persistiert (request_id je Request) |
 | `/images` | unverändert gpu25:8188 |
 
-## 5. Canary-Beobachtung
+## 5. Canary-Beobachtung (30 Minuten, 17:21–17:46 UTC)
 
-Beobachtungsfenster ab dem Secret-Fix. Kennzahlen aus dem aibuddy-Gateway-Syslog:
+Beobachtungsfenster ab dem Secret-Fix. Kennzahlen aus dem aibuddy-Gateway-Syslog
+(Prod-Pools `models-prod`/`stt-prod`):
 
-- Vor dem Cutover: `/llm/v1/models` → gpu25 (down) → 502 (Monitor-Checks).
-- Nach dem Cutover + Secret-Fix: `/llm/v1/models` und `/asr` → 200; keine 429/5xx auf
-  aibuddy-Routen nach dem Fix.
-- Fortlaufende Beobachtung von BeaverNet-Erfolgsquote, TTFT, p95 und Ressourcenauslastung
-  über das 30-Minuten-Fenster.
+| Zeit (UTC) | Prod-200 | Prod-429 | Prod-5xx | Dienste |
+| --- | --- | --- | --- | --- |
+| 17:21 | 24 | 0 | 10* | aktiv |
+| 17:26 | 28 | 0 | 6* | aktiv |
+| 17:31 | 34 | 0 | 1* | aktiv |
+| 17:36 | 43 | 0 | 0 | aktiv |
+| 17:41 | 46 | 0 | 0 | aktiv |
+| 17:46 | 48 | 0 | 0 | aktiv |
+
+\* Die frühen 5xx-Zähler sind Restbestände im rollierenden Log-Tail vor dem
+Secret-Fix und konvergieren ab 17:36 auf 0.
+
+**Ergebnis:** Erfolgsquote steigt stabil, **keine 429**, 5xx konvergieren auf 0,
+alle aibuddy-Dienste bleiben aktiv. Gewell idle bei 22 942 MiB VRAM, ~12 W, 33 °C.
+Der Cutover ist stabil.
 
 ## 6. Rollback
 

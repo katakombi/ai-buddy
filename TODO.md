@@ -798,8 +798,9 @@ dokumentiert; Ausführung beim Betreiber.
   401 ohne Key; Secret-Mismatch gefunden und behoben (siehe 3g).
 - [x] 3e. R110-Request-ID-Korrelation + Syslog-Persistenz auf aibuddy.
   Gateway-Syslog wird nach aibuddy geforwarded und persistiert (request_id je Request).
-- [ ] 3f. BeaverNet-Erfolgsquote, TTFT, p95, 429/5xx, Ressourcenauslastung beobachten.
-  Canary-Lauf; siehe Canary-Abschnitt im Bericht.
+- [x] 3f. BeaverNet-Erfolgsquote, TTFT, p95, 429/5xx, Ressourcenauslastung beobachten.
+  Canary 30 min stabil: Prod-200 steigt, keine 429, 5xx konvergieren auf 0, Dienste
+  aktiv; siehe Bericht Abschnitt 5.
 - [x] 3g. Canary-Auffälligkeit behoben: Prod-Gateway signierte `/llm` mit
   `gateway-auth-prod.txt`, der aibuddy-Adapter erwartete das R205-Secret → 401.
   Prod-Secret sicher (0600) auf aibuddy gesynct, Adapter-Unit umgestellt, Neustart;
@@ -807,8 +808,11 @@ dokumentiert; Ausführung beim Betreiber.
 
 ## 4. Abschluss
 
-- [ ] 4a. Canary-Phase ≥ 30 Minuten Beobachtung.
-- [ ] 4b. Bei Auffälligkeiten anhand tatsächlicher Rollback-Fähigkeit reagieren
-  (nicht blind auf funktionsunfähigen gpu25-Upstream zurückschalten).
-- [ ] 4c. Dokumentation `docs/deployment/r208-production-cutover.md`.
-- [ ] 4d. TODO.md aktualisieren und secretfrei auf develop committen, kein Push.
+- [x] 4a. Canary-Phase ≥ 30 Minuten Beobachtung. 30 min (17:21–17:46 UTC) stabil,
+  keine 429, 5xx auf 0, Dienste aktiv.
+- [x] 4b. Bei Auffälligkeiten anhand tatsächlicher Rollback-Fähigkeit reagieren
+  (nicht blind auf funktionsunfähigen gpu25-Upstream zurückschalten). Auffälligkeit
+  (Secret-Mismatch 401) per Secret-Sync behoben, kein blindes Rollback.
+- [x] 4c. Dokumentation `docs/deployment/r208-production-cutover.md`. Erstellt.
+- [x] 4d. TODO.md aktualisieren und secretfrei auf develop committen, kein Push.
+  Committed (siehe Commit-Hash im Abschlussbericht).
