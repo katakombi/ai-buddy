@@ -68,7 +68,10 @@ Live-Chunks; ein „autoscroll"-Treffer war ein Minifier-Artefakt).
 
 ## 5. Hinweise
 
-- Staging (`diphda:~/ai-buddy-staging/hyoai/`) wurde nicht erneuert;
-  das neue Build kann dort auf Wunsch nachgezogen werden.
+- Staging wurde nachgezogen: dasselbe Build nach
+  `diphda:~/ai-buddy-staging/hyoai/` (Backup
+  `hyoai.pre-r213-20270101-113636.tar.gz`, Retry-Array und `autoScroll`
+  in den Live-Chunks verifiziert, Seite HTTP 200).
 - Rollback: `tar -xzf ~/ai-buddy-prod/hyoai.pre-r213-20270101-113024.tar.gz
-  -C ~/ai-buddy-prod` (oder tar-Pipe-Deploy des alten Inhalts).
+  -C ~/ai-buddy-prod` bzw. `tar -xzf ~/ai-buddy-staging/hyoai.pre-r213-20270101-113636.tar.gz
+  -C ~/ai-buddy-staging` (oder tar-Pipe-Deploy des alten Inhalts).
