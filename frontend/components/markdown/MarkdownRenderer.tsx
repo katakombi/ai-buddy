@@ -65,10 +65,13 @@ function PendingImage({ url }: { url: string }) {
         <span className="aib-img-pending">
             <img
                 key={attempt}
-                src={url}
+                // Eager on purpose: the user is waiting for this picture, and
+                // a lazy, display:none image is never fetched at all. The
+                // cache-buster forces a fresh request per attempt so a
+                // cached 404 cannot suppress the retry.
+                src={attempt === 0 ? url : `${url}?v=${attempt}`}
                 alt="generated image"
-                loading="lazy"
-                className={failed ? "hidden" : undefined}
+                className={failed ? "opacity-0" : undefined}
                 onLoad={() => setFailed(false)}
                 onError={() => {
                     if (timer.current !== null) return;
