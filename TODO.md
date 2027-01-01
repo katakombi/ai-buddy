@@ -1027,3 +1027,20 @@ Gateway-Änderungen.**
   bestätigt.
 - [x] 5. Dokumentation + Commit: `docs/deployment/r211-closeout.md`, secretfrei auf
   develop, kein Push.
+
+## R212 — Bildgenerierung PROD: Tool-Policy-Fix (JS-Injection diphda)
+
+- [x] 1. Read-only-Inventur: Teveration (aibuddy:8188) aktiv, Gateway-Route
+  `/images` korrekt, nur 2 `/images`-Aufrufe in der Log-Historie (beide 200).
+- [x] 2. Modell-Tool-Calling verifiziert (Adapter-Test vom Hub:
+  `finish_reason: tool_calls`, `generate_image` korrekt aufgerufen).
+- [x] 3. Root Cause: `generate_image` nicht in `uiDefaults.tools.policies`
+  geseedet -> Frontend-Default `defaultPolicy: "ask"` (Freigabe pro Aufruf).
+- [x] 4. Fix auf diphda: `"image/generate_image": "allow"` in
+  `~/ai-buddy-prod/hyoai-config.json` (Backup `pre-r212-20270101-015532`),
+  mtime-Reload ohne Neustart; Injection serviert den Eintrag.
+- [x] 5. Verifikation: LLM `/v1/models` 200, ASR `/health` healthy, alle
+  6 User-Units active; Secrets nach Test entfernt.
+- [x] 6. Dokumentation: `docs/deployment/r212-image-generation-tool-policy.md`;
+  verbleibende Einschränkungen (früher Link vor Store, Staging-Lücke)
+  dokumentiert.
