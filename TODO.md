@@ -1044,3 +1044,17 @@ Gateway-Änderungen.**
 - [x] 6. Dokumentation: `docs/deployment/r212-image-generation-tool-policy.md`;
   verbleibende Einschränkungen (früher Link vor Store, Staging-Lücke)
   dokumentiert.
+
+## R213 — Frontend-Nachzügler auf main + Autoscroll wiederhergestellt
+
+- [x] 1. Befund: Retry-Link `c1ad57f` nur auf develop, diphda-Build ohne
+  Retry-Delays; Autoscroll-Patch `config/patches/ai-buddy-autoscroll.patch`
+  vorhanden, aber nicht im Build angewendet.
+- [x] 2. `main` per Fast-Forward auf `develop` (`a4f738b`, 84 Commits);
+  Subtree-/Upstream-Workflow unverändert.
+- [x] 3. Autoscroll-Patch eingespielt, `npm test` 956/956, tsc/eslint OK,
+  `npm run build`; Arbeitsbaum danach bereinigt.
+- [x] 4. Deploy nach diphda `~/ai-buddy-prod/hyoai/` (Backup
+  `hyoai.pre-r213-20270101-113024.tar.gz`); Retry-Array und `autoScroll`
+  in Live-Chunks verifiziert, Seite HTTP 200.
+- [x] 5. Dokumentation: `docs/deployment/r213-frontend-main-autoscroll-restore.md`.
