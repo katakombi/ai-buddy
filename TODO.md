@@ -1069,3 +1069,14 @@ Gateway-Änderungen.**
 - [x] 3. Tests 956/956, tsc/eslint OK, Build verifiziert; Deploy PROD
   und Staging mit Backups `hyoai.pre-r214-*.tar.gz`, beide HTTP 200.
 - [x] 4. Dokumentation: `docs/deployment/r214-image-pending-shimmer.md`.
+
+## R215 — Bereinigung der Migrations-Reste
+
+- [x] 1. Inventur (read-only) auf aibuddy, Flint 2 und diphda;
+  laufende Basalt/Qwen4-Instanz als Nicht-Rest erkannt.
+- [x] 2. Löschung nach Betreiberentscheidung: aibuddy A1–A3,
+  Flint 2 B1/B2, diphda B3–B5; Live-Dateien und Services
+  nach jedem Schritt verifiziert.
+- [x] 3. Offener Rest: `firewall.allow_backend_wg.src_ip` enthält
+  noch 192.168.0.37 (Config-Änderung, eigene Freigabe nötig).
+- [x] 4. Dokumentation: `docs/deployment/r215-cleanup.md`.
