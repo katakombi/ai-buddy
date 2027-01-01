@@ -349,8 +349,14 @@ def ui_defaults(config_path, _cache={}) :
         "if(d.skin&&S.indexOf(d.skin)>=0&&(EF||raw('lc:skin')==null)){"
         "put('lc:skin',d.skin);merge({skin:d.skin});"
         "if(el&&el.dataset)el.dataset.skin=d.skin;}"
-        "if(d.lang&&L.indexOf(d.lang)>=0&&(EF||raw('lc:locale')==null)){"
-        "put('lc:locale',d.lang);if(el)el.lang=d.lang;}"
+        # Language seeding respects the browser when enforce is false: a fresh
+        # browser keeps its own language (the configured lang is only a fallback
+        # for browsers whose language is not offered). enforce or a version bump
+        # still forces the configured lang.
+        "var BL=((navigator.language||'')+'').slice(0,2).toLowerCase();"
+        "var want=EF?d.lang:(L.indexOf(BL)>=0?BL:d.lang);"
+        "if(want&&L.indexOf(want)>=0&&(EF||raw('lc:locale')==null)){"
+        "put('lc:locale',want);if(el)el.lang=want;}"
         "if(d.theme&&T.indexOf(d.theme)>=0&&(EF||raw('theme')==null))"
         "put('theme',d.theme);"
         "if(d.settings&&Object.keys(d.settings).length)merge(d.settings);"
