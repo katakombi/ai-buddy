@@ -50,6 +50,25 @@ das Bild automatisch inline anzeigt. Er ist secretfrei.
 | PROD-Deploy (Backup `hyoai.pre-r214-*.tar.gz`) | PASS, HTTP 200 |
 | Staging-Deploy (Backup `hyoai.pre-r214-*.tar.gz`) | PASS, HTTP 200 |
 
+## 3b. Nachfix (R214b): Retries erreichten den Server nicht
+
+Der Shimmer erschien, das Bild kam aber erst nach manuellem Reload.
+Ursache: `loading="lazy"` auf einem `display:none`-Image wird vom
+Browser nie geladen — die Retries wurden gar nicht ausgeführt.
+Fix in `PendingImage`:
+
+- Eager-Load (kein `loading="lazy"`): das Bild wird pro Versuch
+  sofort angefragt.
+- `opacity-0` statt `hidden` (`display:none`), damit das Element
+  gerendert bleibt.
+- Cache-Buster `?v=<attempt>` ab dem zweiten Versuch, damit kein
+  gecachter 404 den Retry unterdrücken kann (`_img_serve` strippt
+  den Query-String und validiert die ID).
+
+Verifiziert: Tests/tsc/eslint OK, Build mit `aib-img-pending`
+deployed nach PROD und Staging (Backups `hyoai.pre-r214b-*.tar.gz`),
+beide HTTP 200.
+
 ## 4. Hinweise
 
 - Die UX erfordert einen neuen Bildgenerierungs-Test in der WebUI,
