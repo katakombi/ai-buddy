@@ -308,6 +308,37 @@ html[data-embed] body:has([data-embed-root]) {
 }
 
 @layer components {
+    /* Pending generated image: shimmer pill while the background job writes the file */
+    .aib-img-pending {
+        display: inline-block;
+        position: relative;
+    }
+    .aib-img-pending-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        position: relative;
+        overflow: hidden;
+        border-radius: 8px;
+        padding: 6px 12px;
+        background: var(--secondary, #ececec);
+        color: var(--secondary-foreground, #333);
+        font-size: 14px;
+    }
+    .aib-img-pending-pill::after {
+        content: "";
+        position: absolute;
+        inset: 0;
+        background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.6), transparent);
+        transform: translateX(-100%);
+        animation: aib-shimmer 1.6s linear infinite;
+    }
+    @keyframes aib-shimmer {
+        100% {
+            transform: translateX(100%);
+        }
+    }
+
     /* Markdown body rendered inside assistant (and optionally user) messages */
     .chat-markdown {
         line-height: 1.65;

@@ -37,14 +37,16 @@ const COMPONENTS = {
  *
  * @param src - Image address
  */
-// The background image job may still be writing the file, so a first miss
-// retries a few times with growing delays before falling back to a link.
-const IMG_RETRY_DELAYS_MS = [5000, 15000, 30000];
+// The background image job may still be writing the file, so a miss retries
+// with growing delays behind a shimmer pill until the picture lands inline.
+// The last delay repeats, so a slow generation still shows up on its own.
+const IMG_RETRY_DELAYS_MS = [3000, 5000, 10000, 20000, 30000];
+const IMG_MAX_ATTEMPTS = 20;
 
-function BlockedImage({ src }: { src?: string | Blob }) {
+function PendingImage({ url }: { url: string }) {
     const t = useTranslations("chat");
-    const url = typeof src === "string" ? src : "";
     const [attempt, setAttempt] = useState(0);
+    const [failed, setFailed] = useState(false);
     const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
     useEffect(
         () => () => {
@@ -52,26 +54,47 @@ function BlockedImage({ src }: { src?: string | Blob }) {
         },
         [],
     );
-    // The image store on this origin is ours: generated images from /img/
-    // render inline even in untrusted tool results, remote images stay links.
-    const inline = url.startsWith("/img/");
-    const exhausted = attempt >= IMG_RETRY_DELAYS_MS.length;
-    if (inline && !exhausted) {
+    if (attempt >= IMG_MAX_ATTEMPTS) {
         return (
+            <a href={url} target="_blank" rel="noopener noreferrer">
+                {t("imageBlocked", { url })}
+            </a>
+        );
+    }
+    return (
+        <span className="aib-img-pending">
             <img
                 key={attempt}
                 src={url}
                 alt="generated image"
                 loading="lazy"
+                className={failed ? "hidden" : undefined}
+                onLoad={() => setFailed(false)}
                 onError={() => {
                     if (timer.current !== null) return;
+                    setFailed(true);
                     timer.current = setTimeout(() => {
                         timer.current = null;
                         setAttempt((current) => current + 1);
-                    }, IMG_RETRY_DELAYS_MS[attempt]);
+                    }, IMG_RETRY_DELAYS_MS[Math.min(attempt, IMG_RETRY_DELAYS_MS.length - 1)]);
                 }}
             />
-        );
+            {failed && (
+                <span className="aib-img-pending-pill" role="status">
+                    {t("imagePending")}
+                </span>
+            )}
+        </span>
+    );
+}
+
+function BlockedImage({ src }: { src?: string | Blob }) {
+    const t = useTranslations("chat");
+    const url = typeof src === "string" ? src : "";
+    // The image store on this origin is ours: generated images from /img/
+    // render inline even in untrusted tool results, remote images stay links.
+    if (url.startsWith("/img/")) {
+        return <PendingImage url={url} />;
     }
     return (
         <a href={url} target="_blank" rel="noopener noreferrer">

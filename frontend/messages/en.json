@@ -255,6 +255,7 @@
         "toolAnswerNow": "Answer without tools",
         "flowStepStage": "Step {step}",
         "imageBlocked": "Image not loaded: {url}",
+        "imagePending": "Generating image…",
         "toolProviderFailed": "Tools from {provider} are unavailable for this answer.",
         "errorToolsRejected": "The server rejected the tools ({message}). Start llama.cpp with --jinja or vLLM with --enable-auto-tool-choice, or set \"tools\" to false on this entry."
     },

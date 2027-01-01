@@ -1058,3 +1058,14 @@ Gateway-Änderungen.**
   `hyoai.pre-r213-20270101-113024.tar.gz`); Retry-Array und `autoScroll`
   in Live-Chunks verifiziert, Seite HTTP 200.
 - [x] 5. Dokumentation: `docs/deployment/r213-frontend-main-autoscroll-restore.md`.
+
+## R214 — Bildgenerierung: Shimmer statt Fallback-Link
+
+- [x] 1. Befund: Off-by-one in `BlockedImage` — `attempt=3` fiel vorzeitig
+  in den Link zurück, obwohl die Datei gespeichert war (Log-Nachweis).
+- [x] 2. Fix: `PendingImage` mit Shimmer-Pill, Backoff
+  [3000, 5000, 10000, 20000, 30000] ms, 20 Versuche; CSS + i18n
+  `imagePending` (de/en/fr).
+- [x] 3. Tests 956/956, tsc/eslint OK, Build verifiziert; Deploy PROD
+  und Staging mit Backups `hyoai.pre-r214-*.tar.gz`, beide HTTP 200.
+- [x] 4. Dokumentation: `docs/deployment/r214-image-pending-shimmer.md`.
