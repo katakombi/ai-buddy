@@ -8,7 +8,8 @@
  * Covers: valid/missing/invalid browser settings, storage access errors,
  * config fallback and unreachable config, system theme changes, cross-tab
  * synchronization, motion handling, preview overrides and the hard rule that
- * localStorage is never written and only the four HyoAI keys are ever read.
+ * localStorage is written only by setMode() for the `theme` key; only the
+ * four HyoAI keys are ever read.
  */
 
 import { test, before } from "node:test";
@@ -74,7 +75,11 @@ function makeEnv(opts = {}) {
         },
         setItem(key, value) {
             writes.push(["setItem", key, value]);
-            throw new Error("theme.js must never write to localStorage");
+            if (key !== "theme") {
+                throw new Error("theme.js must never write non-theme keys to localStorage");
+            }
+            if (opts.storageThrows) { throw new Error("storage disabled"); }
+            stored[key] = value;
         },
         removeItem(key) {
             writes.push(["removeItem", key]);
@@ -152,7 +157,10 @@ const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 const ALLOWED_READS = new Set(["lc:skin", "theme", "lc:locale", "lc:motion"]);
 
 function assertNoWriteAndNoForeignReads(env) {
-    assert.equal(env.writes.length, 0, "theme.js must not write to localStorage");
+    for (const write of env.writes) {
+        assert.equal(write[0], "setItem", "only setItem of the theme key is allowed");
+        assert.equal(write[1], "theme", "theme.js must only ever write the theme key");
+    }
     for (const key of env.reads) {
         assert.ok(ALLOWED_READS.has(key), `unexpected storage read: ${key}`);
     }
@@ -395,4 +403,31 @@ test("module exposes the derived id lists and never touches seed keys", () => {
     assert.deepEqual(Array.from(api.LOCALE_IDS), ["fr", "en", "de"]);
     assert.deepEqual(Array.from(api.MODES), ["system", "light", "dark"]);
     assertNoWriteAndNoForeignReads(env);
+});
+/* --- LP-04b: setMode persists only the theme key --------------------------- */
+
+test("setMode persists a valid mode and applies it immediately", () => {
+    const env = makeEnv({ fetch: () => new Promise(() => {}) });
+    env.run();
+    const state = env.api().setMode("dark");
+    assert.equal(state.effective.mode, "dark");
+    assert.ok(env.classes.has("dark"));
+    assert.deepEqual(env.writes, [["setItem", "theme", "dark"]]);
+});
+
+test("setMode rejects invalid values without writing", () => {
+    const env = makeEnv({ fetch: () => new Promise(() => {}) });
+    env.run();
+    const before = env.api().state();
+    const state = env.api().setMode("blue");
+    assert.equal(state, before);
+    assert.equal(env.writes.length, 0);
+});
+
+test("setMode tolerates storage errors and still applies", () => {
+    const env = makeEnv({ storageThrows: true, fetch: () => new Promise(() => {}) });
+    env.run();
+    const state = env.api().setMode("light");
+    assert.equal(state.effective.mode, "light");
+    assert.equal(env.attrs["data-skin"], "warm");
 });

@@ -2,10 +2,12 @@
  * AI-Buddy website theme resolution (Task 17.1).
  *
  * Standalone vanilla JavaScript module. It adopts the HyoAI browser settings
- * (lc:skin, theme, lc:locale, lc:motion) read-only and applies the HyoAI
+ * (lc:skin, theme, lc:locale, lc:motion) and applies the HyoAI
  * attribute/class model on the HTML root element: data-skin, the .dark class,
  * lang and data-motion. HyoAI stays the single source of truth for the
- * settings model; this module never writes to localStorage, never touches
+ * settings model; this module never writes to localStorage except through
+ * setMode(), which persists only the `theme` key (light/dark/system),
+ * never touches
  * lc:config or API keys, never triggers seeding and never writes seed markers
  * (lc:buddy-version, lc:buddy-prompt, lc:buddy-tools, lc:buddy-settings).
  *
@@ -37,6 +39,7 @@
 
     var previewSkin = null; /* test-page-only, in memory, never persisted */
     var previewMode = null;
+    var volatileMode = null; /* setMode() fallback when storage is blocked */
     var configDefaults = null;
     var lastState = null;
 
@@ -46,6 +49,16 @@
         } catch (err) {
             /* storage disabled or blocked: treat as missing */
             return null;
+        }
+    }
+
+    function storageSet(key, value) {
+        try {
+            window.localStorage.setItem(key, value);
+            return true;
+        } catch (err) {
+            /* storage disabled or blocked: apply in memory only */
+            return false;
         }
     }
 
@@ -102,8 +115,10 @@
             sources.skin = "fallback";
         }
 
-        var mode = validMode(rawMode);
-        if (mode) {
+        var mode = validMode(volatileMode) || validMode(rawMode);
+        if (validMode(volatileMode)) {
+            sources.mode = "volatile";
+        } else if (mode) {
             sources.mode = "stored";
         } else if (configDefaults) {
             mode = validMode(configDefaults.theme);
@@ -269,6 +284,20 @@
         FALLBACK_LOCALE: FALLBACK_LOCALE,
         state: function () { return lastState; },
         apply: function () { return apply(); },
+        /*
+         * LP-04b theme switcher: persist only a valid mode in the `theme`
+         * key and apply it immediately. Invalid values are ignored; storage
+         * errors fall back to an in-memory apply.
+         */
+        setMode: function (mode) {
+            if (!validMode(mode)) {
+                return lastState;
+            }
+            if (!storageSet("theme", mode)) {
+                volatileMode = mode; /* keep the choice in memory */
+            }
+            return apply();
+        },
         /*
          * Test-page-only preview override. In memory, never persisted; passing
          * null for a dimension clears that axis of the override.

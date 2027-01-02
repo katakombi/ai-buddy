@@ -78,80 +78,11 @@
 }
 .land-info__icon {
     display: inline-flex;
-    color: var(--foreground);
+    color: var(--primary);
 }
 .land-info__icon .ab-icon {
-    width: 2.25rem;
-    height: 2.25rem;
-}
-.land-grid {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 1rem;
-    list-style: none;
-    margin: 0;
-    padding: 0;
-}
-.land-grid .ab-card h3 {
-    margin-top: 0;
-    font-size: 1.125rem;
-}
-.land-grid .ab-card p {
-    margin-bottom: 0;
-}
-.land-steps {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 1rem;
-    list-style: none;
-    margin: 0;
-    padding: 0;
-}
-.land-step__num {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 2rem;
-    height: 2rem;
-    margin-bottom: 0.75rem;
-    border-radius: 50%;
-    background: var(--primary);
-    color: var(--primary-foreground);
-    font-weight: 700;
-}
-.land-step h3 {
-    margin-top: 0;
-}
-.land-badge {
-    display: inline-block;
-    margin-bottom: 0.5rem;
-    padding: 0.125rem 0.5rem;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-full, 999px);
-    background: var(--secondary);
-    color: var(--secondary-foreground);
-    font-size: 0.8125rem;
-    font-weight: 600;
-}
-.land-cta-band {
-    margin-block: 3rem;
-    padding: 2rem 1.5rem;
-    text-align: center;
-    background: var(--card);
-    color: var(--card-foreground);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-lg);
-    box-shadow: var(--shadow-surface);
-}
-.land-cta-band h2 {
-    margin-top: 0;
-}
-.land-cta-band .ab-btn {
-    padding: 0.75rem 1.5rem;
-    font-size: 1rem;
-}
-.land-cta-band .ab-hint {
-    margin-top: 1rem;
+    width: 3rem;
+    height: 3rem;
 }
 @media (max-width: 40rem) {
     .land-hero {
@@ -164,14 +95,5 @@
     .land-info__grid {
         grid-template-columns: 1fr;
         gap: 1.5rem;
-    }
-}
-@media (max-width: 48rem) {
-    .land-grid,
-    .land-steps {
-        grid-template-columns: 1fr;
-    }
-    .land-hero {
-        padding-block: 2.5rem 1.5rem;
     }
 }

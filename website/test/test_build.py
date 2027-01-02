@@ -324,8 +324,8 @@ class Task172Tests(unittest.TestCase):
         html = (self.out / "layout-test.html").read_text(encoding="utf-8")
         ids = re.findall(r'id="(ab-logo-[^"]+)"', html)
         self.assertEqual(len(ids), len(set(ids)))
-        self.assertEqual(len(ids), 6 * 3)  # header + 4 demo + footer, 3 ids each
-        self.assertEqual(html.count("<svg"), 6)
+        self.assertEqual(len(ids), 5 * 3)  # header + 4 demo (footer has no logo, LP-04b), 3 ids each
+        self.assertEqual(html.count("<svg"), 5)  # header + 4 demo (footer has no logo)
         self.assertIn("M126 15 C64 8 15 48 15 108", html)  # original geometry
         self.assertIn("rotate(-10 132 140)", html)
 
@@ -447,7 +447,12 @@ class Task173Tests(unittest.TestCase):
         for slug in ("about", "contacts"):
             self.assertIn(f"page.{slug}.title", key_sets["de"])
         self.assertIn("land.hero.title", key_sets["de"])
-        self.assertIn("land.cta.h", key_sets["de"])
+        self.assertIn("footer.imprint", key_sets["de"])
+        self.assertIn("page.privacy.title", key_sets["de"])
+        self.assertIn("page.licenses.title", key_sets["de"])
+        for legacy in ("land.features.h", "land.how.h", "land.cta.h",
+                       "footer.copy", "footer.theme", "footer.contacts"):
+            self.assertNotIn(legacy, key_sets["de"])
 
     def test_hub_links_to_new_pages_and_demos(self):
         html = self._page("hub")
@@ -462,7 +467,8 @@ class Task173Tests(unittest.TestCase):
 
     def test_icon_svg_allowlist_and_unknown_name(self):
         for name in ("messages-square", "user-plus", "smartphone",
-                     "shield-check", "server"):
+                     "shield-check", "server", "sun", "moon", "monitor",
+                     "check"):
             svg = build.icon_svg(name)
             self.assertIn('class="ab-icon"', svg)
             self.assertIn('stroke="currentColor"', svg)
@@ -487,6 +493,24 @@ class Task173Tests(unittest.TestCase):
         self.assertIn('class="ab-skip-link"', html)
         self.assertIn('id="main-content"', html)
         self.assertTrue((self.out / "website-assets" / "icons" / "LICENSE.txt").is_file())
+        self.assertTrue((self.out / "website-assets" / "theme-switcher.js").is_file())
+        for legacy in ("land.features.h", "land.how.h", "land.cta.h",
+                       "land.privacy.h", "land.open.h"):
+            self.assertNotIn(legacy, html)
+        self.assertIn('class="ab-theme__button"', html)
+        self.assertIn('data-theme-mode="system"', html)
+        self.assertIn("ab-theme__item", html)
+
+    def test_privacy_and_licenses_pages_and_impressum_anchor(self):
+        privacy = (self.out / "privacy" / "index.html").read_text(encoding="utf-8")
+        licenses = (self.out / "licenses" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('data-i18n="page.privacy.title"', privacy)
+        self.assertIn('data-i18n="privacy.placeholder"', privacy)
+        self.assertIn('data-i18n="page.licenses.title"', licenses)
+        self.assertIn('data-i18n="licenses.placeholder"', licenses)
+        contacts = (self.out / "contacts" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('id="impressum"', contacts)
+        self.assertIn("setMode", (self.out / "website-assets" / "theme.js").read_text(encoding="utf-8"))
 
     def test_start_redirects_to_root(self):
         html = (self.out / "start" / "index.html").read_text(encoding="utf-8")
@@ -502,12 +526,18 @@ class Task173Tests(unittest.TestCase):
         self.assertIn(de_catalog["contacts.operator.value"], html)
         self.assertIn("contacts.imprint.h", html)
 
-    def test_footer_contacts_link_on_every_page(self):
-        for slug in ("hub", "landing", "about", "contacts", "layout"):
-            path = (self.out / f"{slug}-test.html") if slug == "layout" else None
-            html = self._page(slug) if path is None else path.read_text(encoding="utf-8")
-            self.assertIn('data-i18n="footer.contacts"', html)
-            self.assertIn('href="/contacts/"', html)
+    def test_footer_three_links_on_every_page(self):
+        for slug in ("hub", "landing", "about", "contacts", "privacy",
+                     "licenses"):
+            html = self._page(slug)
+            self.assertIn('data-i18n="footer.imprint"', html)
+            self.assertIn('href="/contacts/#impressum"', html)
+            self.assertIn('data-i18n="footer.privacy"', html)
+            self.assertIn('href="/privacy/"', html)
+            self.assertIn('data-i18n="footer.licenses"', html)
+            self.assertIn('href="/licenses/"', html)
+            footer = html[html.index("<footer"):]
+            self.assertNotIn("ab-logo", footer)
 
     def test_public_pages_carry_no_internal_infrastructure_details(self):
         lowered = ""

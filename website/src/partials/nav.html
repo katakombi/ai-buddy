@@ -6,8 +6,35 @@
         </a>
         <span class="ab-nav__links">
             <a class="ab-nav__link" data-nav="start" href="/" data-i18n="nav.start">Start</a>
-            <a class="ab-nav__link" data-nav="about" href="/about/" data-i18n="nav.about">Über AI-Buddy</a>
-            <a class="ab-nav__link" data-nav="contacts" href="/contacts/" data-i18n="nav.contacts">Kontakt &amp; Impressum</a>
+            <a class="ab-nav__link" data-nav="about" href="/about/" data-i18n="nav.about">Über</a>
+            <a class="ab-nav__link" data-nav="contacts" href="/contacts/" data-i18n="nav.contacts">Kontakt</a>
+        </span>
+        <span class="ab-theme">
+            <button type="button" class="ab-theme__button" data-theme-mode="system"
+                    aria-haspopup="true" aria-expanded="false"
+                    aria-controls="ab-theme-menu">
+                <span class="ab-theme__icon" data-theme-icon="light">{{ICON:sun}}</span>
+                <span class="ab-theme__icon" data-theme-icon="dark">{{ICON:moon}}</span>
+                <span class="ab-theme__icon" data-theme-icon="system">{{ICON:monitor}}</span>
+                <span class="ab-visually-hidden" data-i18n="theme.toggle">Design wechseln</span>
+            </button>
+            <div class="ab-theme__menu" id="ab-theme-menu" role="menu" aria-orientation="vertical" hidden>
+                <button type="button" class="ab-theme__item" role="menuitemradio"
+                        data-theme-mode="light" aria-checked="false">
+                    {{ICON:sun}}<span data-i18n="theme.light">Hell</span>
+                    <span class="ab-theme__check" hidden>{{ICON:check}}</span>
+                </button>
+                <button type="button" class="ab-theme__item" role="menuitemradio"
+                        data-theme-mode="dark" aria-checked="false">
+                    {{ICON:moon}}<span data-i18n="theme.dark">Dunkel</span>
+                    <span class="ab-theme__check" hidden>{{ICON:check}}</span>
+                </button>
+                <button type="button" class="ab-theme__item" role="menuitemradio"
+                        data-theme-mode="system" aria-checked="false">
+                    {{ICON:monitor}}<span data-i18n="theme.system">System</span>
+                    <span class="ab-theme__check" hidden>{{ICON:check}}</span>
+                </button>
+            </div>
         </span>
     </div>
 </nav>

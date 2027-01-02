@@ -452,6 +452,28 @@ ICONS = {
         ("line", {"x1": "6", "x2": "6.01", "y1": "6", "y2": "6"}),
         ("line", {"x1": "6", "x2": "6.01", "y1": "18", "y2": "18"}),
     ],
+    "sun": [
+        ("circle", {"cx": "12", "cy": "12", "r": "4"}),
+        ("path", {"d": "M12 2v2"}),
+        ("path", {"d": "M12 20v2"}),
+        ("path", {"d": "m4.93 4.93 1.41 1.41"}),
+        ("path", {"d": "m17.66 17.66 1.41 1.41"}),
+        ("path", {"d": "M2 12h2"}),
+        ("path", {"d": "M20 12h2"}),
+        ("path", {"d": "m6.34 17.66-1.41 1.41"}),
+        ("path", {"d": "m19.07 4.93-1.41 1.41"}),
+    ],
+    "moon": [
+        ("path", {"d": "M20.985 12.486a9 9 0 1 1-9.473-9.472c.405-.022.617.46.402.803a6 6 0 0 0 8.268 8.268c.344-.215.825-.004.803.401"}),
+    ],
+    "monitor": [
+        ("rect", {"width": "20", "height": "14", "x": "2", "y": "3", "rx": "2"}),
+        ("line", {"x1": "8", "x2": "16", "y1": "21", "y2": "21"}),
+        ("line", {"x1": "12", "x2": "12", "y1": "17", "y2": "21"}),
+    ],
+    "check": [
+        ("path", {"d": "M20 6 9 17l-5-5"}),
+    ],
 }
 
 
@@ -808,6 +830,11 @@ def assemble(out_dir: Path, repo_root: Path) -> dict:
         raise BuildError(f"missing landing source: {landing_css_src}")
     shutil.copyfile(landing_css_src, assets / "landing.css")
 
+    switcher_src = repo_root / "website" / "src" / "assets" / "theme-switcher.js"
+    if not switcher_src.is_file():
+        raise BuildError(f"missing theme switcher source: {switcher_src}")
+    shutil.copyfile(switcher_src, assets / "theme-switcher.js")
+
     license_src = repo_root / "website" / "src" / "assets" / "icons-license.txt"
     if license_src.is_file():
         icons_dir = assets / "icons"
@@ -850,7 +877,7 @@ def assemble(out_dir: Path, repo_root: Path) -> dict:
     # i18n module swaps the document title per locale at runtime.
     de_catalog_path = repo_root / "website" / "src" / "i18n" / "de.json"
     de_catalog = json.loads(de_catalog_path.read_text(encoding="utf-8"))
-    for slug in ("about", "contacts"):
+    for slug in ("about", "contacts", "privacy", "licenses"):
         page_src = repo_root / "website" / "src" / "pages" / f"{slug}.html"
         if not page_src.is_file():
             raise BuildError(f"missing page source: {page_src}")
@@ -861,7 +888,7 @@ def assemble(out_dir: Path, repo_root: Path) -> dict:
         page_dir.mkdir(parents=True, exist_ok=True)
         render_page(
             repo_root, page_src, page_dir / "index.html", page_title,
-            current=slug,
+            current=slug if slug in ("about", "contacts") else None,
         )
 
     start_dir = out_dir / "start"
