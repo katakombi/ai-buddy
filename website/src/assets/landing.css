@@ -4,10 +4,14 @@
  */
 .land-hero {
     text-align: center;
-    padding-block: 4rem 2rem;
+    padding-block: 3rem 2rem;
+}
+.land-hero .ab-logo--hero {
+    display: block;
+    margin-inline: auto;
 }
 .land-hero__eyebrow {
-    margin: 0 0 1rem;
+    margin: 1rem 0 0.75rem;
     color: var(--muted-foreground);
     font-size: 0.875rem;
     font-weight: 600;
@@ -15,7 +19,7 @@
     text-transform: uppercase;
 }
 .land-hero h1 {
-    margin: 0 0 1rem;
+    margin: 0 0 0.75rem;
     font-family: var(--ab-font-display);
     font-size: clamp(2.5rem, 6vw, 4rem);
     line-height: 1.1;
@@ -29,7 +33,7 @@
     flex-wrap: wrap;
     gap: 1rem;
     justify-content: center;
-    margin-top: 1.5rem;
+    margin-top: 1.25rem;
 }
 .land-hero__actions .ab-btn {
     padding: 0.75rem 1.5rem;
