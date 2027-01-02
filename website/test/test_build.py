@@ -460,6 +460,34 @@ class Task173Tests(unittest.TestCase):
         source = (REPO_ROOT / "website" / "src" / "assets" / "landing.css").read_bytes()
         self.assertEqual(built, source)
 
+    def test_icon_svg_allowlist_and_unknown_name(self):
+        for name in ("messages-square", "user-plus", "smartphone",
+                     "shield-check", "server"):
+            svg = build.icon_svg(name)
+            self.assertIn('class="ab-icon"', svg)
+            self.assertIn('stroke="currentColor"', svg)
+            self.assertIn('aria-hidden="true"', svg)
+        with self.assertRaises(build.BuildError):
+            build.icon_svg("not-a-real-icon")
+
+    def test_landing_entry_experience(self):
+        html = self._page("landing")
+        self.assertNotIn("ab-logo--hero", html)  # no central hero logo
+        self.assertNotIn("land.hero.eyebrow", html)
+        self.assertIn('data-i18n="land.use.h"', html)
+        self.assertIn('data-i18n="land.register.h"', html)
+        self.assertIn('aria-disabled="true"', html)
+        self.assertIn('href="mailto:langley@mailbox.org"', html)
+        self.assertNotIn('href="mailto: ', html)
+        self.assertIn('data-i18n="land.register.unavailable"', html)
+        for name in ("smartphone", "shield-check", "server"):
+            self.assertIn('class="ab-icon"', html)
+        self.assertIn('data-i18n="land.info.1.h"', html)
+        self.assertIn('data-i18n="land.info.3.p"', html)
+        self.assertIn('class="ab-skip-link"', html)
+        self.assertIn('id="main-content"', html)
+        self.assertTrue((self.out / "website-assets" / "icons" / "LICENSE.txt").is_file())
+
     def test_start_redirects_to_root(self):
         html = (self.out / "start" / "index.html").read_text(encoding="utf-8")
         self.assertIn('<meta http-equiv="refresh" content="0; url=/">', html)

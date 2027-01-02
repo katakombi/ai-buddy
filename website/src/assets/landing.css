@@ -4,45 +4,85 @@
  */
 .land-hero {
     text-align: center;
-    padding-block: 3rem 2rem;
-}
-.land-hero .ab-logo--hero {
-    display: block;
-    margin-inline: auto;
-}
-.land-hero__eyebrow {
-    margin: 1rem 0 0.75rem;
-    color: var(--muted-foreground);
-    font-size: 0.875rem;
-    font-weight: 600;
-    letter-spacing: 0.12em;
-    text-transform: uppercase;
+    padding-block: 2.5rem 1.5rem;
 }
 .land-hero h1 {
-    margin: 0 0 0.75rem;
+    margin: 0 auto 0.75rem;
+    max-width: 22ch;
     font-family: var(--ab-font-display);
-    font-size: clamp(2.5rem, 6vw, 4rem);
+    font-size: clamp(2rem, 5vw, 3.5rem);
     line-height: 1.1;
 }
 .land-hero .ab-lead {
     margin-inline: auto;
+    max-width: 60ch;
     font-size: 1.25rem;
 }
-.land-hero__actions {
+.land-hero__access {
     display: flex;
     flex-wrap: wrap;
-    gap: 1rem;
+    gap: 1rem 1.5rem;
     justify-content: center;
-    margin-top: 1.25rem;
+    margin-top: 1.75rem;
 }
-.land-hero__actions .ab-btn {
+.land-access {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 0.5rem;
+}
+.land-hero__access .ab-btn {
+    min-width: 14rem;
+    min-height: 3rem;
     padding: 0.75rem 1.5rem;
     font-size: 1rem;
 }
-.land-hero__actions a:focus-visible,
-.land-cta-band a:focus-visible {
-    outline: 2px solid var(--ring);
-    outline-offset: 2px;
+.land-hero__access .ab-btn .ab-icon {
+    width: 1.125rem;
+    height: 1.125rem;
+    flex: none;
+}
+.land-access__note {
+    margin: 0;
+    font-size: 0.875rem;
+    color: var(--muted-foreground);
+    text-align: center;
+}
+.land-access__note--link {
+    text-decoration: underline;
+    text-underline-offset: 2px;
+}
+.land-access__note--link:hover {
+    color: var(--foreground);
+}
+.land-register-hint {
+    margin-top: 1.25rem;
+}
+.land-info {
+    padding-block: 2rem;
+}
+.land-info__grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 2rem;
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    text-align: center;
+}
+.land-info__item h2 {
+    margin-top: 0.75rem;
+}
+.land-info__item p {
+    margin-bottom: 0;
+}
+.land-info__icon {
+    display: inline-flex;
+    color: var(--foreground);
+}
+.land-info__icon .ab-icon {
+    width: 2.25rem;
+    height: 2.25rem;
 }
 .land-grid {
     display: grid;
@@ -112,6 +152,19 @@
 }
 .land-cta-band .ab-hint {
     margin-top: 1rem;
+}
+@media (max-width: 40rem) {
+    .land-hero {
+        padding-block: 1.5rem 1rem;
+    }
+    .land-hero__access {
+        flex-direction: column;
+        align-items: center;
+    }
+    .land-info__grid {
+        grid-template-columns: 1fr;
+        gap: 1.5rem;
+    }
 }
 @media (max-width: 48rem) {
     .land-grid,

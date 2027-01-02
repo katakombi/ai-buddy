@@ -421,6 +421,58 @@ def logo_svg(instance_id: str, size: str = "md", repo_root: Path | None = None) 
     )
 
 
+# --- Lucide icons (LP-04) ----------------------------------------------------
+# Static allowlist of the few Lucide icons the website actually uses.
+# Geometry copied from the lucide-react icon modules (ISC License, see
+# website/src/assets/icons-license.txt); rendered inline with currentColor
+# so the HyoAI theme tokens stay in control. Unknown names are a BuildError.
+
+ICONS = {
+    "messages-square": [
+        ("path", {"d": "M16 10a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 14.286V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"}),
+        ("path", {"d": "M20 9a2 2 0 0 1 2 2v10.286a.71.71 0 0 1-1.212.502l-2.202-2.202A2 2 0 0 0 17.172 19H10a2 2 0 0 1-2-2v-1"}),
+    ],
+    "user-plus": [
+        ("path", {"d": "M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"}),
+        ("circle", {"cx": "9", "cy": "7", "r": "4"}),
+        ("line", {"x1": "19", "x2": "19", "y1": "8", "y2": "14"}),
+        ("line", {"x1": "22", "x2": "16", "y1": "11", "y2": "11"}),
+    ],
+    "smartphone": [
+        ("rect", {"x": "6", "y": "2", "width": "12", "height": "20", "rx": "2", "ry": "2"}),
+        ("path", {"d": "M12 18h.01"}),
+    ],
+    "shield-check": [
+        ("path", {"d": "M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"}),
+        ("path", {"d": "m9 12 2 2 4-4"}),
+    ],
+    "server": [
+        ("rect", {"width": "20", "height": "8", "x": "2", "y": "2", "rx": "2", "ry": "2"}),
+        ("rect", {"width": "20", "height": "8", "x": "2", "y": "14", "rx": "2", "ry": "2"}),
+        ("line", {"x1": "6", "x2": "6.01", "y1": "6", "y2": "6"}),
+        ("line", {"x1": "6", "x2": "6.01", "y1": "18", "y2": "18"}),
+    ],
+}
+
+
+def icon_svg(name: str) -> str:
+    """Return an inline Lucide icon (outline, currentColor) by allowlist name."""
+    if name not in ICONS:
+        raise BuildError(
+            f"unknown icon {name!r}: not in the website icon allowlist "
+            "(add the Lucide geometry deliberately, do not copy a library)"
+        )
+    parts = []
+    for tag, attrs in ICONS[name]:
+        attr_text = " ".join(f'{key}="{value}"' for key, value in attrs.items())
+        parts.append(f"<{tag} {attr_text}/>")
+    return (
+        '<svg class="ab-icon" viewBox="0 0 24 24" fill="none" '
+        'stroke="currentColor" stroke-width="2" stroke-linecap="round" '
+        'stroke-linejoin="round" aria-hidden="true">' + "".join(parts) + "</svg>"
+    )
+
+
 # --- minimal demo config (Task 17.2, review finding R120) -------------------
 # Only the uiDefaults fields the theme bridge reads are allowlisted; the demo
 # config never carries endpoints, keys, MCP settings or application data.
@@ -557,7 +609,8 @@ def render_page(repo_root: Path, page_src: Path, out_path: Path, title: str,
                 extra_css: str = "") -> None:
     """Assemble one page from a source template with simple placeholders.
 
-    Placeholders: {{HEAD}}, {{NAV}}, {{FOOTER}} and {{LOGO:instance[:size]}}.
+    Placeholders: {{HEAD}}, {{NAV}}, {{FOOTER}}, {{LOGO:instance[:size]}}
+    and {{ICON:name}}.
     No template engine, no complex syntax (Task 17.2 section 2). `current`
     marks the navigation entry of the rendered page with aria-current.
     `extra_head` / `extra_css` fill the landing-only head placeholders.
@@ -601,6 +654,18 @@ def render_page(repo_root: Path, page_src: Path, out_path: Path, title: str,
         lambda m: logo_svg(m.group(1), m.group(2) or "md", repo_root),
         html,
     )
+    html = re.sub(
+        r"\{\{ICON:([\w-]+)\}\}",
+        lambda m: icon_svg(m.group(1)),
+        html,
+    )
+    html = re.sub(
+        r"<body([^>]*)>",
+        r'<body\1>\n    <a class="ab-skip-link" href="#main-content" '
+        r'data-i18n="a11y.skip">Skip to content</a>',
+        html, count=1,
+    )
+    html = re.sub(r"<main(?=[\s>])", '<main id="main-content"', html, count=1)
     if "{{" in html:
         raise BuildError(
             f"unresolved placeholder in {page_src.name}; the template "
@@ -742,6 +807,12 @@ def assemble(out_dir: Path, repo_root: Path) -> dict:
     if not landing_css_src.is_file():
         raise BuildError(f"missing landing source: {landing_css_src}")
     shutil.copyfile(landing_css_src, assets / "landing.css")
+
+    license_src = repo_root / "website" / "src" / "assets" / "icons-license.txt"
+    if license_src.is_file():
+        icons_dir = assets / "icons"
+        icons_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(license_src, icons_dir / "LICENSE.txt")
 
     build_favicon(repo_root, assets)
     i18n_info = copy_i18n(repo_root, assets)
