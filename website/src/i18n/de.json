@@ -104,5 +104,7 @@
   "page.privacy.title": "Datenschutz",
   "page.licenses.title": "Lizenzen",
   "privacy.placeholder": "Die Datenschutzhinweise werden vor dem öffentlichen Projektstart ergänzt.",
-  "licenses.placeholder": "Die Lizenzinformationen werden vor dem öffentlichen Projektstart ergänzt."
+  "licenses.placeholder": "Die Lizenzinformationen werden vor dem öffentlichen Projektstart ergänzt.",
+  "lang.toggle": "Sprache wechseln",
+  "page.landing.title": "AI-Buddy — Persönlicher KI-Assistent"
 }

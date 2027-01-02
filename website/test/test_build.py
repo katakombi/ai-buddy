@@ -468,7 +468,7 @@ class Task173Tests(unittest.TestCase):
     def test_icon_svg_allowlist_and_unknown_name(self):
         for name in ("messages-square", "user-plus", "smartphone",
                      "shield-check", "server", "sun", "moon", "monitor",
-                     "check"):
+                     "check", "languages"):
             svg = build.icon_svg(name)
             self.assertIn('class="ab-icon"', svg)
             self.assertIn('stroke="currentColor"', svg)
@@ -499,6 +499,10 @@ class Task173Tests(unittest.TestCase):
                        "land.privacy.h", "land.open.h"):
             self.assertNotIn(legacy, html)
         self.assertIn('class="ab-theme__button"', html)
+        self.assertIn('class="ab-lang__button"', html)
+        self.assertIn('data-lang="fr"', html)
+        self.assertIn('data-i18n="lang.toggle"', html)
+        self.assertTrue((self.out / "website-assets" / "language-switcher.js").is_file())
         self.assertIn('data-theme-mode="system"', html)
         self.assertIn("ab-theme__item", html)
 

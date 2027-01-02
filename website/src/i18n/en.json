@@ -104,5 +104,7 @@
   "page.privacy.title": "Privacy",
   "page.licenses.title": "Licenses",
   "privacy.placeholder": "The privacy notices will be added before the public project launch.",
-  "licenses.placeholder": "The license information will be added before the public project launch."
+  "licenses.placeholder": "The license information will be added before the public project launch.",
+  "lang.toggle": "Switch language",
+  "page.landing.title": "AI-Buddy — Your Personal AI Assistant"
 }

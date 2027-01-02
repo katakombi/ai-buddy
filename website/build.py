@@ -479,6 +479,14 @@ ICONS = {
     "check": [
         ("path", {"d": "M20 6 9 17l-5-5"}),
     ],
+    "languages": [
+        ("path", {"d": "m5 8 6 6"}),
+        ("path", {"d": "m4 14 6-6 2-3"}),
+        ("path", {"d": "M2 5h12"}),
+        ("path", {"d": "M7 2h1"}),
+        ("path", {"d": "m22 22-5-10-5 10"}),
+        ("path", {"d": "M14 18h6"}),
+    ],
 }
 
 
@@ -856,6 +864,11 @@ def assemble(out_dir: Path, repo_root: Path) -> dict:
         raise BuildError(f"missing theme switcher source: {switcher_src}")
     shutil.copyfile(switcher_src, assets / "theme-switcher.js")
 
+    lang_switcher_src = repo_root / "website" / "src" / "assets" / "language-switcher.js"
+    if not lang_switcher_src.is_file():
+        raise BuildError(f"missing language switcher source: {lang_switcher_src}")
+    shutil.copyfile(lang_switcher_src, assets / "language-switcher.js")
+
     license_src = repo_root / "website" / "src" / "assets" / "icons-license.txt"
     if license_src.is_file():
         icons_dir = assets / "icons"
@@ -868,7 +881,8 @@ def assemble(out_dir: Path, repo_root: Path) -> dict:
     ASSET_VERSIONS.clear()
     for asset_name in ("theme.css", "theme.js", "fonts.css", "site.css",
                        "components.css", "landing.css", "i18n.js",
-                       "theme-switcher.js", "favicon.svg"):
+                       "theme-switcher.js", "language-switcher.js",
+                       "favicon.svg"):
         asset_path = assets / asset_name
         if asset_path.is_file():
             ASSET_VERSIONS[asset_name] = _asset_version(asset_path)

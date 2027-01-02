@@ -424,6 +424,84 @@ svg.ab-logo {
     height: 1rem;
 }
 
+/* --- language switcher (LP-04e) -------------------------------------------- */
+.ab-lang {
+    /* Hidden until language-switcher.js initializes it, like .ab-theme. */
+    position: relative;
+    display: none;
+    margin-left: auto;
+}
+.ab-lang--ready {
+    display: inline-flex;
+}
+.ab-lang__button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 2.75rem;
+    height: 2.75rem;
+    padding: 0;
+    border: 1px solid transparent;
+    border-radius: var(--radius-md);
+    background: transparent;
+    color: var(--foreground);
+    cursor: pointer;
+}
+.ab-lang__button:hover {
+    background: var(--muted);
+}
+.ab-lang__button .ab-icon {
+    width: 1.25rem;
+    height: 1.25rem;
+}
+.ab-lang__menu {
+    position: absolute;
+    top: calc(100% + 0.5rem);
+    right: 0;
+    z-index: 30;
+    display: flex;
+    flex-direction: column;
+    min-width: 10rem;
+    padding: 0.375rem;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    background: var(--card);
+    box-shadow: var(--shadow-md);
+}
+.ab-lang__menu[hidden] {
+    display: none;
+}
+.ab-lang__item {
+    display: flex;
+    align-items: center;
+    gap: 0.625rem;
+    width: 100%;
+    min-height: 2.75rem;
+    padding: 0.625rem 0.75rem;
+    border: 0;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--foreground);
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+}
+.ab-lang__item:hover {
+    background: var(--muted);
+}
+.ab-lang__check {
+    display: inline-flex;
+    margin-left: auto;
+    line-height: 0;
+}
+.ab-lang__check[hidden] {
+    display: none;
+}
+.ab-lang__check .ab-icon {
+    width: 1rem;
+    height: 1rem;
+}
+
 @media (max-width: 40rem) {
     .ab-container {
         padding-inline: 0.75rem;

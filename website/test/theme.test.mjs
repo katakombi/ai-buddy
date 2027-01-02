@@ -75,8 +75,8 @@ function makeEnv(opts = {}) {
         },
         setItem(key, value) {
             writes.push(["setItem", key, value]);
-            if (key !== "theme") {
-                throw new Error("theme.js must never write non-theme keys to localStorage");
+            if (key !== "theme" && key !== "lc:locale") {
+                throw new Error("theme.js must never write other keys to localStorage");
             }
             if (opts.storageThrows) { throw new Error("storage disabled"); }
             stored[key] = value;
@@ -159,7 +159,8 @@ const ALLOWED_READS = new Set(["lc:skin", "theme", "lc:locale", "lc:motion"]);
 function assertNoWriteAndNoForeignReads(env) {
     for (const write of env.writes) {
         assert.equal(write[0], "setItem", "only setItem of the theme key is allowed");
-        assert.equal(write[1], "theme", "theme.js must only ever write the theme key");
+        assert.ok(["theme", "lc:locale"].includes(write[1]),
+            "theme.js must only ever write the theme or lc:locale keys");
     }
     for (const key of env.reads) {
         assert.ok(ALLOWED_READS.has(key), `unexpected storage read: ${key}`);
@@ -430,4 +431,31 @@ test("setMode tolerates storage errors and still applies", () => {
     const state = env.api().setMode("light");
     assert.equal(state.effective.mode, "light");
     assert.equal(env.attrs["data-skin"], "warm");
+});
+
+/* --- LP-04e: setLocale persists only the lc:locale key ---------------------- */
+
+test("setLocale persists a valid locale and applies it immediately", () => {
+    const env = makeEnv({ fetch: () => new Promise(() => {}) });
+    env.run();
+    const state = env.api().setLocale("fr");
+    assert.equal(state.resolved.locale, "fr");
+    assert.equal(env.attrs.lang, "fr");
+    assert.deepEqual(env.writes, [["setItem", "lc:locale", "fr"]]);
+});
+
+test("setLocale rejects invalid values without writing", () => {
+    const env = makeEnv({ fetch: () => new Promise(() => {}) });
+    env.run();
+    const before = env.api().state();
+    assert.equal(env.api().setLocale("es"), before);
+    assert.equal(env.writes.length, 0);
+});
+
+test("setLocale tolerates storage errors and still applies", () => {
+    const env = makeEnv({ storageThrows: true, fetch: () => new Promise(() => {}) });
+    env.run();
+    const state = env.api().setLocale("en");
+    assert.equal(state.resolved.locale, "en");
+    assert.equal(env.attrs.lang, "en");
 });

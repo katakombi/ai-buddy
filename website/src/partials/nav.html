@@ -9,6 +9,28 @@
             <a class="ab-nav__link" data-nav="about" href="/about/" data-i18n="nav.about">Über</a>
             <a class="ab-nav__link" data-nav="contacts" href="/contacts/" data-i18n="nav.contacts">Kontakt</a>
         </span>
+        <span class="ab-lang">
+            <button type="button" class="ab-lang__button"
+                    aria-haspopup="true" aria-expanded="false"
+                    aria-controls="ab-lang-menu">
+                {{ICON:languages}}
+                <span class="ab-visually-hidden" data-i18n="lang.toggle">Sprache wechseln</span>
+            </button>
+            <div class="ab-lang__menu" id="ab-lang-menu" role="menu" aria-orientation="vertical" hidden>
+                <button type="button" class="ab-lang__item" role="menuitemradio"
+                        data-lang="de" aria-checked="false">
+                    Deutsch<span class="ab-lang__check" hidden>{{ICON:check}}</span>
+                </button>
+                <button type="button" class="ab-lang__item" role="menuitemradio"
+                        data-lang="en" aria-checked="false">
+                    English<span class="ab-lang__check" hidden>{{ICON:check}}</span>
+                </button>
+                <button type="button" class="ab-lang__item" role="menuitemradio"
+                        data-lang="fr" aria-checked="false">
+                    Français<span class="ab-lang__check" hidden>{{ICON:check}}</span>
+                </button>
+            </div>
+        </span>
         <span class="ab-theme">
             <button type="button" class="ab-theme__button" data-theme-mode="system"
                     aria-haspopup="true" aria-expanded="false"

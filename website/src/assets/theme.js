@@ -40,6 +40,7 @@
     var previewSkin = null; /* test-page-only, in memory, never persisted */
     var previewMode = null;
     var volatileMode = null; /* setMode() fallback when storage is blocked */
+    var volatileLocale = null; /* setLocale() fallback when storage is blocked */
     var configDefaults = null;
     var lastState = null;
 
@@ -129,8 +130,10 @@
             sources.mode = "fallback";
         }
 
-        var locale = validLocale(rawLocale);
-        if (locale) {
+        var locale = validLocale(volatileLocale) || validLocale(rawLocale);
+        if (validLocale(volatileLocale)) {
+            sources.locale = "volatile";
+        } else if (locale) {
             sources.locale = "stored";
         } else if (configDefaults) {
             locale = validLocale(configDefaults.lang);
@@ -295,6 +298,22 @@
             }
             if (!storageSet("theme", mode)) {
                 volatileMode = mode; /* keep the choice in memory */
+            }
+            return apply();
+        },
+        /*
+         * LP-04e language switcher: persist only a valid locale in the
+         * `lc:locale` key and apply it immediately (fires ab-theme-change,
+         * which the i18n module turns into an immediate re-render).
+         * Invalid values are ignored; storage errors fall back to an
+         * in-memory apply.
+         */
+        setLocale: function (locale) {
+            if (!validLocale(locale)) {
+                return lastState;
+            }
+            if (!storageSet("lc:locale", locale)) {
+                volatileLocale = locale; /* keep the choice in memory */
             }
             return apply();
         },

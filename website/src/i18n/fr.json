@@ -104,5 +104,7 @@
   "page.privacy.title": "Confidentialité",
   "page.licenses.title": "Licences",
   "privacy.placeholder": "Les mentions de confidentialité seront ajoutées avant le lancement public du projet.",
-  "licenses.placeholder": "Les informations de licence seront ajoutées avant le lancement public du projet."
+  "licenses.placeholder": "Les informations de licence seront ajoutées avant le lancement public du projet.",
+  "lang.toggle": "Changer de langue",
+  "page.landing.title": "AI-Buddy — Ton compagnon IA personnel"
 }
