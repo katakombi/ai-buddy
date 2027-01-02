@@ -334,12 +334,18 @@ pre code {
 }
 
 /* --- theme switcher (LP-04b) ------------------------------------------------ */
+/* LP-04h: language and theme buttons sit directly adjacent. */
+.ab-nav__controls {
+    display: inline-flex;
+    align-items: center;
+    margin-left: auto;
+}
+
 .ab-theme {
     /* Hidden until theme-switcher.js initializes it: no dead control and
      * no unstyled icon flash when JavaScript is unavailable. */
     position: relative;
     display: none;
-    margin-left: auto;
 }
 .ab-theme--ready {
     display: inline-flex;
@@ -443,7 +449,6 @@ svg.ab-logo {
     /* Hidden until language-switcher.js initializes it, like .ab-theme. */
     position: relative;
     display: none;
-    margin-left: auto;
 }
 .ab-lang--ready {
     display: inline-flex;
