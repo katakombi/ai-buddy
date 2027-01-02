@@ -687,7 +687,13 @@ def render_page(repo_root: Path, page_src: Path, out_path: Path, title: str,
         head = head.replace(f'/website-assets/{asset_name}"',
                             f'/website-assets/{asset_name}?v={version}"')
     nav = nav_partial.read_text(encoding="utf-8")
-    if current:
+    if current == "start":
+        # LP-04f: the brand link is the home entry; mark it current.
+        brand = '<a class="ab-nav__brand" href="/"'
+        if brand not in nav:
+            raise BuildError("nav partial has no brand entry for the start page")
+        nav = nav.replace(brand, brand + ' aria-current="page"', 1)
+    elif current:
         marker = f'data-nav="{current}"'
         if marker not in nav:
             raise BuildError(f"nav partial has no entry for page {current!r}")
