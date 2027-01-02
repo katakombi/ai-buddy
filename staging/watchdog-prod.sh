@@ -15,7 +15,7 @@ LOG_MAX_BYTES="${AIBUDDY_LOG_MAX_BYTES:-5242880}"
 LOG_BACKUPS="${AIBUDDY_LOG_BACKUPS:-5}"
 # Matches the backend's full path; specific enough not to match unrelated
 # processes, and immune to PID reuse (a recycled PID lacks this cmdline).
-PROC_PATTERN="ai-buddy-prod/serve-staging.py"
+PROC_PATTERN="serve-prod\.py.*--port 8888"
 
 mkdir -p "$LOGDIR" "$HOME/tmp"
 NOW=$(date -Is 2>/dev/null || date)
@@ -53,7 +53,7 @@ LLM_UPSTREAM="127.0.0.1:18888"
 [ -f "$LLM_FLAG" ] || LLM_UPSTREAM=""
 
 # 9>&- so the backend does not inherit the lock fd (R41).
-setsid nohup "$PY" "$APP/serve-staging.py" --port 8888 --llm-upstream "$LLM_UPSTREAM" \
+setsid nohup "$PY" "$APP/serve-prod.py" --env prod --service aibuddy-prod --port 8888 --llm-upstream "$LLM_UPSTREAM" \
 	--hyoai-dir "$APP/hyoai" --config-file "$APP/hyoai-config.json" \
 	--keys-file "$APP/keys.json" --mic-dir "$APP/mic" \
 	--log-file "$LOGDIR/server.log" --log-max-bytes "$LOG_MAX_BYTES" \
@@ -68,7 +68,7 @@ while [ $i -lt 5 ]; do
 	i=$((i + 1))
 done
 [ -n "$NEWPID" ] && echo "$NEWPID" > "$PIDFILE"
-echo "$NOW watchdog: started serve-staging.py (pid ${NEWPID:-unknown})" >> "$LOGDIR/watchdog.log"
+echo "$NOW watchdog: started serve-prod.py (pid ${NEWPID:-unknown})" >> "$LOGDIR/watchdog.log"
 
 # R42/R110: keep watchdog.log bounded; the request log rotates inside the
 # backend. The stderr overflow file is trimmed in place (cat > keeps the

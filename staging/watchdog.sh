@@ -28,7 +28,7 @@ LOG_MAX_BYTES="${AIBUDDY_LOG_MAX_BYTES:-5242880}"
 LOG_BACKUPS="${AIBUDDY_LOG_BACKUPS:-5}"
 # Matches the backend's full path; specific enough not to match unrelated
 # processes, and immune to PID reuse (a recycled PID lacks this cmdline).
-PROC_PATTERN="ai-buddy-staging/serve-staging.py"
+PROC_PATTERN="serve-staging\.py.*--llm-upstream"
 
 mkdir -p "$LOGDIR" "$HOME/tmp"
 NOW=$(date -Is 2>/dev/null || date)
@@ -72,7 +72,7 @@ LLM_UPSTREAM="127.0.0.1:18889"
 # 9>&- so the backend does not inherit the lock fd (R41). R110: the request
 # log goes to a rotating file owned by the backend; stray stderr (tracebacks,
 # startup lines) lands in proxy-stderr.log instead.
-setsid nohup "$PY" "$APP/serve-staging.py" --llm-upstream "$LLM_UPSTREAM" \
+setsid nohup "$PY" "$APP/serve-staging.py" --env staging --service aibuddy-staging --llm-upstream "$LLM_UPSTREAM" \
 	--log-file "$LOGDIR/server.log" --log-max-bytes "$LOG_MAX_BYTES" \
 	--log-backups "$LOG_BACKUPS" 9>&- >> "$LOGDIR/proxy-stderr.log" 2>&1 &
 

@@ -100,6 +100,7 @@ LLM_READ_TIMEOUT = 300.0
 MAX_CONNECTIONS = 32
 REQUEST_TIMEOUT = 120.0
 SERVICE = "aibuddy-staging"
+ENV_NAME = "staging"
 # Bind targets accepted by the guard in main() (see module docstring).
 ALLOWED_HOSTS = ("127.0.0.1", "localhost", "0.0.0.0")
 # Headers never forwarded to the gateway: hop-by-hop, client-set forwarding
@@ -669,7 +670,7 @@ class LogSink:
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "aibuddy-staging/0.1"
+    server_version = "aibuddy-staging/0.1"  # replaced in main() from --service
     sys_version = ""
     store = None  # wired in main()
     status_dir = None
@@ -769,7 +770,7 @@ class Handler(BaseHTTPRequestHandler):
     def _dispatch(self):
         path = self.path.split("?", 1)[0]
         if path == "/healthz":
-            self._json(200, {"status": "ok", "env": "staging", "service": SERVICE})
+            self._json(200, {"status": "ok", "env": ENV_NAME, "service": SERVICE})
             return
         # task 15b: /llm/* is forwarded transparently to the gateway, which
         # performs API-key authentication and privilege enforcement. The
@@ -1434,6 +1435,8 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     ap = argparse.ArgumentParser(description="AI-Buddy staging backend (diphda)")
+    ap.add_argument("--env", default="staging")
+    ap.add_argument("--service", default="aibuddy-staging")
     ap.add_argument("--host", default=DEFAULT_HOST)
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
     ap.add_argument("--keys-file", default=DEFAULT_KEYS)
@@ -1459,6 +1462,10 @@ def main():
     ap.add_argument("--log-backups", type=int, default=LOG_BACKUPS_DEFAULT,
                     help="number of rotated request log archives to keep (R110)")
     args = ap.parse_args()
+    global SERVICE, ENV_NAME
+    SERVICE = args.service
+    ENV_NAME = args.env
+    Handler.server_version = "%s/0.1" % args.service
     global LOG_SINK
     if args.log_file:
         LOG_SINK = LogSink(args.log_file, args.log_max_bytes,
