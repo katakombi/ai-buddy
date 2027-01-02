@@ -1,0 +1,120 @@
+/*
+ * Landing page styles. Colors come exclusively from the HyoAI theme
+ * bridge (theme.css); only layout and spacing live here.
+ */
+.land-hero {
+    text-align: center;
+    padding-block: 4rem 2rem;
+}
+.land-hero__eyebrow {
+    margin: 0 0 1rem;
+    color: var(--muted-foreground);
+    font-size: 0.875rem;
+    font-weight: 600;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+}
+.land-hero h1 {
+    margin: 0 0 1rem;
+    font-family: var(--ab-font-display);
+    font-size: clamp(2.5rem, 6vw, 4rem);
+    line-height: 1.1;
+}
+.land-hero .ab-lead {
+    margin-inline: auto;
+    font-size: 1.25rem;
+}
+.land-hero__actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 1rem;
+    justify-content: center;
+    margin-top: 1.5rem;
+}
+.land-hero__actions .ab-btn {
+    padding: 0.75rem 1.5rem;
+    font-size: 1rem;
+}
+.land-hero__actions a:focus-visible,
+.land-cta-band a:focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+}
+.land-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 1rem;
+    list-style: none;
+    margin: 0;
+    padding: 0;
+}
+.land-grid .ab-card h3 {
+    margin-top: 0;
+    font-size: 1.125rem;
+}
+.land-grid .ab-card p {
+    margin-bottom: 0;
+}
+.land-steps {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 1rem;
+    list-style: none;
+    margin: 0;
+    padding: 0;
+}
+.land-step__num {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 2rem;
+    height: 2rem;
+    margin-bottom: 0.75rem;
+    border-radius: 50%;
+    background: var(--primary);
+    color: var(--primary-foreground);
+    font-weight: 700;
+}
+.land-step h3 {
+    margin-top: 0;
+}
+.land-badge {
+    display: inline-block;
+    margin-bottom: 0.5rem;
+    padding: 0.125rem 0.5rem;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-full, 999px);
+    background: var(--secondary);
+    color: var(--secondary-foreground);
+    font-size: 0.8125rem;
+    font-weight: 600;
+}
+.land-cta-band {
+    margin-block: 3rem;
+    padding: 2rem 1.5rem;
+    text-align: center;
+    background: var(--card);
+    color: var(--card-foreground);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    box-shadow: var(--shadow-surface);
+}
+.land-cta-band h2 {
+    margin-top: 0;
+}
+.land-cta-band .ab-btn {
+    padding: 0.75rem 1.5rem;
+    font-size: 1rem;
+}
+.land-cta-band .ab-hint {
+    margin-top: 1rem;
+}
+@media (max-width: 48rem) {
+    .land-grid,
+    .land-steps {
+        grid-template-columns: 1fr;
+    }
+    .land-hero {
+        padding-block: 2.5rem 1.5rem;
+    }
+}

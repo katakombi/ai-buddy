@@ -553,12 +553,15 @@ def build_favicon(repo_root: Path, assets_dir: Path) -> str:
 
 
 def render_page(repo_root: Path, page_src: Path, out_path: Path, title: str,
-                current: str | None = None) -> None:
+                current: str | None = None, extra_head: str = "",
+                extra_css: str = "") -> None:
     """Assemble one page from a source template with simple placeholders.
 
     Placeholders: {{HEAD}}, {{NAV}}, {{FOOTER}} and {{LOGO:instance[:size]}}.
     No template engine, no complex syntax (Task 17.2 section 2). `current`
     marks the navigation entry of the rendered page with aria-current.
+    `extra_head` / `extra_css` fill the landing-only head placeholders.
+    A title already starting with "AI-Buddy" is used verbatim.
     """
     head_partial = repo_root / "website" / "src" / "partials" / "head.html"
     footer_partial = repo_root / "website" / "src" / "partials" / "footer.html"
@@ -570,9 +573,15 @@ def render_page(repo_root: Path, page_src: Path, out_path: Path, title: str,
     if not nav_partial.is_file():
         raise BuildError(f"missing nav partial: {nav_partial}")
     html = page_src.read_text(encoding="utf-8")
-    head = head_partial.read_text(encoding="utf-8").replace(
-        "{{PAGE_TITLE}}", title
-    )
+    head = head_partial.read_text(encoding="utf-8")
+    head = re.sub(r"    \{\{EXTRA_HEAD\}\}\n",
+                  (extra_head + "\n") if extra_head else "", head)
+    head = re.sub(r"    \{\{EXTRA_CSS\}\}\n",
+                  (extra_css + "\n") if extra_css else "", head)
+    if " — " in title:
+        head = head.replace("{{PAGE_TITLE}} — AI-Buddy", title)
+    else:
+        head = head.replace("{{PAGE_TITLE}}", title)
     nav = nav_partial.read_text(encoding="utf-8")
     if current:
         marker = f'data-nav="{current}"'
@@ -729,6 +738,11 @@ def assemble(out_dir: Path, repo_root: Path) -> dict:
         raise BuildError(f"missing components source: {components_css_src}")
     shutil.copyfile(components_css_src, assets / "components.css")
 
+    landing_css_src = repo_root / "website" / "src" / "assets" / "landing.css"
+    if not landing_css_src.is_file():
+        raise BuildError(f"missing landing source: {landing_css_src}")
+    shutil.copyfile(landing_css_src, assets / "landing.css")
+
     build_favicon(repo_root, assets)
     i18n_info = copy_i18n(repo_root, assets)
 
@@ -742,16 +756,30 @@ def assemble(out_dir: Path, repo_root: Path) -> dict:
         raise BuildError(f"missing layout test page source: {layout_src}")
     render_page(repo_root, layout_src, out_dir / "layout-test.html", "Layout-Demo")
 
-    index_src = repo_root / "website" / "src" / "pages" / "index.html"
-    if not index_src.is_file():
-        raise BuildError(f"missing index page source: {index_src}")
-    render_page(repo_root, index_src, out_dir / "index.html", "Testseiten")
+    landing_src = repo_root / "website" / "src" / "pages" / "landing.html"
+    if not landing_src.is_file():
+        raise BuildError(f"missing landing page source: {landing_src}")
+    render_page(
+        repo_root, landing_src, out_dir / "index.html",
+        "AI-Buddy — Persönlicher KI-Assistent", current="start",
+        extra_head='    <meta name="description" content="AI-Buddy — '
+                   'persönlicher KI-Assistent, selbst gehostet, dezentral '
+                   'und datenschutzfreundlich.">',
+        extra_css='    <link rel="stylesheet" href="/website-assets/landing.css">',
+    )
+
+    dev_hub_src = repo_root / "website" / "src" / "pages" / "dev-hub.html"
+    if not dev_hub_src.is_file():
+        raise BuildError(f"missing development hub source: {dev_hub_src}")
+    dev_dir = out_dir / "dev"
+    dev_dir.mkdir(parents=True, exist_ok=True)
+    render_page(repo_root, dev_hub_src, dev_dir / "index.html", "Testseiten")
 
     # Page titles come from the German catalog (single source of truth); the
     # i18n module swaps the document title per locale at runtime.
     de_catalog_path = repo_root / "website" / "src" / "i18n" / "de.json"
     de_catalog = json.loads(de_catalog_path.read_text(encoding="utf-8"))
-    for slug in ("start", "about", "contacts"):
+    for slug in ("about", "contacts"):
         page_src = repo_root / "website" / "src" / "pages" / f"{slug}.html"
         if not page_src.is_file():
             raise BuildError(f"missing page source: {page_src}")
@@ -764,6 +792,18 @@ def assemble(out_dir: Path, repo_root: Path) -> dict:
             repo_root, page_src, page_dir / "index.html", page_title,
             current=slug,
         )
+
+    start_dir = out_dir / "start"
+    start_dir.mkdir(parents=True, exist_ok=True)
+    (start_dir / "index.html").write_text(
+        "<!doctype html>\n<html lang=\"de\">\n<head>\n"
+        '    <meta charset="utf-8">\n'
+        '    <meta http-equiv="refresh" content="0; url=/">\n'
+        '    <link rel="canonical" href="/">\n'
+        "    <title>AI-Buddy</title>\n</head>\n<body>\n"
+        '    <p><a href="/">AI-Buddy</a></p>\n</body>\n</html>\n',
+        encoding="utf-8",
+    )
 
     config_src = repo_root / "config" / "config.json"
     if not config_src.is_file():

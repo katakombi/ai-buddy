@@ -395,22 +395,32 @@ class Task173Tests(unittest.TestCase):
         self.info = build.assemble(self.out, REPO_ROOT)
 
     def _page(self, slug):
-        path = self.out / "index.html" if slug == "hub" else self.out / slug / "index.html"
+        if slug == "landing":
+            path = self.out / "index.html"
+        elif slug == "hub":
+            path = self.out / "dev" / "index.html"
+        else:
+            path = self.out / slug / "index.html"
         return path.read_text(encoding="utf-8")
 
     def test_nested_pages_exist_with_nav_and_current_marker(self):
-        for slug in ("start", "about", "contacts"):
+        for slug in ("about", "contacts"):
             html = self._page(slug)
             self.assertIn(f'data-page="{slug}"', html)
             self.assertIn(f'data-nav="{slug}" aria-current="page"', html)
-            self.assertIn('href="/start/"', html)  # navigation on every page
+            self.assertIn('href="/"', html)  # navigation on every page
             self.assertIn("/website-assets/theme.js", html)
             self.assertIn("/website-assets/i18n.js", html)
+        landing = self._page("landing")
+        self.assertIn('data-nav="start" aria-current="page"', landing)
+        self.assertIn('href="/website-assets/landing.css"', landing)
+        self.assertIn("land.hero.title", landing)
+        self.assertIn('href="https://ai.kombrink.page/"', landing)
 
     def test_pages_use_origin_absolute_asset_prefix_only(self):
         pages = [
-            self.out / "index.html", self.out / "layout-test.html",
-            self.out / "theme-test.html", self.out / "start" / "index.html",
+            self.out / "index.html", self.out / "dev" / "index.html",
+            self.out / "layout-test.html", self.out / "theme-test.html",
             self.out / "about" / "index.html", self.out / "contacts" / "index.html",
         ]
         for path in pages:
@@ -434,20 +444,26 @@ class Task173Tests(unittest.TestCase):
             key_sets[locale] = set(catalog)
         self.assertEqual(key_sets["de"], key_sets["en"])
         self.assertEqual(key_sets["de"], key_sets["fr"])
-        for slug in ("start", "about", "contacts"):
+        for slug in ("about", "contacts"):
             self.assertIn(f"page.{slug}.title", key_sets["de"])
+        self.assertIn("land.hero.title", key_sets["de"])
+        self.assertIn("land.cta.h", key_sets["de"])
 
     def test_hub_links_to_new_pages_and_demos(self):
         html = self._page("hub")
-        for href in ("/start/", "/about/", "/contacts/", "layout-test.html",
-                     "theme-test.html"):
+        for href in ("/", "/about/", "/contacts/", "/layout-test.html",
+                     "/theme-test.html"):
             self.assertIn(f'href="{href}"', html)
 
-    def test_landing_cta_is_visibly_disabled(self):
-        html = self._page("start")
-        self.assertIn("ab-btn--disabled", html)
-        self.assertIn('aria-disabled="true"', html)
-        self.assertNotIn('href="/try/"', html)
+    def test_landing_css_is_copied_from_source(self):
+        built = (self.out / "website-assets" / "landing.css").read_bytes()
+        source = (REPO_ROOT / "website" / "src" / "assets" / "landing.css").read_bytes()
+        self.assertEqual(built, source)
+
+    def test_start_redirects_to_root(self):
+        html = (self.out / "start" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('<meta http-equiv="refresh" content="0; url=/">', html)
+        self.assertIn('<link rel="canonical" href="/">', html)
 
     def test_contacts_marks_missing_operator_data_explicitly(self):
         html = self._page("contacts")
@@ -459,7 +475,7 @@ class Task173Tests(unittest.TestCase):
         self.assertIn("contacts.imprint.h", html)
 
     def test_footer_contacts_link_on_every_page(self):
-        for slug in ("hub", "start", "about", "contacts", "layout"):
+        for slug in ("hub", "landing", "about", "contacts", "layout"):
             path = (self.out / f"{slug}-test.html") if slug == "layout" else None
             html = self._page(slug) if path is None else path.read_text(encoding="utf-8")
             self.assertIn('data-i18n="footer.contacts"', html)
@@ -467,7 +483,7 @@ class Task173Tests(unittest.TestCase):
 
     def test_public_pages_carry_no_internal_infrastructure_details(self):
         lowered = ""
-        for slug in ("start", "about", "contacts"):
+        for slug in ("landing", "about", "contacts"):
             lowered += self._page(slug).lower()
         for pattern in ("192.168.", "10.77.", "uberspace", "diphda", "gpu25",
                         "ai-buddy-staging", "keys.json"):
