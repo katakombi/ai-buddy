@@ -32,10 +32,12 @@
 }
 
 .ab-btn--primary:hover {
+    background: var(--primary);
     background: color-mix(in oklab, var(--primary) 90%, var(--background));
 }
 
 .ab-btn--primary:active {
+    background: var(--primary);
     background: color-mix(in oklab, var(--primary) 80%, var(--background));
 }
 
@@ -46,10 +48,12 @@
 }
 
 .ab-btn--secondary:hover {
+    background: var(--secondary);
     background: color-mix(in oklab, var(--secondary) 92%, var(--foreground));
 }
 
 .ab-btn--secondary:active {
+    background: var(--secondary);
     background: color-mix(in oklab, var(--secondary) 84%, var(--foreground));
 }
 
@@ -68,6 +72,7 @@
 }
 
 .ab-link:hover {
+    color: var(--primary);
     color: color-mix(in oklab, var(--primary) 80%, var(--foreground));
 }
 
@@ -153,11 +158,13 @@
 
 .ab-msg--success {
     border-color: var(--success);
+    background: var(--background);
     background: color-mix(in oklab, var(--success) 10%, var(--background));
 }
 
 .ab-msg--error {
     border-color: var(--destructive);
+    background: var(--background);
     background: color-mix(in oklab, var(--destructive) 10%, var(--background));
 }
 

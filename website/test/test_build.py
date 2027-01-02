@@ -473,6 +473,7 @@ class Task173Tests(unittest.TestCase):
             self.assertIn('class="ab-icon"', svg)
             self.assertIn('stroke="currentColor"', svg)
             self.assertIn('aria-hidden="true"', svg)
+            self.assertIn('width="24" height="24"', svg)
         with self.assertRaises(build.BuildError):
             build.icon_svg("not-a-real-icon")
 
@@ -500,6 +501,14 @@ class Task173Tests(unittest.TestCase):
         self.assertIn('class="ab-theme__button"', html)
         self.assertIn('data-theme-mode="system"', html)
         self.assertIn("ab-theme__item", html)
+
+    def test_lp04c_defensive_rendering(self):
+        site_css = (self.out / "website-assets" / "site.css").read_text(encoding="utf-8")
+        self.assertIn("svg.ab-icon", site_css)
+        self.assertIn(".ab-theme--ready", site_css)
+        switcher = (self.out / "website-assets" / "theme-switcher.js").read_text(encoding="utf-8")
+        self.assertIn('ab-theme--ready', switcher)
+        self.assertIn('hidden', (self.out / "index.html").read_text(encoding="utf-8"))
 
     def test_privacy_and_licenses_pages_and_impressum_anchor(self):
         privacy = (self.out / "privacy" / "index.html").read_text(encoding="utf-8")

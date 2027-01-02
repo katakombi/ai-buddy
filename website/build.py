@@ -402,8 +402,9 @@ def logo_svg(instance_id: str, size: str = "md", repo_root: Path | None = None) 
         f'<circle cx="{cx}" cy="{cy}" r="{r}"/>' for cx, cy, r in geo["circles"]
     )
     return (
-        f'<svg class="ab-logo ab-logo--{size}" viewBox="0 0 256 256" '
-        'role="img" aria-label="AI-Buddy" xmlns="http://www.w3.org/2000/svg">'
+        f'<svg class="ab-logo ab-logo--{size}" width="256" height="256" '
+        'viewBox="0 0 256 256" role="img" aria-label="AI-Buddy" '
+        'xmlns="http://www.w3.org/2000/svg">'
         f'<defs>'
         f'<path id="ab-logo-a-{instance_id}" d="{geo["bubble_a"]}"/>'
         f'<path id="ab-logo-b-{instance_id}" d="{geo["bubble_b"]}"/>'
@@ -411,11 +412,13 @@ def logo_svg(instance_id: str, size: str = "md", repo_root: Path | None = None) 
         f'<use href="#ab-logo-a-{instance_id}"/></clipPath>'
         f'</defs>'
         f'<use href="#ab-logo-a-{instance_id}" fill="var(--primary)"/>'
-        f'<use href="#ab-logo-b-{instance_id}" fill="color-mix(in oklab, '
-        'var(--primary) 55%, var(--background))"/>'
-        f'<use href="#ab-logo-b-{instance_id}" '
-        f'clip-path="url(#ab-logo-c-{instance_id})" fill="color-mix(in oklab, '
-        'var(--primary) 22%, var(--background))"/>'
+        f'<use href="#ab-logo-b-{instance_id}" fill="var(--primary)" '
+        f'style="fill: color-mix(in oklab, var(--primary) 55%, '
+        f'var(--background))"/>'
+        f'<use href="#ab-logo-b-{instance_id}" fill="var(--primary)" '
+        f'clip-path="url(#ab-logo-c-{instance_id})" '
+        f'style="fill: color-mix(in oklab, var(--primary) 22%, '
+        f'var(--background))"/>'
         f'<g fill="var(--foreground)" transform="{geo["transform"]}">'
         f'{circles}<path d="{geo["smile"]}"/></g></svg>'
     )
@@ -489,7 +492,7 @@ def icon_svg(name: str) -> str:
         attr_text = " ".join(f'{key}="{value}"' for key, value in attrs.items())
         parts.append(f"<{tag} {attr_text}/>")
     return (
-        '<svg class="ab-icon" viewBox="0 0 24 24" fill="none" '
+        '<svg class="ab-icon" width="24" height="24" viewBox="0 0 24 24" fill="none" '
         'stroke="currentColor" stroke-width="2" stroke-linecap="round" '
         'stroke-linejoin="round" aria-hidden="true">' + "".join(parts) + "</svg>"
     )

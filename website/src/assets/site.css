@@ -321,9 +321,26 @@ pre code {
 
 /* --- theme switcher (LP-04b) ------------------------------------------------ */
 .ab-theme {
+    /* Hidden until theme-switcher.js initializes it: no dead control and
+     * no unstyled icon flash when JavaScript is unavailable. */
     position: relative;
-    display: inline-flex;
+    display: none;
     margin-left: auto;
+}
+.ab-theme--ready {
+    display: inline-flex;
+}
+
+/* Base intrinsic sizes: context rules refine these, but an SVG without a
+ * size must never fall back to the 300x150 replaced-element default. */
+svg.ab-icon {
+    width: 1.25rem;
+    height: 1.25rem;
+    flex: none;
+}
+svg.ab-logo {
+    width: 4rem;
+    height: 4rem;
 }
 .ab-theme__button {
     display: inline-flex;

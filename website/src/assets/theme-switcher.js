@@ -91,6 +91,7 @@
         if (!button || !menu) {
             return;
         }
+        root.classList.add("ab-theme--ready");
         sync(root, currentMode());
 
         button.addEventListener("click", function () {
