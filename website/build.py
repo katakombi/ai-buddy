@@ -29,6 +29,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import shutil
@@ -326,7 +327,8 @@ def build_fonts(repo_root: Path, assets_dir: Path) -> tuple[str, dict]:
         for key in ("font-style", "font-weight", "font-display"):
             if key in decls:
                 parts.append(f"{key}:{decls[key]}")
-        parts.append(f"src:url(fonts/{name})format(\"woff2\")")
+        font_version = _asset_version(fonts_dir / name)
+        parts.append(f'src:url(fonts/{name}?v={font_version})format("woff2")')
         if "unicode-range" in decls:
             parts.append(f"unicode-range:{decls['unicode-range']}")
         lines.append("@font-face{" + ";".join(parts) + "}")
@@ -629,6 +631,19 @@ def build_favicon(repo_root: Path, assets_dir: Path) -> str:
     return svg
 
 
+def _asset_version(path: Path) -> str:
+    """Deterministic content version: first 8 hex chars of the SHA-256."""
+    return hashlib.sha256(path.read_bytes()).hexdigest()[:8]
+
+
+# Filled by assemble() once the assets are written; render_page() appends
+# ?v=<hash> to the versioned asset URLs so a changed asset never collides
+# with a heuristically cached copy of the previous deployment (the server
+# sets no Cache-Control, only Last-Modified/ETag). Content-based, therefore
+# two builds of the same sources stay byte-identical.
+ASSET_VERSIONS: dict[str, str] = {}
+
+
 def render_page(repo_root: Path, page_src: Path, out_path: Path, title: str,
                 current: str | None = None, extra_head: str = "",
                 extra_css: str = "") -> None:
@@ -660,6 +675,9 @@ def render_page(repo_root: Path, page_src: Path, out_path: Path, title: str,
         head = head.replace("{{PAGE_TITLE}} — AI-Buddy", title)
     else:
         head = head.replace("{{PAGE_TITLE}}", title)
+    for asset_name, version in ASSET_VERSIONS.items():
+        head = head.replace(f'/website-assets/{asset_name}"',
+                            f'/website-assets/{asset_name}?v={version}"')
     nav = nav_partial.read_text(encoding="utf-8")
     if current:
         marker = f'data-nav="{current}"'
@@ -846,6 +864,14 @@ def assemble(out_dir: Path, repo_root: Path) -> dict:
 
     build_favicon(repo_root, assets)
     i18n_info = copy_i18n(repo_root, assets)
+
+    ASSET_VERSIONS.clear()
+    for asset_name in ("theme.css", "theme.js", "fonts.css", "site.css",
+                       "components.css", "landing.css", "i18n.js",
+                       "theme-switcher.js", "favicon.svg"):
+        asset_path = assets / asset_name
+        if asset_path.is_file():
+            ASSET_VERSIONS[asset_name] = _asset_version(asset_path)
 
     page_src = repo_root / "website" / "src" / "pages" / "theme-test.html"
     if not page_src.is_file():

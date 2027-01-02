@@ -282,7 +282,7 @@ class Task172Tests(unittest.TestCase):
         urls = re.findall(r"url\((fonts/[^)]+)\)", css)
         self.assertEqual(len(urls), 15)
         for url in urls:
-            self.assertTrue((self.out / "website-assets" / url).is_file(), url)
+            self.assertTrue((self.out / "website-assets" / url.split("?")[0]).is_file(), url)
         self.assertEqual(css.count("Fallback"), 3)
         self.assertNotIn("http", css)
 
@@ -413,7 +413,7 @@ class Task173Tests(unittest.TestCase):
             self.assertIn("/website-assets/i18n.js", html)
         landing = self._page("landing")
         self.assertIn('data-nav="start" aria-current="page"', landing)
-        self.assertIn('href="/website-assets/landing.css"', landing)
+        self.assertRegex(landing, r'href="/website-assets/landing\.css\?v=[0-9a-f]{8}"')
         self.assertIn("land.hero.title", landing)
         self.assertIn('href="https://ai.kombrink.page/"', landing)
 
@@ -501,6 +501,14 @@ class Task173Tests(unittest.TestCase):
         self.assertIn('class="ab-theme__button"', html)
         self.assertIn('data-theme-mode="system"', html)
         self.assertIn("ab-theme__item", html)
+
+    def test_asset_urls_carry_deterministic_content_versions(self):
+        html = self._page("landing")
+        for asset in ("theme.css", "site.css", "components.css", "landing.css",
+                      "theme.js", "i18n.js", "theme-switcher.js", "favicon.svg"):
+            self.assertRegex(html, rf'/website-assets/{re.escape(asset)}\?v=[0-9a-f]{{8}}')
+        fonts_css = (self.out / "website-assets" / "fonts.css").read_text(encoding="utf-8")
+        self.assertRegex(fonts_css, r'fonts/[\w-]+\.woff2\?v=[0-9a-f]{8}')
 
     def test_lp04c_defensive_rendering(self):
         site_css = (self.out / "website-assets" / "site.css").read_text(encoding="utf-8")
